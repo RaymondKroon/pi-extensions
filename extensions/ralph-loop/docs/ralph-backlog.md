@@ -154,6 +154,10 @@ command list. Press `Esc` to return to Home.
 - `/ralph dnd [on | off]` toggles Do Not Disturb with no argument, or sets it
   explicitly for this session. It survives reload but doesn't change the
   defaults in `/ralph config` or clear a pending decision.
+- `/ralph auto [on | off]` toggles Auto mode with no argument, or sets it
+  explicitly for this session. It survives reload without changing the
+  settings in `/ralph config`. It doesn't start, stop, or switch a loop
+  by itself; use `/ralph start` or `/ralph stop` for that.
 - `/ralph pause` lets the current turn finish without starting another.
   `/ralph resume [note]` continues the loop or its pending recording turn.
   Resume does not bypass a decision or goal review.
@@ -189,17 +193,16 @@ shows its list) — while `add` records to the session's own list by default, so
 lists you add by hand are picked up automatically. It cycles on its context
 budget by default (see Cycle policy), tells the model to finish up and
 record todos for the next iteration, and activates the auto tool set
-(`ralph_todo` + `ralph_cycle`, not the full ralph tool set). The loop itself
-only starts via `/ralph start`.
+(`ralph_todo` + `ralph_cycle`, not the full ralph tool set).
 
 - `off`: nothing automatic; a plain `/ralph start` runs the regular task loop.
 - `on`: the auto loop arms itself when the context crosses the budget — at
   session start (e.g. a resumed long session) or mid-session — asks the model
   to record the remaining work as todos, then iterates from the backlog.
   A plain `/ralph start` also starts the auto loop. Stopping the loop
-  suspends the automatic intercept for the rest of the session (an explicit
-  `ralph_todo` `add`/`complete` on the session backlog still re-arms the
-  loop).
+  suspends the automatic intercept. Use `/ralph auto on` to re-enable that
+  intercept; an explicit `ralph_todo` `add`/`complete` on the session backlog
+  can also re-arm the loop.
 
 The handoff is deliberately tolerant of a bad state: when an iteration reaches
 its context budget, the model may leave the code broken or half-done — the

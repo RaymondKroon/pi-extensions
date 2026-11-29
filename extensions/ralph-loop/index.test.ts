@@ -3480,6 +3480,91 @@ describe('ralph-loop extension (operator commands)', () => {
 		expect(fake.userMessages).toHaveLength(1);
 	});
 
+	test('auto toggles for this session, survives reload, and selects the auto loop on start', async () => {
+		const { fake, fakeCtx, run } = await setup();
+		expect(fake.activeTools).not.toContain('ralph_todo');
+
+		await run('auto');
+		expect(fakeCtx.notifications.at(-1)?.message).toBe('Ralph auto mode on for this session.');
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph: auto');
+		expect(fake.activeTools).toContain('ralph_todo');
+		expect(fake.activeTools).toContain('ralph_cycle');
+		expect(fake.activeTools).not.toContain('ralph_goal');
+		expect(fake.userMessages).toHaveLength(0);
+		await run('status');
+		expect(fakeCtx.notifications.at(-1)?.message).toContain('auto mode: on');
+
+		for (const invalid of ['auto invalid', 'auto off extra']) {
+			await run(invalid);
+			expect(fakeCtx.notifications.at(-1)?.message).toBe('Usage: /ralph auto [on | off]');
+		}
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph: auto');
+		expect(fake.entries.some(({ customType }) => customType === 'ralph-loop-config')).toBe(false);
+		expect(existsSync(join(agentDir, 'ralph', 'config.json'))).toBe(false);
+
+		fakeCtx.branchEntries.push(...fake.entries);
+		await fake.fire('session_start', fakeCtx.ctx, { reason: 'reload' });
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph: auto');
+		await run('start');
+		expect(fake.userMessages.at(-1)?.text).toContain('Run the Ralph auto loop');
+
+		await run('auto off');
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph (auto):');
+		expect(fake.userMessages).toHaveLength(1);
+		await run('stop');
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph: off');
+	});
+
+	test('auto off overrides configured auto mode without removing tools mid-session or affecting another session', async () => {
+		const dirConfig = join(dir, '.pi', 'ralph-loop.json');
+		const oldConfig = JSON.stringify({ contextThresholds: {}, autoMode: 'on' });
+		await writeFile(dirConfig, oldConfig);
+		const { fake, fakeCtx, run } = await setup();
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph: auto');
+		const before = [...fake.activeTools];
+
+		await run('auto');
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph: off');
+		expect(fake.activeTools).toEqual(before);
+		expect(await readFile(dirConfig, 'utf8')).toBe(oldConfig);
+
+		fakeCtx.branchEntries.push(...fake.entries);
+		fakeCtx.usagePercent.value = 90;
+		await fake.fire('session_start', fakeCtx.ctx, { reason: 'reload' });
+		await fake.fire('agent_settled', fakeCtx.ctx);
+		expect(fake.userMessages).toHaveLength(0);
+		expect(fake.activeTools).not.toContain('ralph_todo');
+
+		fakeCtx.usagePercent.value = 5;
+		await writeFile(autoFile(), RALPH_V1);
+		await run('start');
+		expect(fake.userMessages.at(-1)?.text).toContain('Run the Ralph loop');
+
+		const otherCtx = createFakeCtx(dir);
+		await fake.fire('session_start', otherCtx.ctx, { reason: 'new' });
+		expect(statusLine(otherCtx.widgets)).toContain('Ralph: auto');
+	});
+
+	test('auto on can re-enable the intercept after stop; force stop then disables only the session override', async () => {
+		const { fake, fakeCtx, run } = await setup();
+		await run('auto on');
+		await run('start');
+		await run('stop');
+
+		fakeCtx.usagePercent.value = 90;
+		await fake.fire('agent_settled', fakeCtx.ctx);
+		expect(fake.userMessages).toHaveLength(1);
+		await run('auto on');
+		expect(fake.userMessages).toHaveLength(1);
+		await fake.fire('agent_settled', fakeCtx.ctx);
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph (auto): finishing');
+
+		await run('stop --force');
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph: off');
+		expect(fake.entries.at(-2)).toMatchObject({ customType: 'ralph-auto-override', data: 'off' });
+		expect(fake.entries.some(({ customType }) => customType === 'ralph-loop-config')).toBe(false);
+	});
+
 	test('pause lets the active turn finish without cycling; resume keeps the iteration and preserves the note', async () => {
 		const { fake, fakeCtx, run } = await setup();
 		await writeFile(autoFile(), RALPH_V1);
@@ -4967,6 +5052,7 @@ describe('ralph-loop extension (/ralph home view)', () => {
 			'review',
 			'next',
 			'dnd',
+			'auto',
 			'pause',
 			'resume',
 			'stop',

@@ -45,6 +45,7 @@ import { RALPH_COMMANDS, RALPH_COMMAND_SUMMARY } from './ralph-commands.ts';
 const STATE_TYPE = 'ralph-loop-state';
 const CONFIG_TYPE = 'ralph-loop-config';
 const DND_OVERRIDE_TYPE = 'ralph-dnd-override';
+const AUTO_OVERRIDE_TYPE = 'ralph-auto-override';
 const CONFIG_FILE_NAME = 'ralph-loop.json';
 /** The global config store file (in the ralph directory of pi's global agent directory): settings per directory and, for git repositories, per branch. */
 const GLOBAL_CONFIG_FILE_NAME = 'config.json';
@@ -1952,6 +1953,12 @@ export default function (pi: ExtensionAPI) {
 	let config = defaultConfig();
 	let dndOverride: boolean | undefined;
 	const effectiveDndMode = () => dndOverride ?? config.dndMode;
+	let autoOverride: AutoMode | undefined;
+	const autoModeEnabled = () => (autoOverride ?? config.autoMode) === 'on';
+	const persistAutoOverride = (mode: AutoMode) => {
+		autoOverride = mode;
+		pi.appendEntry(AUTO_OVERRIDE_TYPE, mode);
+	};
 	// True while the current directory resolves its settings from the global
 	// store's defaults section (no directory entry, no legacy project file):
 	// editing the global defaults then applies to this session as well.
@@ -2166,7 +2173,7 @@ export default function (pi: ExtensionAPI) {
 	// An active auto loop activates the auto tool set (backlog + cycle);
 	// the task/goal loops activate the full ralph tool set.
 	// With auto mode "on", the auto tool set is pre-activated at session start —
-	// and the moment auto mode is switched on mid-session (/ralph config): the
+	// and the moment auto mode is switched on mid-session (/ralph auto or /ralph config): the
 	// tool definitions are part of every request (vLLM inlines them into the
 	// rendered prompt), so adding the tool when the loop arms at the context
 	// budget would invalidate the prefix cache at the largest context of the
@@ -2179,17 +2186,14 @@ export default function (pi: ExtensionAPI) {
 	// add/update/complete on the session backlog arm the auto loop when auto
 	// mode is on (otherwise they require an active one), next/list read the
 	// backlogs unscoped.
-	const syncToolActivation = () => {
+	const syncToolActivation = (sessionStart = false) => {
 		const active = pi.getActiveTools();
-		const next = active.filter((name) => !RALPH_TOOL_NAMES.includes(name));
-		if (state?.enabled) {
-			const names = state.mode === 'auto' ? AUTO_TOOL_NAMES : RALPH_TOOL_NAMES;
-			for (const name of names) if (!next.includes(name)) next.push(name);
-		} else if (config.autoMode === 'on') {
-			// Pre-activate the auto tool set so arming the loop is cache-neutral.
-			for (const name of AUTO_TOOL_NAMES) if (!next.includes(name)) next.push(name);
-		}
-		if (next.length !== active.length) pi.setActiveTools(next);
+		const names = state?.enabled && state.mode !== 'auto'
+			? RALPH_TOOL_NAMES
+			: state?.enabled || autoModeEnabled() ? AUTO_TOOL_NAMES : [];
+		const next = active.filter((name) => !sessionStart || !RALPH_TOOL_NAMES.includes(name) || names.includes(name));
+		for (const name of names) if (!next.includes(name)) next.push(name);
+		if (next.length !== active.length || next.some((name, index) => name !== active[index])) pi.setActiveTools(next);
 	};
 
 	const updateStatus = (ctx: ExtensionContext) => {
@@ -2221,13 +2225,13 @@ export default function (pi: ExtensionAPI) {
 				: state.mode === 'auto'
 					? 'Ralph (auto)'
 					: 'Ralph'
-			: config.autoMode !== 'on' && state?.mode === 'goal'
+			: !autoModeEnabled() && state?.mode === 'goal'
 				? 'Ralph (goal)'
 				: 'Ralph';
 		// Idle state word: the auto mode setting itself: "auto" is armed (the
 		// loop arms itself at the context budget), not off — and distinct from
 		// "on", which means a loop is actually running.
-		const idleState = label === 'Ralph' ? (config.autoMode === 'on' ? 'auto' : 'off') : 'off';
+		const idleState = label === 'Ralph' && autoModeEnabled() ? 'auto' : 'off';
 		// Non-default modifiers, compact: (dnd) and/or (compaction).
 		const modifiers = [dndMode ? 'dnd' : undefined, config.compactionMode ? 'compaction' : undefined]
 			.filter((part): part is string => part !== undefined)
@@ -2235,7 +2239,7 @@ export default function (pi: ExtensionAPI) {
 		const modifierSuffix = modifiers ? ` (${modifiers})` : '';
 		// The cycle policy: the active loop's resolved value, or the armed
 		// auto loop's configured value when idle (the loop that will start).
-		const cycle = state?.enabled ? state.cycleOn : config.autoMode === 'on' ? config.cycleOn.auto : undefined;
+		const cycle = state?.enabled ? state.cycleOn : autoModeEnabled() ? config.cycleOn.auto : undefined;
 		const cycleSuffix = cycle ? ` · cycle: ${cycle}` : '';
 		// Session-rollover lineage: this session's loop was handed off from an
 		// older session (the fresh iteration's prompt carries the full id and
@@ -2483,7 +2487,7 @@ export default function (pi: ExtensionAPI) {
 				// the same explicit-action-supersedes-stop semantics as a
 				// ralph_todo mutation (an explicit /ralph stop only suspends the
 				// automatic context-budget intercept).
-				if (config.autoMode !== 'on') {
+				if (!autoModeEnabled()) {
 					throw new Error('No active Ralph loop — start one with /ralph start.');
 				}
 				// No open-task requirement: the cycle note carries the reason
@@ -2654,7 +2658,7 @@ export default function (pi: ExtensionAPI) {
 			let armedNow = false;
 			const armingAction =
 				params.action === 'add' || params.action === 'add-many' || params.action === 'update' || params.action === 'complete';
-			if (armingAction && !state?.enabled && todoPath === sessionPath && config.autoMode === 'on') {
+			if (armingAction && !state?.enabled && todoPath === sessionPath && autoModeEnabled()) {
 				const armed = await armAutoLoop(ctx);
 				armedNow = armed !== undefined;
 			}
@@ -3481,7 +3485,7 @@ export default function (pi: ExtensionAPI) {
 		// global agent directory). The auto loop is selected by the auto mode
 		// setting (on): a plain /ralph start uses it with an auto-created
 		// session category. An explicit --goal start is unaffected.
-		const auto = !goal && config.autoMode !== 'off';
+		const auto = !goal && autoModeEnabled();
 		const todoPath = autoTodoPath(ctx);
 		let category = requestedCategory;
 		try {
@@ -3489,7 +3493,7 @@ export default function (pi: ExtensionAPI) {
 			if (auto) {
 				if (requestedCategory !== undefined) {
 					ctx.ui.notify(
-						`Auto mode manages its own session category; set auto mode to "off" in /ralph config to use a custom category.`,
+						'Auto mode manages its own session category; use /ralph auto off to start with a custom category.',
 						'warning'
 					);
 					return;
@@ -3722,6 +3726,7 @@ export default function (pi: ExtensionAPI) {
 		freshIterationPending = false;
 		deferredFreshIteration = undefined;
 		dndOverride = undefined;
+		autoOverride = undefined;
 		turnStartedOverBudget = false;
 		lastCtx = undefined;
 		loopEscapePending = false;
@@ -3752,6 +3757,7 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 			if (entry.customType === DND_OVERRIDE_TYPE && typeof entry.data === 'boolean') dndOverride = entry.data;
+			if (entry.customType === AUTO_OVERRIDE_TYPE && isAutoMode(entry.data)) autoOverride = entry.data;
 			if (entry.customType === STATE_TYPE && isRalphState(entry.data)) {
 				lastStateData = entry.data;
 			}
@@ -3918,7 +3924,8 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 		}
-		if (!state?.enabled && config.autoMode === 'on') {
+		syncToolActivation(true);
+		if (!state?.enabled && autoModeEnabled()) {
 			const fraction = contextUsageFraction(ctx);
 			if (fraction !== undefined && fraction >= contextThresholdFor(config, ctx)) {
 				const next = await setupAutoLoop(ctx);
@@ -3944,7 +3951,6 @@ export default function (pi: ExtensionAPI) {
 			sendRecordingPrompt(ctx);
 		}
 		updateStatus(ctx);
-		syncToolActivation();
 		// `pi --ralph-goal <text|file>`: start the goal loop at session start
 		// (the command-line form of /ralph set-goal + /ralph start --goal).
 		// The flag value lives for the whole process, so a reload (or
@@ -3991,7 +3997,7 @@ export default function (pi: ExtensionAPI) {
 			if (fraction !== undefined && fraction >= state.contextThreshold) {
 				queueCycle(ctx, 'context-limit', { midTurn: true });
 			}
-		} else if (!state?.enabled && config.autoMode === 'on' && !autoInterceptSuspended && !turnStartedOverBudget) {
+		} else if (!state?.enabled && autoModeEnabled() && !autoInterceptSuspended && !turnStartedOverBudget) {
 			// Auto mode intercepts a plain session at its context budget: arm
 			// the auto loop and steer the finish-up (todo recording) into the
 			// running turn.
@@ -4204,7 +4210,7 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		const ctx = lastCtx;
-		if (config.autoMode !== 'on' || autoInterceptSuspended || !ctx) return;
+		if (!autoModeEnabled() || autoInterceptSuspended || !ctx) return;
 		void armAutoLoop(ctx).then((armed) => {
 			if (armed) queueCycle(ctx, 'loop-escape', { midTurn: true });
 		});
@@ -4358,7 +4364,7 @@ export default function (pi: ExtensionAPI) {
 			// Auto mode intercepts a plain session at its context budget: arm
 			// the auto loop and run the finish-up (todo recording) cycle.
 			// An aborted run never arms — the user just tried to end the turn.
-			if (config.autoMode === 'on' && !autoInterceptSuspended && !userAborted) {
+			if (autoModeEnabled() && !autoInterceptSuspended && !userAborted) {
 				const fraction = contextUsageFraction(ctx);
 				if (fraction !== undefined && fraction >= contextThresholdFor(config, ctx)) {
 					const armed = await armAutoLoop(ctx);
@@ -5054,8 +5060,8 @@ export default function (pi: ExtensionAPI) {
 						}
 						return;
 					}
-					const applyToSession = (next: RalphConfig, previousAutoMode: string) => {
-						if (id === 'autoMode' && next.autoMode === 'on' && previousAutoMode !== 'on') {
+					const applyToSession = (next: RalphConfig, wasAutoEnabled: boolean) => {
+						if (id === 'autoMode' && autoModeEnabled() && !wasAutoEnabled) {
 							// Pre-activate the auto tool set the moment auto mode is turned
 							// on, so a mid-session switch never makes the arming at the
 							// context budget the moment the tool set changes (one cold
@@ -5082,7 +5088,7 @@ export default function (pi: ExtensionAPI) {
 						// here so an active loop immediately reflects a changed threshold.
 						updateStatus(ctx);
 					};
-					const previousAutoMode = config.autoMode;
+					const wasAutoEnabled = autoModeEnabled();
 					if (scope === 'defaults') {
 						const next = applySetting(defaultsConfig, id, value);
 						defaultsConfig = next;
@@ -5091,14 +5097,14 @@ export default function (pi: ExtensionAPI) {
 							// This directory has no setting of its own: the new
 							// defaults are this session's settings as well.
 							config = next;
-							applyToSession(next, previousAutoMode);
+							applyToSession(next, wasAutoEnabled);
 						}
 						ctx.ui.notify(`Ralph global defaults saved: ${savedDescription(id, next)}`, 'info');
 						return;
 					}
 					const next = applySetting(config, id, value);
 					persistConfig(ctx, next);
-					applyToSession(next, previousAutoMode);
+					applyToSession(next, wasAutoEnabled);
 					ctx.ui.notify(`Ralph configuration saved: ${savedDescription(id, next)}`, 'info');
 				},
 				() => done(undefined)
@@ -5328,6 +5334,22 @@ export default function (pi: ExtensionAPI) {
 				ctx.ui.notify(`Do Not Disturb ${dndOverride ? 'on' : 'off'} for this session.`, 'info');
 				return;
 			}
+			if (command === 'auto') {
+				const value = commandArgs[1]?.toLowerCase();
+				if (commandArgs.length > 2 || (value !== undefined && !isAutoMode(value))) {
+					ctx.ui.notify('Usage: /ralph auto [on | off]', 'warning');
+					return;
+				}
+				const mode = value ?? (autoModeEnabled() ? 'off' : 'on');
+				persistAutoOverride(mode);
+				if (mode === 'on') {
+					autoInterceptSuspended = false;
+					syncToolActivation();
+				}
+				updateStatus(ctx);
+				ctx.ui.notify(`Ralph auto mode ${mode} for this session.`, 'info');
+				return;
+			}
 			if (command === 'pause') {
 				if (commandArgs.length !== 1) {
 					ctx.ui.notify('Usage: /ralph pause', 'warning');
@@ -5458,13 +5480,13 @@ export default function (pi: ExtensionAPI) {
 					// Progress since the last recording turn is not recorded; the
 					// durable state is the backlog and the repository.
 					if (!ctx.isIdle()) ctx.abort();
-					// A force stop of the auto loop is a hard kill: turn the persisted
-					// auto mode off as well, so the status (which shows the setting)
-					// matches reality and a fresh session does not re-arm the loop at
-					// the context budget. A graceful stop only suspends the intercept
-					// for this session and keeps the setting.
-					const autoModeOff = state.mode === 'auto' && config.autoMode === 'on';
-					if (autoModeOff) persistConfig(ctx, { ...config, autoMode: 'off' });
+					// Force stop disables auto mode at its current scope. A graceful
+					// stop only suspends the intercept and keeps the setting.
+					const autoModeOff = state.mode === 'auto' && autoModeEnabled();
+					if (autoModeOff) {
+						if (autoOverride !== undefined) persistAutoOverride('off');
+						else persistConfig(ctx, { ...config, autoMode: 'off' });
+					}
 					stopLoop(ctx, autoModeOff ? 'Ralph loop stopped (forced); auto mode is now off' : 'Ralph loop stopped (forced)');
 					return;
 				}
@@ -5497,7 +5519,7 @@ export default function (pi: ExtensionAPI) {
 			const healthSegment = ` · session: file ${health.sizeMB.toFixed(1)}MB/${config.rollover.maxMB}MB · messages ${health.messages}/${config.rollover.maxMessages}${config.rollover.enabled ? '' : ' (auto rollover disabled)'}`;
 				ctx.ui.notify(
 					(!state?.enabled
-					? `${loopName} is stopped${config.autoMode === 'on' ? ' · auto mode: on' : ''}`
+					? `${loopName} is stopped${autoModeEnabled() ? ' · auto mode: on' : ''}`
 					: state.blocked
 						? `${loopName} is awaiting your decision: ${state.blockedItem ?? 'no question was recorded'}`
 						: state.paused
