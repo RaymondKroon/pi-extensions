@@ -56,6 +56,12 @@ cycle policy, stop working after this — the loop records the completion
 and starts a fresh iteration. Under the `budget` policy (and in the auto
 loop), continue with the next open task.
 
+With `kind: "reopen"` it re-opens a completed task instead (the task must be
+done; an already-open task is an error). This clears the completion
+timestamp and returns the task to the open list — it never triggers a cycle
+boundary. With `note` it records the log entry with the reopen marker
+(cross).
+
 ### checkpoint
 Loop only. Records a checkpoint note (`note`) on the task. In the auto loop this is the in-task progress record: the finish-up turn checkpoints the in-progress task instead of rewriting its body, the fresh iteration's `next` shows the checkpoint, and completing the task clears it. The note is re-injected into every later iteration, so keep it to a few lines (changed paths, one-line verification status, failed approaches, single next step): over the `checkpointCapChars` guideline (default 600, 0 disables) the result asks you to re-record a condensed one, and the injected copies are truncated with a pointer to the full note. The full note is always shown by `next` and `list task <n>`.
 

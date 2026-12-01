@@ -2661,6 +2661,58 @@ describe('ralph-loop extension (SQLite-backed ralph format)', () => {
 	expect(file().listTasks()).toHaveLength(4);
 	});
 
+	test('ralph_todo complete with kind "reopen" re-opens a completed task', async () => {
+		const fake = createFakePi();
+		extension(fake.pi as never);
+		const fakeCtx = createFakeCtx(dir);
+		await fake.fire('session_start', fakeCtx.ctx, { reason: 'startup' });
+		await importTodo(fake, fakeCtx, 'import TODO.md');
+		const ralph = fake.commands.get('ralph')!;
+		await ralph.handler('start', fakeCtx.ctx);
+
+		const tool = fake.tools.get('ralph_todo') as {
+			execute: (
+				id: string,
+				params: Record<string, unknown>,
+				signal: unknown,
+				onUpdate: unknown,
+				ctx: unknown
+			) => Promise<{ content: Array<{ type: string; text: string }> }>;
+		};
+		const run = (params: Record<string, unknown>) => tool.execute('t', params, undefined, undefined, fakeCtx.ctx);
+		const file = () => readBacklog();
+
+		// Reopening requires the task to be done.
+		await expect(run({ action: 'complete', task: '2', kind: 'reopen' })).rejects.toThrow(
+			/task 2 is already open; nothing to reopen\./
+		);
+		await run({ action: 'complete', task: '1' });
+		expect(file().listTasks()[0]?.done).toBe(true);
+
+		// ...and flips it back to open, clearing the completion timestamp and
+		// recording the log entry with the reopen marker.
+		const reopened = await run({
+			action: 'complete',
+			task: '1',
+			kind: 'reopen',
+			note: 'Test failed on Node 22; redoing.'
+		});
+		expect(reopened.content[0]!.text).toContain('Reopened task 1 "Establish a clean local developer contract."');
+		expect(reopened.content[0]!.text).toContain('recorded the reopen log entry');
+		const task = file().listTasks().find((t) => t.title === 'Establish a clean local developer contract.')!;
+		expect(task.done).toBe(false);
+		expect(task.completedAt).toBeNull();
+		const entries = file().listLogEntriesForTask(task.id);
+		expect(entries).toHaveLength(1);
+		expect(entries[0]!.kind).toBe('reopen');
+		expect(entries[0]!.note).toBe('Test failed on Node 22; redoing.');
+
+		// Unknown numbers report the known numbers.
+		await expect(run({ action: 'complete', task: 'NOPE', kind: 'reopen' })).rejects.toThrow(
+			/no task NOPE \(tasks: 1, 2, 3\)/
+		);
+	});
+
 	test('ralph_todo checkpoint over the cap is stored whole but the result asks for a condensed re-recording', async () => {
 		const fake = createFakePi();
 		extension(fake.pi as never);

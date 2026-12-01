@@ -2566,7 +2566,7 @@ export default function (pi: ExtensionAPI) {
 		name: 'ralph_todo',
 		label: 'Ralph backlog',
 		description:
-`Create, read, and update the Ralph backlog (ralph-format TODO file). Targets the active loop's backlog, else the session's ralph file (<session-id>.db in the global agent directory); a missing file is created with action "init" (empty) or "import" (from a Markdown TODO), and lists in the session backlog are created when missing. Tasks addressed by position number as shown by list/next. Actions: next (first open task), list (open tasks + counts), search (needs query; use instead of grepping the file), complete (mark done; note also logs it), checkpoint (loop only; in the auto loop it records in-task progress without ending the iteration), add (list created when missing), add-many, new-list, update (title/body of an existing task; category moves it to another list), log, move, delete, import, init. add/update/complete start the auto loop first when auto mode is "on" and no loop is active yet. Never read or modify the backlog file by any other means (no file tools, no grep/cat/sed). Read ${REFERENCE_DOC} for per-action parameters and edge cases.`,
+`Create, read, and update the Ralph backlog (ralph-format TODO file). Targets the active loop's backlog, else the session's ralph file (<session-id>.db in the global agent directory); a missing file is created with action "init" (empty) or "import" (from a Markdown TODO), and lists in the session backlog are created when missing. Tasks addressed by position number as shown by list/next. Actions: next (first open task), list (open tasks + counts), search (needs query; use instead of grepping the file), complete (mark done — or re-open a completed task with kind: "reopen" — note also logs it), checkpoint (loop only; in the auto loop it records in-task progress without ending the iteration), add (list created when missing), add-many, new-list, update (title/body of an existing task; category moves it to another list), log, move, delete, import, init. add/update/complete start the auto loop first when auto mode is "on" and no loop is active yet. Never read or modify the backlog file by any other means (no file tools, no grep/cat/sed). Read ${REFERENCE_DOC} for per-action parameters and edge cases.`,
 		parameters: Type.Object({
 			action: Type.Union([
 				Type.Literal('next'),
@@ -2613,7 +2613,7 @@ export default function (pi: ExtensionAPI) {
 			date: Type.Optional(Type.String()),
 			kind: Type.Optional(
 				Type.Union([Type.Literal('done'), Type.Literal('reopen')], {
-					description: 'reopen re-opens a completed task (default done).'
+					description: 'With "complete": reopen re-opens a completed task (default done). With "log": marks the entry with a cross instead of a check.'
 				})
 			),
 			direction: Type.Optional(Type.Union([Type.Literal('up'), Type.Literal('down')])),
@@ -2734,6 +2734,33 @@ export default function (pi: ExtensionAPI) {
 					}
 					case 'complete': {
 						if (!params.task) throw new Error('complete requires the task number.');
+						if (params.kind === 'reopen') {
+							// Reopen a completed task: flip it back to open (clears the
+							// completion timestamp, keeps the checkpoint) and record the
+							// log entry with the reopen marker.
+							const openTask = backlog.findTaskByNumber(params.task, scope);
+							if (!openTask) {
+								const known = [...backlog.taskNumbers(scope).values()].join(', ');
+								throw new Error(`no task ${params.task} (tasks: ${known || 'none'})`);
+							}
+							if (!openTask.done) {
+								throw new Error(`task ${params.task} is already open; nothing to reopen.`);
+							}
+							backlog.setDone(params.task, false, scope);
+							mutated = true;
+							const openNumber = backlog.taskNumbers(scope).get(openTask.id) ?? openTask.id;
+							let reopenRecorded = false;
+							if (params.note) {
+								const now = new Date();
+								const date = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+								backlog.addLogEntry({ task: String(openNumber), date, note: params.note.trim(), kind: 'reopen' }, scope);
+								reopenRecorded = true;
+							}
+							output = state?.enabled
+								? `Reopened task ${openNumber} "${openTask.title}"${reopenRecorded ? ' and recorded the reopen log entry' : ''}. Continue with the next open task.`
+								: `Reopened task ${openNumber} "${openTask.title}" in ${todoPath}${reopenRecorded ? ' and recorded the reopen log entry' : ''}.`;
+							break;
+						}
 						const task = backlog.complete(params.task, scope);
 						mutated = true;
 						const number = backlog.taskNumbers(scope).get(task.id) ?? task.id;
