@@ -3313,6 +3313,8 @@ export default function (pi: ExtensionAPI) {
 		const previous = state;
 		const oldSessionId = ctx.sessionManager.getSessionId();
 		const oldSessionFile = ctx.sessionManager.getSessionFile();
+		const carriedDndOverride = dndOverride;
+		const carriedAutoOverride = autoOverride;
 		// The old session's model selection: a new session resolves its model
 		// and thinking level from the configured defaults (an empty session
 		// has nothing to restore from), so the rollover carries the selection
@@ -3355,6 +3357,11 @@ export default function (pi: ExtensionAPI) {
 				} catch {
 					// Reported in withSession, where the new session's UI lives.
 				}
+				// Rollover continues the same Ralph session even though Pi opens a
+				// new transcript. Restore explicit overrides before config resolution
+				// can replace them with directory defaults.
+				if (carriedDndOverride !== undefined) sm.appendCustomEntry(DND_OVERRIDE_TYPE, carriedDndOverride);
+				if (carriedAutoOverride !== undefined) sm.appendCustomEntry(AUTO_OVERRIDE_TYPE, carriedAutoOverride);
 				// The carried state: the new session's ralph file plus the
 				// continuedFrom lineage. Written before the new instance's
 				// session_start runs, so its branch scan restores exactly this

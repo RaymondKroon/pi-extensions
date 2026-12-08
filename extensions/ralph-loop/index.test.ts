@@ -2361,6 +2361,38 @@ describe('ralph-loop extension (SQLite-backed ralph format)', () => {
 			expect(dispatch?.text).toBe('/ralph rollover --now');
 		});
 
+		test.each([true, false])('rollover preserves session overrides against saved config (DND: %s)', async (dnd) => {
+			const fake = createFakePi();
+			extension(fake.pi as never);
+			const auto = dnd ? 'off' : 'on';
+			const configPath = join(dir, '.pi', 'ralph-loop.json');
+			const savedConfig = JSON.stringify({
+				contextThresholds: {}, dndMode: !dnd, autoMode: dnd ? 'on' : 'off', maxIterations: 10
+			});
+			await writeFile(configPath, savedConfig);
+			await writeFile(autoFile(), '# ralph v2\n\nG "Example goal" open\nGB\n  Finish the task.\n\nT 1 - "Finish the task."\n');
+			const fakeCtx = createFakeCtx(dir);
+			await fake.fire('session_start', fakeCtx.ctx, { reason: 'startup' });
+			const run = fake.commands.get('ralph')!.handler;
+			await run('start --goal', fakeCtx.ctx);
+			await run(`dnd ${dnd ? 'on' : 'off'}`, fakeCtx.ctx);
+			await run(`auto ${auto}`, fakeCtx.ctx);
+			await runRollover(fake, fakeCtx, '--now');
+			expect(fakeCtx.newSessionCalls).toHaveLength(1);
+
+			// This branch contains only setup entries, not the old session's commands.
+			const continued = createFakePi();
+			extension(continued.pi as never);
+			for (const reason of ['new', 'resume'] as const) {
+				await continued.fire('session_start', fakeCtx.ctx, { reason });
+				const guidance = await continued.fire('before_agent_start', fakeCtx.ctx, { systemPrompt: 'Base' });
+				expect(guidance).toMatchObject({ systemPrompt: expect.stringContaining(`Do Not Disturb ${dnd ? 'on' : 'off'} for this session`) });
+			}
+			await continued.commands.get('ralph')!.handler('auto', fakeCtx.ctx);
+			expect(fakeCtx.notifications.at(-1)?.message).toBe(`Ralph auto mode ${dnd ? 'on' : 'off'} for this session.`);
+			expect(await readFile(configPath, 'utf8')).toBe(savedConfig);
+		});
+
 		test('the rollover preserves the session’s model and thinking level', async () => {
 			const fake = createFakePi();
 			extension(fake.pi as never);

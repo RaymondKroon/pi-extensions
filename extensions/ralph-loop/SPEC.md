@@ -588,8 +588,9 @@ boundary dispatch):
    summary (carried `loopStart` vs on-disk backlog).
 3. `ctx.newSession({ parentSession, setup, withSession })`:
    - `setup(sm)`: copy the old `.db` to `<new session id>.db`, `addSource` +
-     save (the new session simply has its backlog file), then append the
-     carried `STATE_TYPE` entry via `sm.appendCustomEntry` — on the NEW
+     save (the new session simply has its backlog file), then append explicit
+     `/ralph dnd` and `/ralph auto` overrides and the carried `STATE_TYPE`
+     entry via `sm.appendCustomEntry` — on the NEW
      session's SessionManager — and record the old session's model selection
      (`sm.appendModelChange` / `sm.appendThinkingLevelChange`) so a later
      resume of the new session restores it natively. This must happen here,

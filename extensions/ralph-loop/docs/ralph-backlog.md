@@ -158,11 +158,11 @@ Open Ralph Home with bare `/ralph` and press `?` for the full, read-only
 command list. Press `Esc` to return to Home.
 
 - `/ralph dnd [on | off]` toggles Do Not Disturb with no argument, or sets it
-  explicitly for this session. It survives reload but doesn't change the
-  defaults in `/ralph config` or clear a pending decision.
+  explicitly for this session. It survives reload and Ralph rollover but
+  doesn't change the defaults in `/ralph config` or clear a pending decision.
 - `/ralph auto [on | off]` toggles Auto mode with no argument, or sets it
-  explicitly for this session. It survives reload without changing the
-  settings in `/ralph config`. It doesn't start, stop, or switch a loop
+  explicitly for this session. It survives reload and Ralph rollover without
+  changing the settings in `/ralph config`. It doesn't start, stop, or switch a loop
   by itself; use `/ralph start` or `/ralph stop` for that.
 - `/ralph pause` lets the current turn finish without starting another.
   `/ralph resume [note]` continues the loop or its pending recording turn.
