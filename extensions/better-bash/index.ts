@@ -1,7 +1,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
+  CONFIG_DIR_NAME,
   createBashToolDefinition,
   createLocalBashOperations,
+  getAgentDir,
   getShellConfig,
   isToolCallEventType,
 } from "@earendil-works/pi-coding-agent";
@@ -16,7 +18,8 @@ import { dirname, join } from "node:path";
  * better-bash — wait discipline for the bash tool.
  *
  *  1. Fails any bash (or powershell) tool call that does not specify a
- *     timeout, and hard-caps the timeout at MAX_TIMEOUT_SECONDS. The bash
+ *     timeout, and hard-caps the timeout at the configured foreground cap
+ *     (default 300s, see `better-bash.json`). The bash
  *     tool has no configurable default timeout, so this extension enforces
  *     one by blocking timeout-less calls and telling the model to retry
  *     with an explicit `timeout` (seconds). Timeouts above the cap are
@@ -29,7 +32,7 @@ import { dirname, join } from "node:path";
  *     and blocks the call if any of them is in DISALLOWED_COMMANDS (sleep)
  *     or if the command contains a busy-wait loop.
  *
- *  3. Because a single call is capped at MAX_TIMEOUT_SECONDS, long work runs
+ *  3. Because a single call is capped at the foreground cap, long work runs
  *     as a tracked background job: the bash tool (overridden by this
  *     extension) accepts `background: true`, which detaches the command
  *     (own session, output to a log file) and returns immediately with a
@@ -40,7 +43,7 @@ import { dirname, join } from "node:path";
  *  4. Waiting on jobs (or on external shell conditions) without
  *     busy-waiting:
  *
- *     - wait_for: block (up to the cap) until a job finishes (job: N) or a
+ *     - wait_for: block (up to the poll cap) until a job finishes (job: N) or a
  *                 shell condition exits 0 (command).
  *     - alarm:    schedule a later wake-up (timed, job-based, or
  *                 condition-based) so the agent can do other work now and
@@ -58,8 +61,69 @@ import { dirname, join } from "node:path";
  *     bare `&` operators, `$!`, and daemon launchers (nohup, disown,
  *     setsid) at command position are rejected with a reason, because
  *     fire-and-forget jobs lose their pid and exit code.
+ *
+ *  6. The caps are configurable in `better-bash.json` — global in the agent
+ *     directory, project-local in `<cwd>/.pi` (trusted projects only, wins
+ *     over global). Keys: `foregroundCapSeconds` (default 300) and
+ *     `pollWaitSeconds` (default 300, used by wait_for timeouts and alarm
+ *     delay/timeout). Resolved at session_start, since tool descriptions
+ *     embed the values.
  */
-const MAX_TIMEOUT_SECONDS = 300;
+const CONFIG_FILE_NAME = "better-bash.json";
+
+/** The two wait caps, in seconds. */
+export interface BashWaitLimits {
+  /** Hard cap for foreground bash/powershell `timeout` values. */
+  foregroundCapSeconds: number;
+  /** Default and maximum for wait_for timeouts and alarm delay/timeout. */
+  pollWaitSeconds: number;
+}
+
+export const DEFAULT_LIMITS: BashWaitLimits = {
+  foregroundCapSeconds: 300,
+  pollWaitSeconds: 300,
+};
+
+/** Directory holding the global config file (defaults to getAgentDir(); settable for tests). */
+let globalConfigDir: string | undefined;
+export function setGlobalConfigDir(dir: string | undefined): void {
+  globalConfigDir = dir;
+}
+
+/** Read one config file; missing, unreadable, or malformed files yield no settings. */
+function readLimitConfig(filePath: string): Partial<BashWaitLimits> {
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8")) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+    return parsed as Partial<BashWaitLimits>;
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Merge global and project settings into effective caps.
+ * Project values (trusted projects only) win key by key; anything missing or
+ * invalid falls back to the default for that key.
+ */
+export function resolveLimits(input?: {
+  projectDir?: string;
+  projectTrusted?: boolean;
+  agentDir?: string;
+}): BashWaitLimits {
+  const globalFile = readLimitConfig(join(input?.agentDir ?? globalConfigDir ?? getAgentDir(), CONFIG_FILE_NAME));
+  const projectFile =
+    input?.projectTrusted === false
+      ? {}
+      : readLimitConfig(join(input?.projectDir ?? process.cwd(), CONFIG_DIR_NAME, CONFIG_FILE_NAME));
+  const merged = { ...globalFile, ...projectFile };
+  const positive = (value: unknown, fallback: number): number =>
+    typeof value === "number" && Number.isFinite(value) && value >= 1 ? value : fallback;
+  return {
+    foregroundCapSeconds: positive(merged.foregroundCapSeconds, DEFAULT_LIMITS.foregroundCapSeconds),
+    pollWaitSeconds: positive(merged.pollWaitSeconds, DEFAULT_LIMITS.pollWaitSeconds),
+  };
+}
 
 /**
  * Commands that must never be executed via the bash tool.
@@ -1077,6 +1141,11 @@ export default function (pi: ExtensionAPI) {
   const alarms = new Map<string, AlarmEntry>();
   let alarmSeq = 0;
 
+  // Effective caps for the current session; resolved at session_start from
+  // better-bash.json (see resolveLimits). Tool descriptions embed them, so
+  // registration is deferred to session_start and uses these values.
+  let limits: BashWaitLimits = { ...DEFAULT_LIMITS };
+
   // ---- background jobs (bash background: true) ----
   const jobRegistries = new Map<string, JobRegistry>();
 
@@ -1355,6 +1424,11 @@ export default function (pi: ExtensionAPI) {
     }
   };
 
+  // ---- tool registration ----
+  // Deferred to session_start because the descriptions and clamps embed the
+  // resolved caps, which need ctx (cwd + project trust). Re-registering on
+  // later session_starts replaces the same names rather than duplicating.
+  const registerTools = () => {
   // ---- bash: override the built-in to add `background: true` ----
   const bashMeta = createBashToolDefinition(process.cwd());
   pi.registerTool({
@@ -1371,7 +1445,7 @@ export default function (pi: ExtensionAPI) {
     parameters: Type.Object({
       command: Type.String({ description: "Shell command to execute" }),
       timeout: Type.Optional(Type.Number({
-        description: `Seconds before the command is killed (max ${MAX_TIMEOUT_SECONDS} for foreground calls; with background: true it becomes the job's kill deadline and may exceed the cap).`,
+        description: `Seconds before the command is killed (max ${limits.foregroundCapSeconds} for foreground calls; with background: true it becomes the job's kill deadline and may exceed the cap).`,
       })),
       background: Type.Optional(Type.Boolean({
         description: "Run as a tracked background job and return immediately with the job id, pid, and log path. Use for work that may exceed the timeout cap.",
@@ -1465,7 +1539,7 @@ export default function (pi: ExtensionAPI) {
           "or a marker file the job writes when done) over `pgrep -f` — the polling shell's own " +
           "command line contains the pattern, so `pgrep -f` self-matches and the condition can never be true (use a bracket pattern like `pgrep -f 'cargo[ ]test'` if you must).",
       })),
-      timeout: Type.Optional(Type.Number({ description: `Max seconds to wait (default and max ${MAX_TIMEOUT_SECONDS}).` })),
+      timeout: Type.Optional(Type.Number({ description: `Max seconds to wait (default and max ${limits.pollWaitSeconds}).` })),
       interval: Type.Optional(Type.Number({ description: "Seconds between checks (default 2, min 1)." })),
     }),
     renderCall(args, theme) {
@@ -1538,7 +1612,19 @@ export default function (pi: ExtensionAPI) {
           details: { met: false, blocked: true },
         };
       }
-      const capMs = Math.min(Math.max(1, params.timeout ?? MAX_TIMEOUT_SECONDS), MAX_TIMEOUT_SECONDS) * 1000;
+      if (params.timeout != null && params.timeout > limits.pollWaitSeconds) {
+        return {
+          content: [{
+            type: "text",
+            text:
+              `Blocked: wait_for timeout ${params.timeout}s exceeds the poll cap of ${limits.pollWaitSeconds}s. ` +
+              `Re-run with timeout <= ${limits.pollWaitSeconds}, or split the wait (call wait_for again after it times out).`,
+          }],
+          isError: true,
+          details: { met: false, blocked: true },
+        };
+      }
+      const capMs = Math.max(1, params.timeout ?? limits.pollWaitSeconds) * 1000;
       const intervalMs = Math.max(1, params.interval ?? 2) * 1000;
       const start = Date.now();
       let checks = 0;
@@ -1658,7 +1744,7 @@ export default function (pi: ExtensionAPI) {
     description:
       "Schedule a later wake-up — timed (delay), job-based (job: N), or condition (command that exits 0) — so you can do other work and be interrupted when it fires. Pass cancel to remove one, list to see pending alarms, or repeat to keep a condition alarm polling until it is met.",
     parameters: Type.Object({
-      delay: Type.Optional(Type.Number({ description: `Seconds until a timed alarm fires (max ${MAX_TIMEOUT_SECONDS}).` })),
+      delay: Type.Optional(Type.Number({ description: `Seconds until a timed alarm fires (max ${limits.pollWaitSeconds}).` })),
       job: Type.Optional(Type.Number({
         description: "Id of a background job (from a background: true bash call) to wake on — fires when the job finishes, reporting its exit code and log path.",
       })),
@@ -1668,7 +1754,7 @@ export default function (pi: ExtensionAPI) {
           "Prefer `job` for tracked jobs; for external processes prefer a robust check (e.g. `[ ! -d /proc/$PID ]` or a marker file) over `pgrep -f`, which can match unrelated processes.",
       })),
       interval: Type.Optional(Type.Number({ description: "Seconds between condition checks (default 2, min 1)." })),
-      timeout: Type.Optional(Type.Number({ description: `For condition alarms: give up after this many seconds (default and max ${MAX_TIMEOUT_SECONDS}). Ignored with repeat.` })),
+      timeout: Type.Optional(Type.Number({ description: `For condition alarms: give up after this many seconds (default and max ${limits.pollWaitSeconds}). Ignored with repeat.` })),
       repeat: Type.Optional(Type.Boolean({ description: "Condition alarms only: on timeout, silently keep polling (re-arm) instead of waking you — you are woken only when the condition is met or you cancel. Use to wait for something that may take a long time (e.g. a human returning to the console)." })),
       note: Type.Optional(Type.String({ description: "Message to include when the alarm wakes you." })),
       cancel: Type.Optional(Type.String({ description: "Cancel the pending alarm with this id instead of scheduling a new one." })),
@@ -1738,13 +1824,37 @@ export default function (pi: ExtensionAPI) {
           return { content: [{ type: "text", text: `Blocked: ${guardError}` }], isError: true, details: undefined };
         }
       }
+      if (timed && params.delay! > limits.pollWaitSeconds) {
+        return {
+          content: [{
+            type: "text",
+            text:
+              `Blocked: alarm delay ${params.delay}s exceeds the poll cap of ${limits.pollWaitSeconds}s. ` +
+              `Re-run with delay <= ${limits.pollWaitSeconds}, or use a condition alarm with repeat — it keeps polling silently until the condition is met.`,
+          }],
+          isError: true,
+          details: undefined,
+        };
+      }
+      if (!timed && !params.repeat && params.timeout != null && params.timeout > limits.pollWaitSeconds) {
+        return {
+          content: [{
+            type: "text",
+            text:
+              `Blocked: alarm timeout ${params.timeout}s exceeds the poll cap of ${limits.pollWaitSeconds}s. ` +
+              `Re-run with timeout <= ${limits.pollWaitSeconds}, or pass repeat to keep polling until the condition is met (or the job finishes).`,
+          }],
+          isError: true,
+          details: undefined,
+        };
+      }
       const entry: AlarmEntry = {
         cancelled: false,
         controller: new AbortController(),
         kind: timed ? "timed" : params.job != null ? "job" : "condition",
         command: params.command,
         job: params.job,
-        delaySec: timed ? Math.min(Math.max(1, params.delay!), MAX_TIMEOUT_SECONDS) : undefined,
+        delaySec: timed ? Math.max(1, params.delay!) : undefined,
         intervalSec: timed ? undefined : Math.max(1, params.interval ?? 2),
         repeat: timed ? undefined : !!params.repeat,
         note,
@@ -1778,7 +1888,7 @@ export default function (pi: ExtensionAPI) {
       if (params.job != null) {
         const job = registry.jobs.get(params.job)!;
         const intervalMs = entry.intervalSec! * 1000;
-        const capMs = Math.min(Math.max(1, params.timeout ?? MAX_TIMEOUT_SECONDS), MAX_TIMEOUT_SECONDS) * 1000;
+        const capMs = Math.max(1, params.timeout ?? limits.pollWaitSeconds) * 1000;
         const repeat = entry.repeat!;
         const start = Date.now();
         void (async () => {
@@ -1815,7 +1925,7 @@ export default function (pi: ExtensionAPI) {
 
       const command = entry.command!;
       const intervalMs = entry.intervalSec! * 1000;
-      const capMs = Math.min(Math.max(1, params.timeout ?? MAX_TIMEOUT_SECONDS), MAX_TIMEOUT_SECONDS) * 1000;
+      const capMs = Math.max(1, params.timeout ?? limits.pollWaitSeconds) * 1000;
       const repeat = entry.repeat!;
       void (async () => {
         const start = Date.now();
@@ -1922,6 +2032,12 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", () => {
     for (const id of [...alarms.keys()]) cancelAlarm(id);
   });
+  };
+
+  pi.on("session_start", (_event, ctx) => {
+    limits = resolveLimits({ projectDir: ctx.cwd, projectTrusted: ctx.isProjectTrusted() });
+    registerTools();
+  });
 
   for (const toolName of GUARDED_TOOLS) {
     pi.on("tool_call", (event) => {
@@ -1936,7 +2052,7 @@ export default function (pi: ExtensionAPI) {
           reason:
             `Blocked: ${toolName} calls must specify a timeout. ` +
             `Re-run the same command with a "timeout" parameter (seconds) appropriate for the work, ` +
-            `e.g. timeout: 60 for quick commands, up to ${MAX_TIMEOUT_SECONDS} for long-running ones, ` +
+            `e.g. timeout: 60 for quick commands, up to ${limits.foregroundCapSeconds} for long-running ones, ` +
             `or background: true for work that may run longer.`,
         };
       }
@@ -1948,12 +2064,12 @@ export default function (pi: ExtensionAPI) {
         };
       }
 
-      if (!isBackground && typeof timeout === "number" && timeout > MAX_TIMEOUT_SECONDS) {
+      if (!isBackground && typeof timeout === "number" && timeout > limits.foregroundCapSeconds) {
         return {
           block: true,
           reason:
-            `Blocked: ${toolName} timeout ${timeout}s exceeds the hard cap of ${MAX_TIMEOUT_SECONDS}s. ` +
-            `Re-run with timeout <= ${MAX_TIMEOUT_SECONDS}, or split the work into smaller steps, ` +
+            `Blocked: ${toolName} timeout ${timeout}s exceeds the hard cap of ${limits.foregroundCapSeconds}s. ` +
+            `Re-run with timeout <= ${limits.foregroundCapSeconds}, or split the work into smaller steps, ` +
             `or re-run with background: true — the call returns immediately with a job id, pid, and log path; ` +
             `then use wait_for {job: N} to block until it finishes or alarm {job: N} to be woken later while you do other work.`,
         };
@@ -1986,7 +2102,7 @@ export default function (pi: ExtensionAPI) {
             block: true,
             reason:
               `Blocked: filesystem-root search (find ${rootFind}) — scanning the entire disk takes minutes ` +
-              `and will hit the ${MAX_TIMEOUT_SECONDS}s timeout cap. Scope the search to the directories you ` +
+              `and will hit the ${limits.foregroundCapSeconds}s timeout cap. Scope the search to the directories you ` +
               `actually mean (a project dir, $HOME, /tmp, …), or use fd/locate if available. ` +
               `\`find / -maxdepth 1\` is allowed.`,
           };

@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import betterBash from "./index.ts";
+import betterBash, { DEFAULT_LIMITS, resolveLimits, setGlobalConfigDir } from "./index.ts";
 import {
   auditPgrepCondition,
   auditPgrepSelfMatch,
@@ -29,19 +29,29 @@ afterEach(() => {
 
 function createJobHarness(sessionId: string, sessionDir: string) {
   const tools = new Map<string, any>();
+  const listeners = new Map<string, Array<(event: any, ctx: any) => unknown>>();
   const api = {
     registerTool: (tool: any) => tools.set(tool.name, tool),
-    on: () => {},
+    on: (event: string, handler: (event: any, ctx: any) => unknown) => {
+      const list = listeners.get(event) ?? [];
+      list.push(handler);
+      listeners.set(event, list);
+    },
     sendMessage: () => {},
   } as unknown as ExtensionAPI;
   betterBash(api);
   const ctx = {
     cwd: process.cwd(),
+    isProjectTrusted: () => false,
     sessionManager: {
       getSessionId: () => sessionId,
       getSessionDir: () => sessionDir,
     },
   };
+  // Keep limits hermetic (no better-bash.json anywhere) and start the session
+  // so the extension resolves caps and registers its tools.
+  setGlobalConfigDir(sessionDir);
+  for (const handler of listeners.get("session_start") ?? []) handler({ reason: "startup" }, ctx);
   return {
     schema(name: string) {
       const tool = tools.get(name);
@@ -500,6 +510,30 @@ describe("background-job recovery integration", () => {
     expect(resultText(await isolated.call("jobs", { action: "list" }))).toContain("j1  running");
     expect(resultText(await resumed.call("jobs", { action: "list" }))).toContain("j1  exited");
   }, 15_000);
+
+  test("over-cap waits are rejected with a reason, not clamped", async () => {
+    const sessionDir = createSessionDir();
+    const h = createJobHarness("reject-cap", sessionDir);
+
+    const w = await h.call("wait_for", { command: "false", timeout: 301 });
+    expect(w.isError).toBe(true);
+    expect(resultText(w)).toContain("wait_for timeout 301s exceeds the poll cap of 300s");
+
+    const a = await h.call("alarm", { command: "false", timeout: 301 });
+    expect(a.isError).toBe(true);
+    expect(resultText(a)).toContain("alarm timeout 301s exceeds the poll cap of 300s");
+
+    const d = await h.call("alarm", { delay: 301 });
+    expect(d.isError).toBe(true);
+    expect(resultText(d)).toContain("alarm delay 301s exceeds the poll cap of 300s");
+
+    // repeat ignores timeout, so an over-cap timeout is accepted there
+    const r = await h.call("alarm", { command: "false", timeout: 301, repeat: true });
+    expect(r.isError).toBeUndefined();
+    expect(resultText(r)).toContain("repeats until the condition is met");
+    const id = (r.details as { id: string }).id;
+    expect(resultText(await h.call("alarm", { cancel: id }))).toContain("Cancelled alarm");
+  }, 10_000);
 });
 
 describe("findDaemonLaunchers", () => {
@@ -533,5 +567,79 @@ describe("findRootSearch", () => {
   test("ignores find as a plain argument", () => {
     expect(findRootSearch("echo find /")).toBeNull();
     expect(findRootSearch("grep find /var/log/x")).toBeNull();
+  });
+});
+
+describe("resolveLimits", () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+    setGlobalConfigDir(undefined);
+  });
+
+  const tempDir = () => {
+    const dir = mkdtempSync(join(tmpdir(), "better-bash-config-"));
+    dirs.push(dir);
+    return dir;
+  };
+
+  const writeFile = (dir: string, content: unknown, sub = "") => {
+    const base = sub ? join(dir, sub) : dir;
+    mkdirSync(base, { recursive: true });
+    writeFileSync(join(base, "better-bash.json"), typeof content === "string" ? content : JSON.stringify(content));
+  };
+
+  test("falls back to defaults when no config exists", () => {
+    expect(resolveLimits({ agentDir: tempDir(), projectTrusted: false })).toEqual(DEFAULT_LIMITS);
+  });
+
+  test("global file overrides defaults per key", () => {
+    const agentDir = tempDir();
+    writeFile(agentDir, { foregroundCapSeconds: 600 });
+    expect(resolveLimits({ agentDir, projectTrusted: false })).toEqual({
+      foregroundCapSeconds: 600,
+      pollWaitSeconds: 300,
+    });
+  });
+
+  test("project file wins over global for trusted projects", () => {
+    const agentDir = tempDir();
+    const projectDir = tempDir();
+    writeFile(agentDir, { foregroundCapSeconds: 600, pollWaitSeconds: 120 });
+    writeFile(projectDir, { pollWaitSeconds: 60 }, ".pi");
+    expect(resolveLimits({ agentDir, projectDir, projectTrusted: true })).toEqual({
+      foregroundCapSeconds: 600,
+      pollWaitSeconds: 60,
+    });
+  });
+
+  test("project file is ignored for untrusted projects", () => {
+    const agentDir = tempDir();
+    const projectDir = tempDir();
+    writeFile(projectDir, { foregroundCapSeconds: 5, pollWaitSeconds: 5 }, ".pi");
+    expect(resolveLimits({ agentDir, projectDir, projectTrusted: false })).toEqual(DEFAULT_LIMITS);
+  });
+
+  test("invalid values fall back per key", () => {
+    const agentDir = tempDir();
+    writeFile(agentDir, { foregroundCapSeconds: "600", pollWaitSeconds: 0 });
+    expect(resolveLimits({ agentDir, projectTrusted: false })).toEqual(DEFAULT_LIMITS);
+  });
+
+  test("malformed or non-object files fall back to defaults", () => {
+    const agentDir = tempDir();
+    const projectDir = tempDir();
+    writeFile(agentDir, "{ not json");
+    writeFile(projectDir, [1, 2, 3], ".pi");
+    expect(resolveLimits({ agentDir, projectDir, projectTrusted: true })).toEqual(DEFAULT_LIMITS);
+  });
+
+  test("setGlobalConfigDir feeds the global lookup", () => {
+    const dir = tempDir();
+    writeFile(dir, { pollWaitSeconds: 45 });
+    setGlobalConfigDir(dir);
+    const limits = resolveLimits({ projectTrusted: false });
+    expect(limits.pollWaitSeconds).toBe(45);
+    expect(limits.foregroundCapSeconds).toBe(DEFAULT_LIMITS.foregroundCapSeconds);
   });
 });
