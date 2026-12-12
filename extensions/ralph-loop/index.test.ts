@@ -8664,4 +8664,93 @@ describe('ralph-loop extension (finish-up watchdog)', () => {
 		expect(fake.userMessages.length).toBe(steered + 1);
 		expect(statusLine(fakeCtx.widgets)).toContain('paused');
 	});
+
+	test('a no-work recording turn disarms the watchdog: no phantom reminder or abort in the next cycle', async () => {
+		const fake = createFakePi();
+		extension(fake.pi as never);
+		const fakeCtx = createFakeCtx(dir);
+
+		await steerFinishUp(fake, fakeCtx);
+
+		// A compliant finish-up records only with ralph tools: the allowance
+		// is never consumed. The run settles; the cycle is consumed and the
+		// fresh iteration starts.
+		for (let i = 0; i < 3; i++) {
+			await fake.fire('tool_execution_end', fakeCtx.ctx, { toolName: 'ralph_todo' });
+		}
+		await fake.fire('message_end', fakeCtx.ctx, { message: { role: 'assistant', stopReason: 'stop' } });
+		fakeCtx.usagePercent.value = 10;
+		await fake.fire('agent_settled', fakeCtx.ctx);
+		await flush();
+		expect(statusLine(fakeCtx.widgets)).toContain('iteration 2/10');
+
+		// The next task works, asks a decision, and settles over budget while
+		// blocked: the finish-up cycle is queued with its recording deferred
+		// (no prompt — the decision discussion is live).
+		fakeCtx.newRun();
+		await fake.fire('agent_start', fakeCtx.ctx);
+		const ask = fake.tools.get('ralph_request_decision') as { execute: (id: string, p: unknown, s?: unknown, u?: unknown, c?: unknown) => Promise<unknown> };
+		await ask.execute('t', { question: 'A or B?' }, undefined, undefined, fakeCtx.ctx);
+		fakeCtx.usagePercent.value = 55;
+		await fake.fire('agent_settled', fakeCtx.ctx);
+		await flush();
+		expect(statusLine(fakeCtx.widgets)).toContain('waiting');
+
+		// The user answers; the model keeps working in the fresh run. The
+		// stale allowance must not remind or abort: no finish-up instruction
+		// was ever delivered to this run (session 01a26c0c: the phantom
+		// reminder, then the enforcement abort of a legitimate commit step).
+		const before = fake.userMessages.length;
+		fakeCtx.newRun();
+		await fake.fire('agent_start', fakeCtx.ctx);
+		await workCalls(fake, fakeCtx, 20);
+		expect(fake.userMessages.length).toBe(before);
+		expect(fakeCtx.abortCalls.value).toBe(0);
+	});
+
+	test('a finish-up enforcement abort while blocked defers the recording to the resolve, instead of dropping it', async () => {
+		const fake = createFakePi();
+		extension(fake.pi as never);
+		const fakeCtx = createFakeCtx(dir);
+
+		await steerFinishUp(fake, fakeCtx);
+
+		// The model asks a new decision before recording: blockLoop drops the
+		// queued cycle (a new decision supersedes the mid-turn intercept).
+		const ask = fake.tools.get('ralph_request_decision') as { execute: (id: string, p: unknown, s?: unknown, u?: unknown, c?: unknown) => Promise<unknown> };
+		await ask.execute('t', { question: 'A or B?' }, undefined, undefined, fakeCtx.ctx);
+
+		// The blocked settle over budget re-queues the finish-up, deferred
+		// (no prompt — the decision discussion is live).
+		fakeCtx.usagePercent.value = 55;
+		await fake.fire('agent_settled', fakeCtx.ctx);
+		await flush();
+		expect(statusLine(fakeCtx.widgets)).toContain('waiting');
+
+		// The user answers; the model keeps working in the fresh run without
+		// resolving the decision. The finish-up the model saw before asking
+		// the question still binds it: the allowance exhausts (reminder
+		// steer), then one further work call enforces the abort.
+		const before = fake.userMessages.length;
+		fakeCtx.newRun();
+		await fake.fire('agent_start', fakeCtx.ctx);
+		await workCalls(fake, fakeCtx, 6);
+		await workCalls(fake, fakeCtx, 1);
+		expect(fakeCtx.abortCalls.value).toBe(1);
+
+		// The aborted run settles while still blocked: the lost recording
+		// prompt must be deferred to the resolve, not dropped — dropping it
+		// leaves the loop dead with a queued cycle and a pending decision.
+		await fake.fire('message_end', fakeCtx.ctx, { message: { role: 'assistant', stopReason: 'aborted' } });
+		await fake.fire('agent_settled', fakeCtx.ctx);
+		await flush();
+		expect(fake.userMessages.length).toBe(before + 1); // no re-delivery yet
+		expect(statusLine(fakeCtx.widgets)).toContain('waiting');
+
+		// The resolve steers the recording in, like the normal deferred path.
+		const resolve = fake.tools.get('ralph_resolve_decision') as typeof ask;
+		await resolve.execute('t', { resolution: 'A' }, undefined, undefined, fakeCtx.ctx);
+		expect(fake.userMessages.at(-1)?.text).toContain('Finish up now');
+		expect(fake.userMessages.at(-1)?.options).toEqual({ deliverAs: 'steer' });
+	});
 });

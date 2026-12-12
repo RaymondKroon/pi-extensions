@@ -2314,6 +2314,11 @@ export default function (pi: ExtensionAPI) {
 		// runs now, and the deferral must not leak into a later loop's
 		// ralph_resolve_decision steer.
 		recordingDeferred = false;
+		// The finish-up watchdog belongs to the loop that ran: its
+		// allowance must not arm a later loop's first recording turn.
+		finishUpWorkCallsLeft = undefined;
+		finishUpReminded = false;
+		finishUpAbort = false;
 		// A force stop can land while a cycle compaction is in flight; the
 		// pending ralph summary must not hijack a later, unrelated compaction
 		// (e.g. the user's own /compact).
@@ -4382,6 +4387,17 @@ export default function (pi: ExtensionAPI) {
 				queueCycle(ctx, 'context-limit', { record: false });
 				ctx.ui.notify('Ralph: context is over budget — the finish-up cycle is queued and runs when the decision is resolved.', 'info');
 			}
+			// Our own finish-up enforcement abort (the model ignored the
+			// reminder): the recording prompt was lost with the aborted run.
+			// The blocked window defers it — mark it deferred so
+			// ralph_resolve_decision steers it in when the block lifts, instead
+			// of dropping it here and sitting dead with a queued cycle and a
+			// pending decision (session 01a26c0c: the enforcement abort landed
+			// while the model worked without resolving the open decision).
+			if (finishUpAbort) {
+				finishUpAbort = false;
+				recordingDeferred = true;
+			}
 			return;
 		}
 		// An aborted run means the user pressed Escape: pause the loop
@@ -4534,7 +4550,19 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 		}
-		if (state.cycleQueued) {
+	if (state.cycleQueued) {
+			// The recording turn the finish-up watchdog was guarding has
+			// settled (or the cycle is consumed by another path): disarm it.
+			// The allowance belongs to the delivered recording prompt, not to
+			// the loop — a recording turn that only made ralph tool calls
+			// never consumes it, and a stale allowance would remind and then
+			// abort a later run in which no finish-up instruction was ever
+			// delivered (session 01a26c0c: a phantom "6 work tool calls"
+			// reminder, then the enforcement abort of a legitimate
+			// `git status` eleven minutes into the next task).
+			finishUpWorkCallsLeft = undefined;
+			finishUpReminded = false;
+			finishUpAbort = false;
 			// The progress-recording turn (context checkpoint or completion record)
 			// is an intentionally separate, docs-only turn. Once it settles, start
 			// the fresh iteration from that durable state rather than compacting or
