@@ -712,6 +712,7 @@ describe('list management (categories, update, delete)', () => {
 		expect(() => backlog.renameCategory('nope', 'x')).toThrow(/no list named "nope" \(lists: dossier, auth\)/);
 		expect(() => backlog.renameCategory('dossier', 'auth')).toThrow(/already exists/);
 		expect(() => backlog.renameCategory('dossier', '  ')).toThrow(/a list name is required/);
+		expect(() => backlog.renameCategory('dossier', '-')).toThrow(/cannot be "-"/);
 	});
 
 	test('createList makes an explicit empty list that survives a round-trip', () => {
@@ -722,9 +723,12 @@ describe('list management (categories, update, delete)', () => {
 		expect(backlog.render()).toContain('M list "Docs"');
 		const reloaded = Backlog.parse(backlog.render());
 		expect(reloaded.categories()).toContain('Docs');
-		// Rejects blank, spaced, and duplicate names.
+		// Rejects blank, "-", and duplicate names; spaced names round-trip
+		// quoted.
 		expect(() => backlog.createList('  ')).toThrow(/a list name is required/);
-		expect(() => backlog.createList('a b')).toThrow(/cannot be empty or contain spaces/);
+		expect(() => backlog.createList('-')).toThrow(/cannot be "-"/);
+		backlog.createList('a b');
+		expect(Backlog.parse(backlog.render()).categories()).toContain('a b');
 		expect(() => backlog.createList('Docs')).toThrow(/already exists/);
 		// Renaming an empty list updates the meta record.
 		expect(backlog.renameCategory('Docs', 'Notes')).toBe(0);

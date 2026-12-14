@@ -1727,12 +1727,13 @@ function suggestCategory(input: string): string {
 
 /**
  * The session category of an auto-mode loop: named after the pi session when
- * it has a name (spaces become dashes, since list names cannot contain
- * them); unnamed sessions use "General". A loop restarted in the same session
+ * it has a name (spaces are fine: the ralph format quotes such list names);
+ * unnamed sessions use "General". A loop restarted in the same session
  * continues the existing category instead of starting a new one.
  */
 function autoCategoryName(sessionName?: string): string {
-	return sessionName?.trim().replace(/\s+/g, '-').replace(/^-+|-+$/g, '') || 'General';
+	const name = sessionName?.trim() ?? '';
+	return name === '' || name === '-' ? 'General' : name;
 }
 
 type RalphImportOutcome =

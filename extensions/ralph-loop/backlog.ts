@@ -868,7 +868,7 @@ export class Backlog {
 	createList(name: string): void {
 		const target = name.trim();
 		if (!target) throw new Error('a list name is required');
-		if (target === '-' || /\s/.test(target)) throw new Error('a list name cannot be empty or contain spaces');
+		if (target === '-') throw new Error('a list name cannot be "-" (that means no list)');
 		if (this.categories().includes(target)) throw new Error(`a list named "${target}" already exists`);
 		const id = ((this.db.prepare('SELECT COALESCE(MAX(id), 0) AS next FROM meta').get() as { next: number }).next) + 1;
 		const position = ((this.db.prepare('SELECT COALESCE(MAX(position), 0) AS next FROM meta').get() as { next: number }).next) + 1;
@@ -1032,6 +1032,7 @@ export class Backlog {
 	renameCategory(oldName: string, newName: string): number {
 		const target = newName.trim();
 		if (!target) throw new Error('a list name is required');
+		if (target === '-') throw new Error('a list name cannot be "-" (that means no list)');
 		const renamed = this.listTasks().filter((task) => task.category === oldName);
 		const hasMeta = this.createdLists().includes(oldName);
 		if (renamed.length === 0 && !hasMeta) {

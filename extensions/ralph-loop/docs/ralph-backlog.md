@@ -191,8 +191,8 @@ The **auto loop** (the "Auto mode" setting in `/ralph config`: off / on) runs
 through the per-session ralph file with `ralph_todo`. It stores its state in a per-session file in the `ralph`
 directory of pi's global agent directory (`<session-id>.db`, like sessions
 in its `sessions` directory) and uses one session category per session, named
-after the pi session when it has a name (e.g. `Fix-login-flow`, spaces become
-dashes) or `General` for unnamed sessions (a restarted loop continues the same
+after the pi session when it has a name (e.g. `Fix login flow` — spaces are
+kept; the ralph format quotes spaced list names) or `General` for unnamed sessions (a restarted loop continues the same
 category). The loop works through **every list** in the file — `next`,
 `list`, and `complete` are unscoped (one global task numbering, each task
 shows its list) — while `add` records to the session's own list by default, so

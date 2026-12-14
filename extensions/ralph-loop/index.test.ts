@@ -6159,11 +6159,11 @@ GB
 
 		await startLoop(fake, fakeCtx);
 
-		// The category carries the session name (spaces become dashes: list
-		// names cannot contain spaces).
-		expect(readBacklog().createdLists()).toEqual(['Fix-login-flow']);
-		expect(fake.userMessages[0]!.text).toContain('your category "Fix-login-flow"');
-		expect(statusLine(fakeCtx.widgets)).toContain('category: Fix-login-flow');
+		// The category carries the session name verbatim (spaced list names are
+		// quoted in the ralph format).
+		expect(readBacklog().createdLists()).toEqual(['Fix login flow']);
+		expect(fake.userMessages[0]!.text).toContain('your category "Fix login flow"');
+		expect(statusLine(fakeCtx.widgets)).toContain('category: Fix login flow');
 	});
 
 	test('auto mode refuses a custom category', async () => {
