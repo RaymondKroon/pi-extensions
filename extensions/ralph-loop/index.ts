@@ -39,10 +39,16 @@ import {
 } from './backlog.ts';
 import { createTodosView, type TodosView } from './todos-view.ts';
 import { cycleAction } from './cycle-policy.ts';
+import { evidenceKey, findingKey, scoreHandoff, sourceKey, type Progress } from './progress.ts';
 import { loadChecks, parseChecks, repoRoot, reviewIssues, reviewSummary, saveChecks, verifyGoal } from './verification.ts';
 import { renderPrompt } from './prompt-template.ts';
 import { createRalphHome, type RalphHome } from './ralph-home.ts';
 import { RALPH_COMMANDS, RALPH_COMMAND_SUMMARY } from './ralph-commands.ts';
+
+const Finding = Type.Optional(Type.Object({
+	experiment: Type.String({ minLength: 1 }),
+	result: Type.String({ minLength: 1 })
+}, { description: 'Optional checkpoint evidence: a reproducible experiment and observed result, including a failed approach.' }));
 
 const STATE_TYPE = 'ralph-loop-state';
 const CONFIG_TYPE = 'ralph-loop-config';
@@ -191,7 +197,8 @@ function measureSessionHealth(ctx: ExtensionContext): SessionHealth {
 	}
 	let sizeMB = 0;
 	try {
-		sizeMB = statSync(ctx.sessionManager.getSessionFile()).size / 1048576;
+		const file = ctx.sessionManager.getSessionFile();
+		if (file) sizeMB = statSync(file).size / 1048576;
 	} catch {
 		// In-memory session: no file to measure.
 	}
@@ -225,6 +232,7 @@ interface RalphConfig {
 	contextThresholds: Record<string, number>;
 	dndMode: boolean;
 	maxIterations: number;
+	maxStalledIterations: number;
 	/**
 	 * Character guideline for checkpoint notes: over the cap, the checkpoint
 	 * tool result asks the model to re-record a condensed one, and the
@@ -302,7 +310,7 @@ interface ContinuedFrom {
 function isContinuedFrom(value: unknown): value is ContinuedFrom {
 	if (!value || typeof value !== 'object') return false;
 	const v = value as Partial<ContinuedFrom>;
-	return typeof v.sessionId === 'string' && typeof v.sessionPath === 'string' && v.iteration >= 1;
+	return typeof v.sessionId === 'string' && typeof v.sessionPath === 'string' && typeof v.iteration === 'number' && v.iteration >= 1;
 }
 
 /** The model selection a rollover captured from the old session, applied to the new runtime at the continued session's session_start. */
@@ -345,6 +353,10 @@ interface RalphState {
 	/** The TODO task number (from countTodoTasks) that taskIteration refers to. */
 	taskNumber?: number;
 	maxIterations: number;
+	maxStalledIterations?: number;
+	progress?: Progress;
+	pendingFindings?: string[];
+	stallPaused?: boolean;
 	/** Character guideline for checkpoint notes (from the loop's config; 0 disables feedback and injection caps). */
 	checkpointCapChars: number;
 	cycleQueued: boolean;
@@ -374,6 +386,8 @@ interface RalphState {
 	activeTaskTitle?: string;
 	worktreeNote?: string;
 	handoffRetried?: boolean;
+	/** A receipt for this iteration, not an iteration number inherited from an earlier run. */
+	checkpointKey?: string;
 	nudgedIds?: number[];
 	continuationPending?: boolean;
 	/** The next cycle boundary rolls the loop over to a new pi session instead of a same-session context cut (set by /ralph rollover; cleared by the rollover or --cancel). */
@@ -476,6 +490,12 @@ function isRalphState(value: unknown): value is RalphState {
 		(state.taskIteration === undefined || (typeof state.taskIteration === 'number' && state.taskIteration >= 1)) &&
 		(state.taskNumber === undefined || (typeof state.taskNumber === 'number' && state.taskNumber >= 1)) &&
 		(state.maxIterations === undefined || (typeof state.maxIterations === 'number' && state.maxIterations >= 1)) &&
+		(state.maxStalledIterations === undefined || isCheckpointCapChars(state.maxStalledIterations)) &&
+		(state.progress === undefined || (!!state.progress && isCheckpointCapChars(state.progress.streak) &&
+			isCheckpointCapChars(state.progress.scored) && typeof state.progress.reason === 'string' &&
+			Array.isArray(state.progress.seen) && state.progress.seen.every(key => typeof key === 'string'))) &&
+		(state.pendingFindings === undefined || (Array.isArray(state.pendingFindings) && state.pendingFindings.every(key => typeof key === 'string'))) &&
+		(state.nudgedIds === undefined || (Array.isArray(state.nudgedIds) && state.nudgedIds.every(Number.isInteger))) &&
 		(state.checkpointCapChars === undefined || isCheckpointCapChars(state.checkpointCapChars)) &&
 		typeof state.contextThreshold === 'number' &&
 		(state.dndMode === undefined || typeof state.dndMode === 'boolean') &&
@@ -592,6 +612,7 @@ function isRalphConfig(value: unknown): value is RalphConfig {
 		Object.values(config.contextThresholds).every(isContextThreshold) &&
 		typeof config.dndMode === 'boolean' &&
 		isMaxIterations(config.maxIterations) &&
+		isCheckpointCapChars(config.maxStalledIterations) &&
 		isCheckpointCapChars(config.checkpointCapChars) &&
 		typeof config.compactionMode === 'boolean' &&
 		isFinishUpWorkToolLimit(config.finishUpWorkToolLimit) &&
@@ -614,6 +635,7 @@ function isRalphConfigPartial(
 		(config.dndMode === undefined || typeof config.dndMode === 'boolean') &&
 		(config.autoApproveDecisions === undefined || typeof config.autoApproveDecisions === 'boolean') &&
 		(config.maxIterations === undefined || isMaxIterations(config.maxIterations)) &&
+		(config.maxStalledIterations === undefined || isCheckpointCapChars(config.maxStalledIterations)) &&
 		(config.checkpointCapChars === undefined || isCheckpointCapChars(config.checkpointCapChars)) &&
 		(config.compactionMode === undefined || typeof config.compactionMode === 'boolean') &&
 		(config.finishUpWorkToolLimit === undefined || isFinishUpWorkToolLimit(config.finishUpWorkToolLimit)) &&
@@ -645,6 +667,7 @@ function normalizeConfig(value: unknown): RalphConfig | undefined {
 			...rest,
 			dndMode: value.dndMode ?? legacyAutoApprove ?? DEFAULT_DND_MODE,
 			maxIterations: value.maxIterations ?? DEFAULT_MAX_ITERATIONS,
+			maxStalledIterations: value.maxStalledIterations ?? 0,
 			checkpointCapChars: value.checkpointCapChars ?? DEFAULT_CHECKPOINT_CAP_CHARS,
 			compactionMode: value.compactionMode ?? DEFAULT_COMPACTION_MODE,
 			finishUpWorkToolLimit: value.finishUpWorkToolLimit ?? DEFAULT_FINISH_UP_WORK_TOOL_LIMIT,
@@ -658,6 +681,7 @@ function normalizeConfig(value: unknown): RalphConfig | undefined {
 			contextThresholds: { [DEFAULT_MODEL_CONFIG_KEY]: value.contextThreshold },
 			dndMode: value.dndMode ?? value.autoApproveDecisions ?? DEFAULT_DND_MODE,
 			maxIterations: value.maxIterations ?? DEFAULT_MAX_ITERATIONS,
+			maxStalledIterations: 0,
 			checkpointCapChars: DEFAULT_CHECKPOINT_CAP_CHARS,
 			compactionMode: DEFAULT_COMPACTION_MODE,
 			finishUpWorkToolLimit: DEFAULT_FINISH_UP_WORK_TOOL_LIMIT,
@@ -673,6 +697,7 @@ function defaultConfig(): RalphConfig {
 		contextThresholds: {},
 		dndMode: DEFAULT_DND_MODE,
 		maxIterations: DEFAULT_MAX_ITERATIONS,
+		maxStalledIterations: 3,
 		checkpointCapChars: DEFAULT_CHECKPOINT_CAP_CHARS,
 		compactionMode: DEFAULT_COMPACTION_MODE,
 		finishUpWorkToolLimit: DEFAULT_FINISH_UP_WORK_TOOL_LIMIT,
@@ -790,7 +815,8 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 function parseConfigStore(value: unknown): RalphConfigStore | undefined {
 	if (!isPlainObject(value)) return undefined;
 	if (value.defaults !== undefined && !isPlainObject(value.defaults)) return undefined;
-	if (value.dirs !== undefined && !isPlainObject(value.dirs)) return undefined;
+	const isDirectories = (dirs: unknown): dirs is NonNullable<RalphConfigStore['dirs']> => isPlainObject(dirs) && Object.values(dirs).every(isPlainObject);
+	if (value.dirs !== undefined && !isDirectories(value.dirs)) return undefined;
 	return { defaults: value.defaults, dirs: value.dirs };
 }
 
@@ -1141,6 +1167,40 @@ function formatDecisionMessage(question: string, context?: string): string {
  */
 function automatedPrefix(): string {
 	return `${renderPrompt('prefix', {})}\n\n`;
+}
+
+function progressStart(cwd: string, todoPath: string, config: RalphConfig) {
+	const limit = config.maxStalledIterations;
+	const source = limit && sourceKey(cwd, todoPath);
+	return {
+		maxStalledIterations: limit,
+		progress: limit ? { streak: 0, scored: 0, seen: source ? [source] : [], reason: 'not yet scored' } : undefined
+	};
+}
+
+function progressAtHandoff(state: RalphState, current: Backlog, cwd: string) {
+	if (!state.maxStalledIterations || !state.cycleQueued || state.progress?.scored === state.iteration) return state.progress;
+	const scope = state.mode === 'auto' ? undefined : state.category;
+	const done = new Set(state.baseline.doneIds);
+	const tasks = current.listTasks(scope);
+	const signals = tasks.filter(task => task.done && !done.has(task.id)).map(task => 'done:' + task.id);
+	if (state.mode === 'goal' && baselineGoalPhase(state) !== 'execution' && goalPhaseChanged(state.baseline, current, scope)) {
+		for (const t of tasks.filter(t => !t.done)) signals.push(evidenceKey('plan', JSON.stringify([t.title, t.body])));
+	}
+	const source = sourceKey(cwd, state.todoPath);
+	if (source) signals.push(source);
+	return scoreHandoff(state.progress, state.iteration, signals.concat(state.pendingFindings ?? []));
+}
+
+function progressStatus(state?: RalphState) {
+	if (!state?.enabled) return '';
+	const p = state.progress;
+	const stalls = state.maxStalledIterations ? ` · stalled ${p?.streak ?? 0}/${state.maxStalledIterations}${p?.scored ? ' · ' + p.reason : ''}` : '';
+	const phase = baselineGoalPhase(state);
+	const remaining = state.maxIterations - state.iteration;
+	const review = phase === 'planning' ? 2 : phase === 'execution' ? 1 : 0;
+	const minimum = review + (state.cycleOn === 'task' ? Math.max(0, (state.baseline.openIds?.length ?? 0) - 1) : 0);
+	return stalls + (minimum > remaining ? ` · need ≥${minimum} more contexts${review ? ' including goal review' : ''}` : '');
 }
 
 function activeTask(state: RalphState, backlog: Backlog) {
@@ -2121,6 +2181,7 @@ export default function (pi: ExtensionAPI) {
 	const refreshCounts = (backlog: Backlog, category?: string) => {
 		taskCount = countTodoTasks(backlog, category);
 		goalState = goalStatus(backlog);
+		return taskCount;
 	};
 	/** The status counter's scope: the auto loop works through every list, the other loops are scoped to their category. */
 	const countCategory = (s?: RalphState) => (s && s.mode === 'auto' ? undefined : s?.category);
@@ -2284,7 +2345,7 @@ export default function (pi: ExtensionAPI) {
 		const idleContext = idleState !== 'off' ? ` · context: ${contextUsageLabel(ctx, contextThresholdFor(config, ctx))}` : '';
 		const status = !state?.enabled
 			? `${label}: ${idleState}${modifierSuffix}${contSuffix}${cycleSuffix}${idleContext}`
-			: `${label}: ${mode}${modifierSuffix}${contSuffix}${cycleSuffix} · iteration ${state.iteration}/${state.maxIterations}${state.category ? ` · category: ${state.category}` : ''}${taskCount ? ` · task: ${taskCount.current}/${taskCount.total}${taskCount.done ? ' (done)' : ''} (iteration ${state.taskIteration})` : ''}${state.mode === 'goal' && goalState ? ` · goal: ${goalState}` : ''} · context: ${contextUsageLabel(ctx, state.contextThreshold)}`;
+			: `${label}: ${mode}${modifierSuffix}${contSuffix}${cycleSuffix} · iteration ${state.iteration}/${state.maxIterations}${state.category ? ` · category: ${state.category}` : ''}${taskCount ? ` · task: ${taskCount.current}/${taskCount.total}${taskCount.done ? ' (done)' : ''} (iteration ${state.taskIteration})` : ''}${state.mode === 'goal' && goalState ? ` · goal: ${goalState}` : ''}${progressStatus(state)} · context: ${contextUsageLabel(ctx, state.contextThreshold)}`;
 
 		ctx.ui.setWidget('ralph-decision', state?.enabled && state.blocked ? decisionWidgetLines(state.mode === 'goal' && goalState === 'claimed') : undefined);
 		// Persistent reminder with the explicit options while paused; the status
@@ -2625,6 +2686,7 @@ export default function (pi: ExtensionAPI) {
 			task: Type.Optional(
 				Type.String({ description: 'Task number as shown by list/next (e.g. "3"); with list: that task\'s detail.' })
 			),
+			finding: Finding,
 			note: Type.Optional(Type.String({ description: 'Checkpoint note, log entry, or completion summary (with complete).' })),
 			title: Type.Optional(Type.String()),
 			body: Type.Optional(Type.String()),
@@ -2730,6 +2792,7 @@ export default function (pi: ExtensionAPI) {
 
 				let mutated = false;
 				let output: string;
+				let finding: string | undefined;
 				// Scope: the active loop's category when its backlog is the
 				// target — except the auto loop, which works through all lists
 				// (global numbering); the session backlog and idle reads are
@@ -2832,6 +2895,8 @@ export default function (pi: ExtensionAPI) {
 						if (!state?.enabled) throw new Error('checkpoint requires an active Ralph loop (start one with /ralph start).');
 						if (!params.task || !params.note?.trim()) throw new Error('checkpoint requires the task number and a note.');
 						const target = backlog.findTaskByNumber(params.task, scope);
+						if (target?.done) throw new Error('Cannot checkpoint a completed task.');
+						if (params.finding && target) finding = findingKey(String(target.id), params.finding.experiment, params.finding.result);
 						if (state.cycleQueued && state.activeTaskId && (target?.id !== state.activeTaskId || !activeTask(state, backlog))) {
 							throw new Error('The active task changed. Check the current task before checkpointing.');
 						}
@@ -2996,6 +3061,7 @@ export default function (pi: ExtensionAPI) {
 						output = `Moved task ${number} "${task.title}" ${params.direction} by ${steps}.`;
 						break;
 					}
+					default: throw new Error('Unsupported backlog action.');
 				}
 
 				if (mutated) {
@@ -3006,8 +3072,13 @@ export default function (pi: ExtensionAPI) {
 						const selected = params.action === 'checkpoint' && params.task
 							? backlog.findTaskByNumber(params.task, scope)
 							: params.action === 'move' ? undefined : activeTask(state, backlog);
-						if (state.activeTaskId !== selected?.id || state.activeTaskTitle !== selected?.title) {
-							persistState({ ...state, activeTaskId: selected?.id, activeTaskTitle: selected?.title });
+						const saving = params.action === 'checkpoint';
+						if (saving || state.activeTaskId !== selected?.id || state.activeTaskTitle !== selected?.title) {
+							persistState({
+								...state, activeTaskId: selected?.id, activeTaskTitle: selected?.title,
+								checkpointKey: saving && selected?.checkpoint ? evidenceKey(String(selected.id), selected.checkpoint) : undefined,
+								pendingFindings: finding ? [...new Set([...(state.pendingFindings ?? []), finding])] : state.pendingFindings
+							});
 						}
 					}
 				}
@@ -3044,6 +3115,7 @@ export default function (pi: ExtensionAPI) {
 				Type.Literal('complete'),
 				Type.Literal('withdraw')
 			]),
+			finding: Finding,
 			observations: Type.Optional(Type.Array(Type.Object({
 				criterion: Type.String(),
 				method: Type.Union([Type.Literal('visual'), Type.Literal('manual')]),
@@ -3069,6 +3141,7 @@ export default function (pi: ExtensionAPI) {
 
 				let mutated = false;
 				let output: string;
+				let finding: string | undefined;
 				switch (params.action) {
 					case 'show': {
 						if (!goal) {
@@ -3085,6 +3158,7 @@ export default function (pi: ExtensionAPI) {
 						}
 						if (!params.note?.trim()) throw new Error('checkpoint requires a note.');
 						if (!goal) throw new Error(`no goal in ${todoPath}`);
+						if (params.finding) finding = findingKey('goal', params.finding.experiment, params.finding.result);
 						backlog.setGoalCheckpoint(params.note.trim(), state.iteration);
 						mutated = true;
 						const base = `Checkpoint recorded for the goal (iteration ${state.iteration}). ${state.cycleQueued ? 'Stop after recording.' : 'Continue working.'}`;
@@ -3149,6 +3223,10 @@ export default function (pi: ExtensionAPI) {
 						throw new Error(`could not write ${todoPath}: ${error instanceof Error ? error.message : String(error)}`);
 					}
 					if (state?.enabled && state.todoPath === todoPath) {
+						if (params.action === 'checkpoint') {
+							persistState({ ...state, checkpointKey: evidenceKey('goal', params.note!.trim()),
+								pendingFindings: finding ? [...new Set([...(state.pendingFindings ?? []), finding])] : state.pendingFindings });
+						}
 						goalState = backlog.goal()?.status;
 						if (params.action === 'complete') awaitGoalReview(ctx, `${reviewSummary(backlog.goal()?.receipt)}\n${backlog.goal()?.evidence}`);
 						else {
@@ -3198,20 +3276,22 @@ export default function (pi: ExtensionAPI) {
 			stopLoop(ctx, 'Ralph goal loop stopped because the goal is complete');
 			return undefined;
 		}
-		refreshCounts(current, countCategory(state));
-		const taskChanged = state.taskNumber !== undefined && state.taskNumber !== taskCount.current;
+		const counts = refreshCounts(current, countCategory(state));
+		const taskChanged = state.taskNumber !== undefined && state.taskNumber !== counts.current;
 		const next: RalphState = {
 			...state,
 			baseline: snapshotBaselineFrom(current, countCategory(state)),
 			baselineTime: Date.now(),
 			iteration: state.iteration + 1,
+			pendingFindings: undefined,
 			nudgedIds: undefined,
 			continuationPending: false,
 			handoffRetried: false,
+			checkpointKey: undefined,
 			activeTaskId: activeTask(state, current)?.id,
 			worktreeNote: activeTask(state, current) ? worktreeNote(ctx.cwd) : undefined,
 			taskIteration: taskChanged ? 1 : state.taskIteration + 1,
-			taskNumber: currentTaskNumber(taskCount.current),
+			taskNumber: currentTaskNumber(counts.current),
 			cycleQueued: false,
 			cycleReason: undefined,
 			cycleCheckpointing: false,
@@ -3226,7 +3306,17 @@ export default function (pi: ExtensionAPI) {
 			reloadRequested: undefined
 		};
 		if (next.iteration > next.maxIterations) {
-			stopLoop(ctx, `Ralph loop stopped after reaching the maximum of ${next.maxIterations} iterations`);
+			const phase = baselineGoalPhase(next) ?? 'execution';
+			const restart = '/ralph start' + (state.mode === 'goal' ? ' --goal' : '') +
+				(state.category && state.mode !== 'auto' ? ' --category ' + JSON.stringify(state.category) : '');
+			stopLoop(ctx, `Ralph loop stopped after reaching the maximum of ${next.maxIterations} iterations. Next: ${phase}. Resume with ${restart}.`);
+			return undefined;
+		}
+		next.progress = progressAtHandoff(state, current, ctx.cwd);
+		if (next.progress && state.maxStalledIterations && next.progress.streak >= state.maxStalledIterations) {
+			const note = activeTask(state, current)?.checkpoint ?? current.goal()?.checkpoint;
+			persistState({ ...state, progress: next.progress, stallPaused: true, cycleCheckpointing: false });
+			pauseLoop(ctx, `Ralph paused: ${next.progress.streak} handoffs with ${next.progress.reason}. ${note?.slice(0,600) ?? 'Review the next task.'} Use /ralph resume with direction.`);
 			return undefined;
 		}
 		return { current, next };
@@ -3382,6 +3472,10 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify('No active Ralph loop to roll over.', 'info');
 			return;
 		}
+		if (state.paused || state.blocked) {
+			ctx.ui.notify('Resume or resolve the pending decision before rolling over.', 'warning');
+			return;
+		}
 		if (!ctx.isIdle()) {
 			ctx.ui.notify('Wait for the current agent run to finish before rolling over.', 'warning');
 			return;
@@ -3396,7 +3490,7 @@ export default function (pi: ExtensionAPI) {
 		const completion = completionSummary(current, state.loopStart, next.category, state.checkpointCapChars);
 		const previous = state;
 		const oldSessionId = ctx.sessionManager.getSessionId();
-		const oldSessionFile = ctx.sessionManager.getSessionFile();
+		const oldSessionFile = ctx.sessionManager.getSessionFile() ?? '';
 		const carriedDndOverride = dndOverride;
 		const carriedAutoOverride = autoOverride;
 		// The old session's model selection: a new session resolves its model
@@ -3463,10 +3557,10 @@ export default function (pi: ExtensionAPI) {
 			// live runtime now, since a fresh session otherwise starts on the
 			// configured defaults.
 				if (carriedSelection) sm.appendModelChange(carriedSelection.provider, carriedSelection.modelId);
-				if (carriedSelection.thinkingLevel) sm.appendThinkingLevelChange(carriedSelection.thinkingLevel);
+				if (carriedSelection?.thinkingLevel) sm.appendThinkingLevelChange(carriedSelection.thinkingLevel);
 				return Promise.resolve();
 			},
-			withSession: (rctx) => {
+			withSession: async (rctx) => {
 				const todoPath = autoTodoPath(rctx);
 				const carried: RalphState = {
 					...next,
@@ -3533,17 +3627,18 @@ export default function (pi: ExtensionAPI) {
 		// A restarted loop continues the session's existing category.
 		if (!backlog.categories().includes(category)) backlog.createList(category);
 		backlog.save(todoPath);
-		refreshCounts(backlog);
+		const counts = refreshCounts(backlog);
 			const next: RalphState = {
 				enabled: true,
 				todoPath,
 				// The auto loop's diff scope is every list (countCategory).
+				...progressStart(ctx.cwd, todoPath, config),
 				loopStart: snapshotLoopStartFrom(backlog),
 				baseline: snapshotBaselineFrom(backlog),
 				baselineTime: Date.now(),
 				iteration: 1,
 				taskIteration: 1,
-				taskNumber: currentTaskNumber(taskCount.current),
+				taskNumber: currentTaskNumber(counts.current),
 				maxIterations: config.maxIterations,
 				checkpointCapChars: config.checkpointCapChars,
 				contextThreshold: contextThresholdFor(config, ctx),
@@ -3679,16 +3774,17 @@ export default function (pi: ExtensionAPI) {
 				// Persist the (possibly new or list-extended) backlog.
 				backlog.save(todoPath);
 			}
-			refreshCounts(backlog, category);
+			const counts = refreshCounts(backlog, category);
 			const next: RalphState = {
 				enabled: true,
 				todoPath,
+				...progressStart(ctx.cwd, todoPath, config),
 				loopStart: snapshotLoopStartFrom(backlog, category),
 				baseline: snapshotBaselineFrom(backlog, category),
 				baselineTime: Date.now(),
 				iteration: 1,
 				taskIteration: 1,
-				taskNumber: currentTaskNumber(taskCount.current),
+				taskNumber: currentTaskNumber(counts.current),
 				maxIterations: config.maxIterations,
 				checkpointCapChars: config.checkpointCapChars,
 				contextThreshold: contextThresholdFor(config, ctx),
@@ -3904,6 +4000,8 @@ export default function (pi: ExtensionAPI) {
 		// Sessions created before the config entry retain their last active setting.
 		if (state && !hasSessionConfig) {
 			config = {
+				...defaultConfig(),
+				maxStalledIterations: state.maxStalledIterations ?? 0,
 				contextThresholds: { [DEFAULT_MODEL_CONFIG_KEY]: state.contextThreshold },
 				dndMode: state.dndMode,
 				maxIterations: state.maxIterations,
@@ -3989,15 +4087,15 @@ export default function (pi: ExtensionAPI) {
 					stopLoop(ctx, 'Ralph loop stopped because all TODO items are complete');
 					return;
 				}
-				refreshCounts(current, countCategory(state));
+				const counts = refreshCounts(current, countCategory(state));
 				if (state.mode === 'goal' && goalState === 'claimed' && !state.blocked) {
-					awaitGoalReview(ctx, current.goal()?.evidence);
+					awaitGoalReview(ctx, `${reviewSummary(current.goal()?.receipt)}\n${current.goal()?.evidence}`);
 				}
 				// Re-sync the per-task counter after a reload in case the TODO moved on.
-				if (state.taskNumber !== undefined && state.taskNumber !== taskCount.current) {
-					state = { ...state, taskNumber: currentTaskNumber(taskCount.current), taskIteration: 1 };
+				if (state.taskNumber !== undefined && state.taskNumber !== counts.current) {
+					state = { ...state, taskNumber: currentTaskNumber(counts.current), taskIteration: 1 };
 				} else if (state.taskNumber === undefined) {
-					state = { ...state, taskNumber: currentTaskNumber(taskCount.current) };
+					state = { ...state, taskNumber: currentTaskNumber(counts.current) };
 				}
 			} catch {
 				// The normal iteration path will surface a readable TODO error.
@@ -4382,7 +4480,8 @@ export default function (pi: ExtensionAPI) {
 	// cycle resumes its recording/cut rather than silently skipping that work.
 	const resumePausedLoop = (ctx: ExtensionContext, note?: string): string | undefined => {
 		if (!state?.enabled || !state.paused || state.blocked) return;
-		persistState({ ...state, paused: false });
+		persistState({ ...state, paused: false, stallPaused: false,
+			progress: state.stallPaused && state.progress ? { ...state.progress, streak: 0 } : state.progress });
 		updateStatus(ctx);
 		if (deferredFreshIteration) {
 			const finish = deferredFreshIteration;
@@ -4669,7 +4768,8 @@ export default function (pi: ExtensionAPI) {
 						const goal = state.mode === 'goal' && !goalPhaseChanged(state.baseline, saved, state.category)
 							&& baselineGoalPhase(state) !== 'execution' ? saved.goal() : undefined;
 						const target = task ?? goal;
-						if (target && (!target.checkpoint?.trim() || target.checkpointIteration !== state.iteration)) {
+						if (target && (!target.checkpoint?.trim() || target.checkpointIteration !== state.iteration ||
+							state.checkpointKey !== evidenceKey(task ? String(task.id) : 'goal', target.checkpoint))) {
 							if (!state.handoffRetried) {
 								persistState({ ...state, handoffRetried: true });
 								sendRecordingPrompt(ctx);
@@ -4853,10 +4953,6 @@ export default function (pi: ExtensionAPI) {
 					);
 					return;
 				}
-				if (state.iteration >= state.maxIterations) {
-					stopLoop(ctx, `Ralph loop stopped after completing iteration ${state.iteration}/${state.maxIterations}`);
-					return;
-				}
 				queueCycle(ctx, 'iteration-ended');
 				return;
 			}
@@ -4906,6 +5002,8 @@ export default function (pi: ExtensionAPI) {
 		const displayValue = (id: string, cfg: RalphConfig): string =>
 			id === 'contextThreshold'
 				? contextThresholdLabel(contextThresholdFor(cfg, ctx))
+			: id === 'maxStalledIterations'
+				? String(cfg.maxStalledIterations)
 			: id === 'maxIterations'
 				? String(cfg.maxIterations)
 				: id === 'checkpointCapChars'
@@ -4938,6 +5036,8 @@ export default function (pi: ExtensionAPI) {
 					}
 				: id === 'maxIterations'
 					? { ...cfg, maxIterations: Number.parseInt(value, 10) }
+				: id === 'maxStalledIterations'
+					? { ...cfg, maxStalledIterations: Number(value) }
 					: id === 'checkpointCapChars'
 						? { ...cfg, checkpointCapChars: Number.parseInt(value, 10) }
 				: id === 'compactionMode'
@@ -4964,6 +5064,8 @@ export default function (pi: ExtensionAPI) {
 				? contextThresholdLabel(contextThresholdFor(next, ctx))
 				: id === 'maxIterations'
 					? `maximum iterations ${next.maxIterations}`
+				: id === 'maxStalledIterations'
+					? `stalled iteration limit ${next.maxStalledIterations}`
 				: id === 'checkpointCapChars'
 					? `checkpoint note guideline ${next.checkpointCapChars} chars`
 					: id === 'compactionMode'
@@ -5018,7 +5120,7 @@ export default function (pi: ExtensionAPI) {
 			{
 				id: 'maxIterations',
 				label: 'Maximum iterations',
-				description: 'Stop Ralph after this many completed iterations.',
+				description: 'Absolute context limit, including planning and review. Use 30 for a longer run.',
 				currentValue: String(config.maxIterations),
 				submenu: (currentValue, done) =>
 					numericSettingSubmenu(
@@ -5173,7 +5275,18 @@ export default function (pi: ExtensionAPI) {
 						},
 						done
 					)
-			}
+			},
+			{
+				id: 'maxStalledIterations',
+				label: 'Stalled iteration limit',
+				description: 'Pause after consecutive handoffs with no new evidence; 0 disables the guard.',
+				currentValue: String(config.maxStalledIterations),
+				submenu: (current, done) => numericSettingSubmenu('Stalled iterations (0 disables)', current, value => {
+					if (value.trim() && isCheckpointCapChars(Number(value))) return String(Number(value));
+					ctx.ui.notify('Enter a nonnegative whole number.', 'error');
+					return undefined;
+				}, done)
+			},
 		];
 
 		await ctx.ui.custom((tui, theme, _kb, done) => {
@@ -5213,6 +5326,7 @@ export default function (pi: ExtensionAPI) {
 								cycleOn,
 								dndMode: effectiveDndMode(),
 								maxIterations: next.maxIterations,
+								maxStalledIterations: next.maxStalledIterations,
 								contextThreshold: contextThresholdFor(next, ctx)
 							});
 						}
@@ -5529,8 +5643,9 @@ export default function (pi: ExtensionAPI) {
 					const issues = command === 'review' && goal?.receipt
 						? await reviewIssues(ctx.cwd, getAgentDir(), goal.body, goal.receipt) : undefined;
 					const warnings = issues ? [...issues.errors, ...issues.warnings].map(s => 'Warning: ' + s) : [];
+					const selected = active && activeTask(active, backlog);
 					const result = command === 'next'
-						? nextTaskPreview(backlog, todoPath === sessionPath, countCategory(active))
+						? selected ? formatNextTask(backlog, selected, countCategory(active)) : nextTaskPreview(backlog, todoPath === sessionPath, countCategory(active))
 						: goal?.status === 'claimed'
 							? [...warnings, reviewSummary(goal.receipt), formatGoal(goal), 'Use /ralph approve or /ralph reject <reason>.'].join('\n\n')
 							: 'Nothing is waiting for your review.';
@@ -5649,6 +5764,16 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			if (command === 'config') {
+				if (commandArgs[1] === 'long-run') {
+					if (!ctx.hasUI || !await ctx.ui.confirm('Apply long-run preset to this directory?',
+						'Use budget cycling in all modes, 30 contexts and a stall limit of 3. Keep your context threshold.')) return;
+					const next = { ...config, cycleOn: { ...DEFAULT_CYCLE_ON }, maxIterations: 30, maxStalledIterations: 3 };
+					persistConfig(ctx, next);
+					if (state?.enabled) persistState({ ...state, cycleOn: 'budget', maxIterations: 30, maxStalledIterations: 3 });
+					updateStatus(ctx);
+					ctx.ui.notify('Ralph long-run preset applied.', 'info');
+					return;
+				}
 				if (commandArgs[1] === 'checks') {
 					try {
 						const root = repoRoot(ctx.cwd);
@@ -5696,7 +5821,7 @@ export default function (pi: ExtensionAPI) {
 									? `${loopName} will stop after the current iteration`
 									: state.cycleQueued
 										? `${loopName} is starting a fresh iteration`
-										: `${loopName} is active · iteration ${state.iteration}/${state.maxIterations}${taskCount ? ` · task: ${taskCount.current}/${taskCount.total}${taskCount.done ? ' (done)' : ''} (iteration ${state.taskIteration})` : ''}${state.mode === 'goal' && goalState ? ` · goal: ${goalState}` : ''}${state.continuedFrom ? ` · continued from session ${state.continuedFrom.sessionId} (iteration ${state.continuedFrom.iteration} carried over)` : ''}`) +
+										: `${loopName} is active · iteration ${state.iteration}/${state.maxIterations}${taskCount ? ` · task: ${taskCount.current}/${taskCount.total}${taskCount.done ? ' (done)' : ''} (iteration ${state.taskIteration})` : ''}${state.mode === 'goal' && goalState ? ` · goal: ${goalState}` : ''}${state.continuedFrom ? ` · continued from session ${state.continuedFrom.sessionId} (iteration ${state.continuedFrom.iteration} carried over)` : ''}`) + progressStatus(state) +
 					// Shown in every loop-active state (paused, blocked, cycle boundary, and
 					// running): the rollover limits are decided at the boundaries, where the
 					// limits matter most.

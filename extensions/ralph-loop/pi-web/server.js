@@ -533,6 +533,9 @@ function validateConfig(value) {
 	if (typeof value.maxIterations !== "number" || !Number.isInteger(value.maxIterations) || value.maxIterations < 1) {
 		throw new Error("invalid maxIterations (positive whole number)");
 	}
+	if (value.maxStalledIterations !== undefined && (!Number.isInteger(value.maxStalledIterations) || value.maxStalledIterations < 0)) {
+		throw new Error("invalid maxStalledIterations");
+	}
 	if (typeof value.compactionMode !== "boolean") throw new Error("invalid compactionMode");
 	if (value.autoMode !== "off" && value.autoMode !== "on") throw new Error("invalid autoMode");
 	if (!isCycleOn(value.cycleOn)) throw new Error("invalid cycleOn (tasks/goal/auto must be task or budget)");

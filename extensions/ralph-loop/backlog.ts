@@ -563,7 +563,7 @@ export class Backlog {
 				let logKind: 'done' | 'reopen' = 'done';
 				if (tokens.length === 5) {
 					if (tokens[4] !== 'done' && tokens[4] !== 'reopen') fail(`invalid log kind "${tokens[4]}" (expected done or reopen)`);
-					logKind = tokens[4];
+					logKind = tokens[4] === 'reopen' ? 'reopen' : 'done';
 				}
 				block = { kind: 'log-note', id, ref, date, logKind, lines: [] };
 			} else if (tag === 'G') {
@@ -1613,7 +1613,7 @@ export function formatBacklog(backlog: Backlog, category?: string, options: Back
 	// completions (by completion timestamp; undated ones count as oldest), so
 	// the list stays bounded in long sessions. Older ones collapse into a
 	// counter line whose number ranges point at task: <n> / search.
-	let recentDoneIds: Set<number> | null = null;
+	const recentDoneIds = new Set<number>();
 	let olderDone: Task[] = [];
 	if (verbose) {
 		const done = tasks.filter((task) => task.done);
@@ -1628,13 +1628,13 @@ export function formatBacklog(backlog: Backlog, category?: string, options: Back
 				return b.position - a.position;
 			})
 			.slice(0, RECENT_COMPLETED_WINDOW);
-		recentDoneIds = new Set(recent.map((task) => task.id));
+		for (const task of recent) recentDoneIds.add(task.id);
 		olderDone = done.filter((task) => !recentDoneIds.has(task.id));
 	}
 	for (const task of tasks) {
 		const entries = backlog.listLogEntriesForTask(task.id);
 		if (!verbose && task.done && entries.length > 0) continue;
-		if (verbose && task.done && !recentDoneIds!.has(task.id)) continue;
+		if (verbose && task.done && !recentDoneIds.has(task.id)) continue;
 		const marker = task.done ? '[x]' : '[ ]';
 		const number = `${numbers.get(task.id) ?? '?'} `;
 		const cat = task.category ? ` [${task.category}]` : '';
@@ -1644,7 +1644,7 @@ export function formatBacklog(backlog: Backlog, category?: string, options: Back
 		}
 	}
 	if (verbose && olderDone.length > 0) {
-		const range = numberRanges(olderDone.map((task) => numbers.get(task.id) ?? task.id));
+		const range = numberRanges(olderDone.map((task) => Number(numbers.get(task.id) ?? task.id)));
 		lines.push(
 			olderDone.length === 1
 				? `+ 1 older completed task (number ${range})`

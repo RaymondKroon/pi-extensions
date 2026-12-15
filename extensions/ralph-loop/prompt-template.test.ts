@@ -105,6 +105,27 @@ describe('prompt-template', () => {
 		expect(commitBudget.slice(2, -budgetOnly.slice(2).length)).toBe(commitPrefix);
 	});
 
+	test('each loop phase renders only its instructions, with a single resume packet', () => {
+		for (const mode of ['tasks', 'auto', 'planning', 'execution', 're-evaluation']) {
+			for (const task of [true, false]) for (const dndMode of [true, false]) {
+				const isAuto = mode === 'auto';
+				const isGoal = !isAuto && mode !== 'tasks';
+				const execution = !isGoal || mode === 'execution';
+				const text = renderPrompt('iteration', {
+					loopWord: 'loop', isGoal, isAuto, phase: isGoal ? mode : '', category: 'General', categoryScope: '',
+					contextNote: 'Resume.', backlogNote: 'Backlog.', goalBlock: 'Goal.', resumePacket: 'SELECTED_TASK',
+					decisionNote: renderPrompt('decision-note', { dndMode }),
+					closeStep: renderPrompt('close-step', { commit: true, task })
+				});
+				expect(text.match(/SELECTED_TASK/g)?.length ?? 0).toBe(execution ? 1 : 0);
+				expect(text.includes('Do Not Disturb is on')).toBe(dndMode);
+				expect(text.includes('stop working when the commit is made')).toBe(execution && task);
+				expect(text.includes('continue with the next open task')).toBe(execution && !task);
+				expect(text).not.toMatch(/project skill|project extension|clean review of the repository|action "next"/);
+			}
+		}
+	});
+
 	test('every placeholder in a template referenced in index.ts is provided by its renderPrompt call', () => {
 		const source = readFileSync(join(import.meta.dirname, 'index.ts'), 'utf8');
 		const calls = [...source.matchAll(/renderPrompt\('([\w-]+)',\s*\{((?:[^{}]|\$\{[^}]*\})*)\}/g)];

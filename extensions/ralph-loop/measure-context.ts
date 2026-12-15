@@ -23,6 +23,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import ext from './index.ts';
+import { renderPrompt } from './prompt-template.ts';
 
 const require = createRequire(import.meta.url);
 const pkgDir = dirname(require.resolve('@earendil-works/pi-coding-agent/package.json'));
@@ -40,6 +41,8 @@ const tools: CapturedTool[] = [];
 const pi = {
 	registerTool: (t: CapturedTool) => tools.push(t),
 	registerCommand: () => {},
+	registerFlag: () => {},
+	events: { on: () => {} },
 	on: () => {},
 	sendMessage: () => {},
 	sendUserMessage: () => {},
@@ -86,6 +89,23 @@ const baseTok = tok(promptFor(builtinNames)); // pi base, no ralph at all
 const idleTok = tok(promptFor(idleNames));
 const activeTok = tok(promptFor(activeNames));
 
+console.log('=== Initial iteration prompt (same sample task; chars/4 if tokenizer unavailable) ===');
+for (const mode of ['tasks','auto','planning','execution','re-evaluation']) {
+	const isAuto = mode === 'auto';
+	const isGoal = !isAuto && mode !== 'tasks';
+	const contextNote = renderPrompt(isAuto ? 'context-note-auto' : 'context-note', {
+		reason: 'first', cycleNoteClause: '', checkpointHandoff: true
+	});
+	const iteration = renderPrompt('iteration', {
+		loopWord: isAuto ? 'auto loop' : isGoal ? 'goal loop' : 'loop',
+		isAuto, isGoal, phase: isGoal ? mode : '', contextNote, category: 'General', categoryScope: '',
+		goalBlock: 'Goal: fix the parser.', backlogNote: 'The backlog is accessible with the ralph_todo tool.',
+		resumePacket: '', decisionNote: renderPrompt('decision-note', { dndMode: false }),
+		closeStep: renderPrompt('close-step', { commit: true, task: false })
+	});
+	const text = `${renderPrompt('prefix', {})}\n\n${iteration}`;
+	console.log(`  ${mode.padEnd(18)} ${text.length} characters, ${tok(text)} tok`);
+}
 console.log('=== Tool definitions (per API request) ===');
 for (const t of tools) {
 	const n = tok(JSON.stringify({ name: t.name, description: t.description, parameters: t.parameters }));

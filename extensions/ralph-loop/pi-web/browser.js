@@ -627,6 +627,11 @@ class PiWebRalphPanel extends HTMLElement {
 
 		const rows = el("dl", "rows");
 		if (goal.body) rows.append(row("Goal", goal.body, true));
+		for (const item of goal.receipt?.observations ?? []) {
+			rows.append(row(item.status === "needs-human" ? "Needs human review" : "Model observed",
+				[item.criterion, item.steps, "Expected: " + item.expected, item.actual, item.artifact].filter(Boolean).join("\n"), true));
+		}
+		for (const check of goal.receipt?.checks ?? []) rows.append(row(check.id, "Passed at claim"));
 		if (goal.evidence) rows.append(row("Evidence", goal.evidence, true));
 		if (goal.checkpoint) rows.append(row("Checkpoint", goal.checkpoint, true));
 		card.append(rows);
@@ -741,6 +746,7 @@ class PiWebRalphPanel extends HTMLElement {
 			if (typeof config.autoMode === "string") rows.append(row("Auto mode", config.autoMode));
 			if (typeof config.dndMode === "boolean") rows.append(row("Do Not Disturb", config.dndMode ? "on" : "off"));
 			if (typeof config.maxIterations === "number") rows.append(row("Max iterations", String(config.maxIterations)));
+			if (typeof config.maxStalledIterations === "number") rows.append(row("Stall limit", String(config.maxStalledIterations)));
 			if (typeof config.compactionMode === "boolean") rows.append(row("Compaction", config.compactionMode ? "on" : "off"));
 			if (config.cycleOn && typeof config.cycleOn === "object") {
 				for (const [mode, value] of Object.entries(config.cycleOn)) rows.append(row(`Cycle (${mode})`, String(value)));
@@ -915,7 +921,7 @@ class PiWebRalphPanel extends HTMLElement {
 		const status = this.data?.status;
 		const configResult = status?.config;
 		const sources = status?.sources ?? { dir: null, defaults: null };
-		const config = configResult?.config ?? status?.session?.config ?? {};
+		const config = configResult?.config ?? status?.session?.config;
 		// The session's active model key (provider/modelId), like the TUI's
 		// modelConfigKey; the default-model key when the session has none.
 		const modelKey = status?.session?.modelKey ?? DEFAULT_MODEL_CONFIG_KEY;
@@ -926,11 +932,12 @@ class PiWebRalphPanel extends HTMLElement {
 		const displayValues = (raw) => {
 		const cfg = raw ?? {};
 		// cycleOn ?? rotateOn mirrors the TUI's normalizeConfig legacy mapping.
-		const cycleOn = migrateCycleOn(cfg.cycleOn ?? cfg.rotateOn, builtIn.cycleOn);
+		const cycleOn = migrateCycleOn(cfg.cycleOn ?? cfg.rotateOn, raw ? builtIn.cycleOn : { tasks: "budget", goal: "budget", auto: "budget" });
 		const threshold = cfg.contextThresholds?.[modelKey] ?? cfg.contextThresholds?.[DEFAULT_MODEL_CONFIG_KEY] ?? 0.5;
 			return {
 				contextThreshold: String(Number((threshold * 100).toFixed(10))),
 				maxIterations: String(cfg.maxIterations ?? builtIn.maxIterations),
+				maxStalledIterations: String(cfg.maxStalledIterations ?? (raw ? 0 : 3)),
 				compactionMode: (cfg.compactionMode ?? builtIn.compactionMode) === true,
 				dndMode: (cfg.dndMode ?? builtIn.dndMode) === true,
 				autoMode: (cfg.autoMode ?? builtIn.autoMode) === "on",
@@ -971,6 +978,9 @@ class PiWebRalphPanel extends HTMLElement {
 					validate: (value) =>
 						Number.isInteger(Number(value.trim())) && Number(value.trim()) >= 1 ? undefined : "Maximum iterations must be a positive whole number.",
 				},
+				{ name: "maxStalledIterations", label: "Stalled iteration limit (0 disables)", type: "text",
+					value: displayValues(config).maxStalledIterations,
+					validate: value => /^\d+$/.test(value.trim()) ? undefined : "Use a nonnegative whole number." },
 				{ name: "compactionMode", label: "Compaction mode", type: "checkbox", value: displayValues(config).compactionMode },
 				{ name: "dndMode", label: "Do Not Disturb", type: "checkbox", value: displayValues(config).dndMode },
 				{ name: "autoMode", label: "Auto mode", type: "checkbox", value: displayValues(config).autoMode },
@@ -991,6 +1001,7 @@ class PiWebRalphPanel extends HTMLElement {
 						contextThresholds,
 						dndMode: values.dndMode === true,
 						maxIterations: Number(values.maxIterations.trim()),
+						maxStalledIterations: Number(values.maxStalledIterations.trim()),
 						compactionMode: values.compactionMode === true,
 						autoMode: values.autoMode === true ? "on" : "off",
 						cycleOn: { tasks: values.cycleOnTasks, goal: values.cycleOnGoal, auto: values.cycleOnAuto },

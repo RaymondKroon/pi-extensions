@@ -16,7 +16,7 @@ export const RALPH_COMMANDS = [
 	{ value: 'stop', usage: 'stop [--force]', description: 'Stop after the current iteration, or abort immediately with --force.' },
 	{ value: 'reload', usage: 'reload', description: 'Reload Pi extensions and resources without losing Ralph state.' },
 	{ value: 'status', usage: 'status', description: 'Show the Ralph loop state and session limits.' },
-	{ value: 'config', usage: 'config', description: 'Open directory or global settings; /ralph config checks edits trusted repository checks.' }
+	{ value: 'config', usage: 'config', description: 'Open settings; config checks edits trusted repository checks, config long-run offers a 30-context preset.' }
 ] as const;
 
 export const RALPH_COMMAND_SUMMARY = `/ralph [${RALPH_COMMANDS.map(({ value }) => value).join('|')}]`;

@@ -55,7 +55,7 @@ export function contextUsageLabel(percent, threshold) {
  * @param {object} data
  * @param {undefined | {enabled?: boolean, mode?: string, paused?: boolean, blocked?: boolean,
  *   cycleCheckpointing?: boolean, cycleReason?: string, stopRequested?: boolean, cycleQueued?: boolean,
- *   iteration?: number, maxIterations?: number, category?: string,
+ *   iteration?: number, maxIterations?: number, maxStalledIterations?: number, progress?: {streak?: number}, category?: string,
  *   dndMode?: boolean, autoApproveDecisions?: boolean, contextThreshold?: number, cycleOn?: string, baselinePhase?: string}} data.state
  *   The persisted loop state (null when the session has no loop state). The
  *   server adds the derived baselinePhase (the goal phase at the iteration
@@ -108,10 +108,11 @@ export function tuiStatusText(data) {
 	// loop's configured value when idle.
 	const cycle = state?.enabled ? state.cycleOn : config?.autoMode === "on" ? config.cycleOn?.auto : undefined;
 	const cycleSuffix = cycle ? ` · cycle: ${cycle}` : "";
+	const stalls = state?.maxStalledIterations ? ` · stalled ${state.progress?.streak ?? 0}/${state.maxStalledIterations}` : "";
 	// In the idle on/auto states the context percentage is still shown.
 	const idleContext =
 		idleState !== "off" ? ` · context: ${contextUsageLabel(data.contextPercent, contextThresholdFor(config, data.modelKey))}` : "";
 	return !state?.enabled
 		? `${label}: ${idleState}${modifierSuffix}${cycleSuffix}${idleContext}`
-		: `${label}: ${mode}${modifierSuffix}${cycleSuffix} · iteration ${state.iteration}/${state.maxIterations}${state.category ? ` · category: ${state.category}` : ""}${state.mode === "goal" && data.goalState ? ` · goal: ${data.goalState}` : ""} · context: ${contextUsageLabel(data.contextPercent, state.contextThreshold)}`;
+		: `${label}: ${mode}${modifierSuffix}${cycleSuffix} · iteration ${state.iteration}/${state.maxIterations}${state.category ? ` · category: ${state.category}` : ""}${state.mode === "goal" && data.goalState ? ` · goal: ${data.goalState}` : ""}${stalls} · context: ${contextUsageLabel(data.contextPercent, state.contextThreshold)}`;
 }

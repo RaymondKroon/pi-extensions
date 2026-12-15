@@ -24,7 +24,7 @@ list** (one global numbering, each task shows its list).
 ## Actions
 
 ### next
-Compact view of the first open task. Prefer it over `list` when you only need
+Compact view of the selected open task, or the first open task when none is selected. Prefer it over `list` when you only need
 the next task. Reference entries (titles starting
 with `Findings: `) are not work items and are skipped; when only reference
 entries remain open, the result says so and lists them. (The larger objective
@@ -50,11 +50,12 @@ completion log notes. Requires `query`; `category` optionally scopes the
 match. Use it instead of grepping the backlog file.
 
 ### complete
-Marks the task (number via `task`) done. With `note` it also records the
-completion log entry in the same call. In an active loop under the `task`
-cycle policy, stop working after this — the loop records the completion
-and starts a fresh iteration. Under the `budget` policy (and in the auto
-loop), continue with the next open task.
+Marks the task (number via `task`) done. In a new active loop include a
+nonempty `note` with the outcome and verification, or why verification is
+not applicable. The note becomes the self-reported completion log entry.
+Manual editing outside loops still permits no note. Commit verified work
+locally, never push. Under `task`, stop after committing; under `budget`
+continue if more work remains and no handoff is pending.
 
 With `kind: "reopen"` it re-opens a completed task instead (the task must be
 done; an already-open task is an error). This clears the completion
@@ -63,7 +64,20 @@ boundary. With `note` it records the log entry with the reopen marker
 (cross).
 
 ### checkpoint
-Loop only. Records a checkpoint note (`note`) on the task. In the auto loop this is the in-task progress record: the finish-up turn checkpoints the in-progress task instead of rewriting its body, the fresh iteration's `next` shows the checkpoint, and completing the task clears it. The note is re-injected into every later iteration, so keep it to a few lines (changed paths, one-line verification status, failed approaches, single next step): over the `checkpointCapChars` guideline (default 600, 0 disables) the result asks you to re-record a condensed one, and the injected copies are truncated with a pointer to the full note. The full note is always shown by `next` and `list task <n>`.
+Loop only. Replace the active task's checkpoint with a self-contained
+`note`: relevant user constraints, changed paths, verification status,
+failed approaches and exact next step. Do not rewrite acceptance criteria.
+A checkpoint alone does not force a new context. At handoff, re-record
+the note if prompted, even if it is unchanged. Ralph retries once before
+pausing rather than discarding a selected task's context without a current
+checkpoint. Completion clears the checkpoint. `next` and `list task <n>`
+show the full note; injected copies respect `checkpointCapChars` (600
+characters by default; 0 disables the guideline).
+
+Both task and goal checkpoints can include an optional `finding` object,
+e.g. `{"experiment":"bun test parser","result":"Only empty input fails"}`.
+Keep the relevant details in the note too. Ralph compares normalized
+experiment/result pairs for stall detection; these are not verified checks.
 
 ### add
 Adds a task (`title`, optional `body` as markdown bullets) to a list given by
@@ -255,17 +269,13 @@ record todos for the next iteration, and activates the auto tool set
 The handoff is deliberately tolerant of a bad state: when an iteration reaches
 its context budget, the model may leave the code broken or half-done — the
 finish-up turn records the remaining work (including what is broken) by
-updating the in-progress task to be self-contained about what remains, and
+checkpointing the in-progress task without changing its body, and
 adds todos only for genuinely new work items. Auto mode commits every completed
 task locally (never pushes): the backlog is the handoff, and the per-task
 commit is the durable checkpoint of finished work. The finish-up turn commits
 completed work that is still uncommitted, but never broken or half-done work.
-Every auto-mode finish-up also records durable, non-obvious findings (root
-causes, failed approaches, environment quirks) in the project documentation —
-only when there is something durable, updating or replacing existing entries
-rather than appending — so the next round does not rediscover them from
-scratch. (Earlier versions used `Findings: ` reference entries in the
-backlog for this; that layer is deprecated.)
+Record relevant findings in the checkpoint. A handoff does not require
+editing project documentation, creating a skill, or installing a tool.
 
 Without an active auto loop, `ralph_todo` reads the session backlog unscoped.
 `add`, `add-many`, `update`, and `complete` on the
@@ -279,19 +289,14 @@ suspends the automatic context-budget intercept).
 `/ralph config` offers the cycle policy per loop mode (task loop, goal
 loop, auto loop): when a fresh iteration starts.
 
-- `"task"` — a fresh iteration after every completed task (planned,
-  feature-sized backlogs). The quality preset: per-task context isolation, a
-  guaranteed per-task commit, and `maxIterations` ≈ task count. `complete`
-  tells the model to stop working; the loop records the completion and starts
-  the fresh iteration.
-- `"budget"` — work task after task, a fresh iteration only at the context
-  budget (fine-grained rolling handoff todos). The throughput preset: fewer
-  cycles, less per-request overhead growth control, assumptions persist
-  until the budget crossing. `maxIterations` counts budget crossings, not
-  tasks — the cap weakens; that is the point of the policy.
+- `"task"` — isolate tasks in fresh contexts. Useful for independent work.
+- `"budget"` — keep working in the same context across related tasks.
+  A completion earns at most one continuation; an empty follow-up pauses.
 
-Built-in per mode: `"task"` for the task and goal loops, `"budget"` for the
-auto loop. The active loop uses the configured value for its mode, and
+New configurations default to `"budget"` in all three modes. Saved policies
+and the legacy defaults for older settings are preserved. The per-model
+threshold in `/ralph config` and `--ralph-max-context` are unchanged.
+The active loop uses the configured value for its mode, and
 changing the policy in `/ralph config` updates an active loop of that mode
 immediately. Stop conditions are
 policy-independent: the task loop stops on an empty backlog, the goal loop
@@ -299,6 +304,21 @@ when the goal is done, the auto loop never on an empty backlog. Under
 `"budget"` the goal loop additionally cycles on a **phase change**
 (planning → execution → re-evaluation) so a finished plan with context
 headroom still reaches the re-evaluation prompt instead of stalling.
+
+### Safety limits
+
+`maxIterations` counts contexts started (default 10), including planning,
+review, recovery and requested cycles. Recording turns don't count. Increase
+it explicitly for long work. `/ralph config long-run` offers a confirmed
+per-directory preset: 30 contexts, budget cycling in all modes and a stall
+limit of 3, without changing your threshold. `maxStalledIterations` pauses after consecutive
+handoffs without new evidence (3 for new settings, 0 to disable and for
+legacy settings). New completions, new plan/review work, changes in the
+bounded Git snapshot, and new self-reported experiment results can reset the
+streak. This is a heuristic, not a proof of progress. Rewording a checkpoint
+alone does not count. Use `/ralph resume [direction]` to clear the pause and
+streak without raising the absolute limit. At exhaustion Ralph stops instead;
+restart from the saved backlog.
 
 ## ralph_cycle (model-requested cycle)
 

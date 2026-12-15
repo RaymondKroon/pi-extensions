@@ -1,6 +1,6 @@
 # Ralph: context cycling and verification
 
-**Status: proposal, not current behavior.** Scope: cycle policy, context limits, verification, iteration accounting and prompt simplification. No new loop mode or second agent is required.
+**Status: implemented design.** See `ralph-backlog.md` for the current tool and command reference. The live-model benchmark below is a follow-up, not a measured result. Scope: cycle policy, context limits, verification, iteration accounting and prompt simplification. No new loop mode or second agent is required.
 
 ## Decision
 

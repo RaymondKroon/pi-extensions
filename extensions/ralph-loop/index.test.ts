@@ -530,6 +530,21 @@ describe('reviewing a goal without assuming a test script', () => {
 		expect(readBacklog().goal()).toMatchObject({status:'open',checkpoint:'Menu clips'});
 		expect(readBacklog().goal()?.receipt).toBeUndefined();
 	});
+	test('only confirmed per-repository commands are loaded, not project settings', async () => {
+		const { loadChecks, repoRoot } = await import('./verification.ts');
+		execFileSync('git',['init','-q'],{cwd:dir});
+		const {fake,ui} = await freshLoop(content,true);
+		const checks = [{id:'test',argv:['bun','test'],timeoutSec:30}];
+		await writeFile(join(dir,'.pi','ralph-loop.json'),JSON.stringify({goalChecks:checks}));
+		Object.assign(ui.ctx, {hasUI:true});
+		Object.assign(ui.ctx.ui, {editor:async () => JSON.stringify(checks), confirm:async () => false});
+		await fake.commands.get('ralph')!.handler('config checks',ui.ctx);
+		expect(loadChecks(agentDir,repoRoot(dir))).toEqual([]);
+		Object.assign(ui.ctx.ui, {confirm:async () => true});
+		await fake.commands.get('ralph')!.handler('config checks',ui.ctx);
+		expect(loadChecks(agentDir,repoRoot(dir))).toEqual(checks);
+	});
+
 	test('a configured check blocks failure and approval refuses a changed worktree', async () => {
 		const { saveChecks, repoRoot } = await import('./verification.ts');
 		execFileSync('git',['init','-q'],{cwd:dir});
@@ -553,6 +568,33 @@ describe('reviewing a goal without assuming a test script', () => {
 });
 
 describe('budget cycling and handoff', () => {
+	test('twelve small tasks fit one execution context and still require fresh goal review', async () => {
+		const tasks = Array.from({length:12}, (_,i) => `T ${i+1} - "Task ${i+1}"`).join('\n\n');
+		const {fake, call, settle, state} = await freshLoop(`# ralph v2\n\nG "Ship features" open\n\n${tasks}\n`, true);
+		for (let i=1; i<=12; i++) {
+			await call({action:'next'});
+			const result = await call({action:'complete', task:String(i), note:'Passed focused tests.'});
+			expect(result).toContain(i === 12 ? 'then stop' : 'Continue with the next');
+		}
+		expect(state()).toMatchObject({iteration:1, cycleOn:'budget'});
+		await settle(); await settle();
+		expect(state()).toMatchObject({iteration:2, baseline:{phase:'re-evaluation'}});
+		expect(fake.userMessages.at(-1)?.text).toContain('Verify every acceptance criterion');
+		expect(readBacklog().goal()?.status).toBe('open');
+	});
+
+	test('long-run preset is opt-in and does not change context threshold', async () => {
+		const {fake, ui, state} = await freshLoop();
+		Object.assign(ui.ctx, {hasUI:true});
+		Object.assign(ui.ctx.ui, {confirm:async () => false});
+		await fake.commands.get('ralph')!.handler('config long-run',ui.ctx);
+		expect(state()).toMatchObject({maxIterations:10});
+		Object.assign(ui.ctx.ui, {confirm:async () => true});
+		await fake.commands.get('ralph')!.handler('config long-run',ui.ctx);
+		await flush();
+		expect(state()).toMatchObject({maxIterations:30, contextThreshold:0.5, maxStalledIterations:3});
+	});
+
 	test('a completion grants a single continuation, not a spin on the iteration baseline', async () => {
 		const { fake, call, settle, state, ui } = await freshLoop();
 		expect(state()).toMatchObject({cycleOn: 'budget'});
@@ -586,6 +628,42 @@ describe('budget cycling and handoff', () => {
 		expect(await call({action:'next'})).toContain('Next task: 2 Task one');
 		await call({action:'delete', task:'2'});
 		expect(await call({action:'next'})).toContain('Next task: 1 Task two');
+	});
+
+	test('a repeated finding stalls after three handoffs; explicit resume preserves the absolute count', async () => {
+		const { fake, call, settle, ui, state } = await freshLoop();
+		const finding = { experiment: 'bun test parser', result: 'failed on empty input' };
+		for (let i = 1; i <= 4; i++) {
+			await call({action:'checkpoint', task:'1', note:`Still working, attempt ${i}`, finding});
+			ui.usagePercent.value = 55;
+			await settle(); await settle();
+			expect(state()).toMatchObject({progress:{streak:i-1, scored:i}});
+		}
+		expect(state()).toMatchObject({paused:true, stallPaused:true, iteration:4});
+		await settle();
+		expect(state()).toMatchObject({progress:{streak:3}});
+		await fake.commands.get('ralph')!.handler('resume Try a different parser.',ui.ctx);
+		await flush();
+		expect(state()).toMatchObject({paused:false, iteration:5, progress:{streak:0}});
+		expect(fake.userMessages.at(-1)?.text).toContain('Try a different parser.');
+	});
+
+	test('the absolute limit wins over the stall pause and saves the last checkpoint', async () => {
+		await writeFile(join(dir,'.pi','ralph-loop.json'), JSON.stringify({contextThresholds:{},maxIterations:1,maxStalledIterations:1}));
+		await writeFile(autoFile(),RALPH_V1);
+		const fake = createFakePi();
+		const ui = createFakeCtx(dir);
+		extension(fake.pi as never);
+		await startLoop(fake,ui);
+		ui.usagePercent.value = 60;
+		await fake.fire('agent_settled',ui.ctx);
+		const todo = fake.tools.get('ralph_todo') as {execute: (...args:unknown[]) => Promise<unknown>};
+		await todo.execute('id',{action:'checkpoint',task:'1',note:'Next: try fixtures.'},undefined,undefined,ui.ctx);
+		await fake.fire('agent_settled',ui.ctx);
+		await flush();
+		expect(readBacklog().nextOpenTask()?.checkpoint).toBe('Next: try fixtures.');
+		expect(ui.notifications.at(-1)?.message).toContain('maximum of 1');
+		expect(ui.notifications.at(-1)?.message).toContain('/ralph start');
 	});
 
 	test('missing checkpoint gets one retry, then pauses without cutting', async () => {

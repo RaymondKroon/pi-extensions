@@ -15,4 +15,4 @@ example_input: |
 
 Commit only completed, verified work not yet committed. Do not push. Leave unfinished tasks open.
 {{#if checkpointHandoff}}For the in-progress task, use ralph_todo (action "checkpoint", task number, concise note) even if just confirming the saved note. Preserve its acceptance criteria.{{else}}Update the in-progress task with ralph_todo (action "update") so its body is self-contained.{{/if}}
-Include changed paths, current state, verification, failed approaches and the exact next step. Use action "add" (title, body{{categoryClause}}) only for genuinely new work or unfinished chat work with no task. Do not start new work. Stop after recording.
+Include relevant user constraints, changed paths, current state, verification, failed approaches and the exact next step. Use action "add" (title, body{{categoryClause}}) only for genuinely new work or unfinished chat work with no task. Do not start new work. Stop after recording.
