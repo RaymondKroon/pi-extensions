@@ -146,7 +146,49 @@ Goal loop only. Requires the goal `open` and no open tasks. `note` is the
 verification evidence. Claims the goal and pauses the loop for the user's
 approval in every mode. Only the user can move `claimed` → `done` with
 `/ralph approve`; there is no model tool action for approval. To reject a
-claim, reply with what still needs work.
+claim, reply with what still needs work or use `/ralph reject <reason>`.
+
+No scripts or Git repository are needed for visual or manual review. Include
+`observations` with the claim when appropriate, for example:
+
+```json
+{
+  "action": "complete",
+  "note": "Desktop checkout verified; phone review requested.",
+  "observations": [{
+    "criterion": "Total and Pay button visible together",
+    "method": "visual",
+    "status": "needs-human",
+    "steps": "Open checkout on a phone and focus the address field.",
+    "expected": "Both controls are visible above the keyboard.",
+    "actual": "Desktop emulation could not reproduce a phone keyboard."
+  }]
+}
+```
+
+`method` is `visual` or `manual`. Use `model-observed` only for something you
+actually inspected, `needs-human` for judgment or unavailable equipment.
+Known failures require more work, not a claim. Optionally reference a local
+`artifact` (relative to the Git root or working directory outside Git); set
+`required: true` when the user requires it. Use sanitized evidence. Ralph
+hashes files locally, never uploads them, and checks for changes on review.
+Approval accepts the manual checks too. A missing or changed required artifact
+blocks approval. Reject a stale claim and reverify.
+
+**Optional scripts:** in an interactive session use `/ralph config checks`
+to edit and confirm a JSON array, e.g.
+`[{"id":"tests","argv":["bun","test"],"timeoutSec":180}]`. Use `[]` to
+disable. Settings are stored under the agent directory, scoped to the canonical
+Git root, not inherited from the project, model, or global defaults. Only
+trust commands and repositories you are willing to execute: tests can run
+modified project code with your permissions. Avoid secrets in commands/output.
+Checks run sequentially at the root during goal re-evaluation, without a shell.
+All must exit successfully; their results are saved separately from the model's
+note. Approval checks the definitions, revision, index, working files and
+non-ignored untracked content again without rerunning commands. Keep Ralph's
+DB and generated output outside this source set. Ignored files and external
+services are not verified; submodules and other unsupported files can prevent
+fingerprinting. Legacy claims retain their original human review workflow.
 
 ### withdraw
 Goal loop only. `claimed` → `open`. `note` describes what is missing and

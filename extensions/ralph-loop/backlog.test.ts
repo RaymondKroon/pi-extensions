@@ -1574,7 +1574,8 @@ describe('file persistence (open/save)', () => {
 		const marker = check.prepare("SELECT version FROM ralph_schema WHERE name = 'ralph'").get() as { version: number };
 		const columns = (check.prepare('PRAGMA table_info(goal)').all() as Array<{ name: string }>).map((c) => c.name);
 		check.close();
-		expect(marker.version).toBe(2);
+		expect(marker.version).toBe(3);
+		expect(columns).toContain('receipt');
 		expect(columns).not.toContain('title');
 		rmSync(dir, { recursive: true, force: true });
 	});

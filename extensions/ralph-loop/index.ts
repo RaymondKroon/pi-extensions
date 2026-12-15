@@ -39,6 +39,7 @@ import {
 } from './backlog.ts';
 import { createTodosView, type TodosView } from './todos-view.ts';
 import { cycleAction } from './cycle-policy.ts';
+import { loadChecks, parseChecks, repoRoot, reviewIssues, reviewSummary, saveChecks, verifyGoal } from './verification.ts';
 import { renderPrompt } from './prompt-template.ts';
 import { createRalphHome, type RalphHome } from './ralph-home.ts';
 import { RALPH_COMMANDS, RALPH_COMMAND_SUMMARY } from './ralph-commands.ts';
@@ -3035,7 +3036,7 @@ export default function (pi: ExtensionAPI) {
 		name: 'ralph_goal',
 		label: 'Ralph goal',
 		description:
-			`Read/update the single goal of the Ralph backlog (active loop\'s backlog, else the session\'s ralph file). The goal is the user\'s contract of the goal loop: its body is read-only; change only its state via this tool. Actions: show (anywhere), checkpoint, complete, withdraw (the last three require the active goal loop). complete requires a full verification run of every verification command required by the goal and the backlog, with evidence; never claim an unverified completion. The claim pauses for review. Only the user can accept it with /ralph approve. If the user rejects it, withdraw with what is missing. Read ${REFERENCE_DOC} for per-action details.`,
+			`Show the user-owned goal, checkpoint, complete or withdraw a claim. complete submits a note and optional visual/manual observations for human review, never approval. Report known failures as open tasks. Only the user can /ralph approve. See ${REFERENCE_DOC}.`,
 		parameters: Type.Object({
 			action: Type.Union([
 				Type.Literal('show'),
@@ -3043,6 +3044,15 @@ export default function (pi: ExtensionAPI) {
 				Type.Literal('complete'),
 				Type.Literal('withdraw')
 			]),
+			observations: Type.Optional(Type.Array(Type.Object({
+				criterion: Type.String(),
+				method: Type.Union([Type.Literal('visual'), Type.Literal('manual')]),
+				status: Type.Union([Type.Literal('model-observed'), Type.Literal('needs-human')]),
+				steps: Type.String(), expected: Type.String(),
+				actual: Type.String({ description: 'What you saw or why a human must check.' }),
+				artifact: Type.Optional(Type.String({description: 'Local evidence path relative to project root.'})),
+				required: Type.Optional(Type.Boolean({ description: 'The user requires this artifact.' }))
+			}))),
 			note: Type.Optional(
 				Type.String({
 					description:
@@ -3050,11 +3060,11 @@ export default function (pi: ExtensionAPI) {
 				})
 			)
 		}),
-		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			// Target: the active loop's backlog, else the session's ralph file.
 			const todoPath = state?.enabled ? state.todoPath : autoTodoPath(ctx);
 			return withBacklogLock(todoPath, async () => {
-				const backlog = await loadTargetBacklog(todoPath, 'ralph_goal');
+				let backlog = await loadTargetBacklog(todoPath, 'ralph_goal');
 				const goal = backlog.goal();
 
 				let mutated = false;
@@ -3065,7 +3075,7 @@ export default function (pi: ExtensionAPI) {
 							output = `No goal in ${todoPath}.`;
 							break;
 						}
-						output = formatGoal(goal);
+						output = formatGoal(goal) + (goal.receipt ? '\n' + reviewSummary(goal.receipt) : '');
 						break;
 					}
 					case 'checkpoint': {
@@ -3090,7 +3100,7 @@ export default function (pi: ExtensionAPI) {
 						if (state.mode !== 'goal') {
 							throw new Error('complete requires an active goal loop (start one with /ralph start --goal).');
 						}
-						if (!params.note) throw new Error('complete requires the verification evidence note.');
+						if (!params.note?.trim()) throw new Error('complete requires the verification evidence note.');
 						if (!goal) throw new Error(`no goal in ${todoPath}`);
 						if (goal.status !== 'open') {
 							throw new Error(`cannot complete the goal: it is ${goal.status} (complete requires open)`);
@@ -3099,9 +3109,21 @@ export default function (pi: ExtensionAPI) {
 						if (open > 0) {
 							throw new Error(`cannot complete the goal: ${open} task${open === 1 ? '' : 's'} still open`);
 						}
-						backlog.claimGoal(params.note);
+						if (loadChecks(getAgentDir(), repoRoot(ctx.cwd)).length && baselineGoalPhase(state) !== 're-evaluation') {
+							throw new Error('Required checks run in goal re-evaluation. Stop after completing the plan.');
+						}
+						const iteration = state.iteration;
+						const receipt = await verifyGoal(ctx.cwd, getAgentDir(), goal.body, params.observations, signal);
+						// Commands can run for minutes; never overwrite intervening user edits.
+						backlog = Backlog.open(todoPath);
+						signal?.throwIfAborted();
+						if (!state?.enabled || state.mode !== 'goal' || state.todoPath !== todoPath || state.iteration !== iteration ||
+							state.stopRequested || state.paused || state.blocked || backlog.goal()?.body !== goal.body || backlog.counts().open) {
+							throw new Error('Goal, backlog or loop changed during verification; re-evaluate before claiming.');
+						}
+						backlog.claimGoal(params.note, receipt);
 						mutated = true;
-						output = `The goal is claimed and Ralph is paused. Verification evidence:\n${params.note.trim()}\n\nOnly the user can accept the goal, with /ralph approve. If the user replies with changes needed, call ralph_goal with action "withdraw" and a note describing what is missing.`;
+						output = `The goal is claimed and Ralph is paused. Verification evidence:\n${reviewSummary(receipt)}\n${params.note.trim()}\n\nOnly the user can accept the goal, with /ralph approve. If the user replies with changes needed, call ralph_goal with action "withdraw" and a note describing what is missing.`;
 						break;
 					}
 					case 'withdraw': {
@@ -3128,7 +3150,7 @@ export default function (pi: ExtensionAPI) {
 					}
 					if (state?.enabled && state.todoPath === todoPath) {
 						goalState = backlog.goal()?.status;
-						if (params.action === 'complete') awaitGoalReview(ctx, backlog.goal()?.evidence);
+						if (params.action === 'complete') awaitGoalReview(ctx, `${reviewSummary(backlog.goal()?.receipt)}\n${backlog.goal()?.evidence}`);
 						else {
 							if (params.action === 'withdraw' && state.blocked) {
 								persistState({ ...state, blocked: false, blockedItem: undefined, paused: false });
@@ -3687,7 +3709,7 @@ export default function (pi: ExtensionAPI) {
 			syncToolActivation();
 			updateStatus(ctx);
 			compactionGateNotified = false;
-			if (goal && goalState === 'claimed') awaitGoalReview(ctx, backlog.goal()?.evidence);
+			if (goal && goalState === 'claimed') awaitGoalReview(ctx, `${reviewSummary(backlog.goal()?.receipt)}\n${backlog.goal()?.evidence}`);
 			else pi.sendUserMessage(iterationPrompt(next));
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
@@ -5504,10 +5526,13 @@ export default function (pi: ExtensionAPI) {
 				try {
 					const backlog = Backlog.open(todoPath, { readOnly: true });
 					const goal = backlog.goal();
+					const issues = command === 'review' && goal?.receipt
+						? await reviewIssues(ctx.cwd, getAgentDir(), goal.body, goal.receipt) : undefined;
+					const warnings = issues ? [...issues.errors, ...issues.warnings].map(s => 'Warning: ' + s) : [];
 					const result = command === 'next'
 						? nextTaskPreview(backlog, todoPath === sessionPath, countCategory(active))
 						: goal?.status === 'claimed'
-							? `${formatGoal(goal)}\n\nUse /ralph approve or /ralph reject <reason>.`
+							? [...warnings, reviewSummary(goal.receipt), formatGoal(goal), 'Use /ralph approve or /ralph reject <reason>.'].join('\n\n')
 							: 'Nothing is waiting for your review.';
 					ctx.ui.notify(result, 'info');
 				} catch (error) {
@@ -5558,8 +5583,17 @@ export default function (pi: ExtensionAPI) {
 				const todoPath = state?.enabled && state.mode === 'goal' ? state.todoPath : autoTodoPath(ctx);
 				try {
 					await withBacklogLock(todoPath, async () => {
-						const backlog = await loadTargetBacklog(todoPath, '/ralph approve');
-						if (backlog.goal()?.status !== 'claimed') throw new Error('there is no claimed goal to approve');
+						let backlog = await loadTargetBacklog(todoPath, '/ralph approve');
+						const goal = backlog.goal();
+						if (goal?.status !== 'claimed') throw new Error('there is no claimed goal to approve');
+						if (goal.receipt) {
+							const { errors, warnings } = await reviewIssues(ctx.cwd, getAgentDir(), goal.body, goal.receipt);
+							if (errors.length) throw new Error(errors.join('; ') + '. Use /ralph reject <reason> and reverify.');
+							if (warnings.length) ctx.ui.notify(warnings.join('; '), 'warning');
+							backlog = Backlog.open(todoPath);
+							if (JSON.stringify(backlog.goal()) !== JSON.stringify(goal)) throw new Error('Claim changed; review again.');
+						}
+						if (backlog.counts().open) throw new Error('There are open tasks. Reject the claim and finish them.');
 						backlog.confirmGoal();
 						backlog.save(todoPath);
 						if (state?.enabled && state.todoPath === todoPath && state.mode === 'goal') {
@@ -5615,6 +5649,20 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			if (command === 'config') {
+				if (commandArgs[1] === 'checks') {
+					try {
+						const root = repoRoot(ctx.cwd);
+						if (!root || !ctx.hasUI) throw new Error('Configuring scripts requires a Git repository and interactive UI.');
+						const value = await ctx.ui.editor('Goal checks: JSON array of {id, argv, timeoutSec}; [] disables scripts',
+							JSON.stringify(loadChecks(getAgentDir(), root), null, 2));
+						if (value === undefined) return;
+						const checks = parseChecks(JSON.parse(value));
+						if (!await ctx.ui.confirm('Trust these goal checks?', `Working directory: ${root}\n${JSON.stringify(checks)}\nThese commands can execute changed project code at every goal claim.`)) return;
+						await saveChecks(getAgentDir(), root, checks);
+						ctx.ui.notify(`Saved ${checks.length} required goal checks for ${root}.`, 'info');
+					} catch (error) { ctx.ui.notify(`Could not configure goal checks: ${error}`, 'warning'); }
+					return;
+				}
 				await openConfig(ctx);
 				return;
 			}

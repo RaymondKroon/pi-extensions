@@ -91,7 +91,7 @@ export const LEGACY_RALPH_HEADER = '# ralph v1';
 /** The ralph_schema marker row: identifies a SQLite file as a ralph backlog. */
 const RALPH_SCHEMA_NAME = 'ralph';
 /** v1 databases carry a legacy goal title column; open() migrates them (the title becomes the body when the goal has none). */
-const RALPH_SCHEMA_VERSION = 2;
+const RALPH_SCHEMA_VERSION = 3;
 
 /** The SQLite file header (magic) every .db file starts with. */
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0');
@@ -156,6 +156,8 @@ export type GoalStatus = 'open' | 'claimed' | 'done';
 
 /** The single goal of a goal-mode backlog (the `## Goal` section). */
 export interface Goal {
+	/** SQLite-only runner evidence. Never parsed from model-written evidence text. */
+	receipt?: import('./verification.ts').Receipt;
 	status: GoalStatus;
 	body: string | null;
 	/** Completion evidence recorded when the goal was claimed. */
@@ -214,6 +216,7 @@ CREATE TABLE goal (
 	status TEXT NOT NULL DEFAULT 'open',
 	body TEXT,
 	evidence TEXT,
+	receipt TEXT,
 	checkpoint TEXT,
 	checkpoint_iteration INTEGER
 );
@@ -248,7 +251,7 @@ function writeSqliteFile(source: SqliteDb, path: string): void {
 		copyTable('tasks', ['id', 'category', 'title', 'body', 'done', 'completed_at', 'checkpoint', 'checkpoint_iteration', 'position']);
 		copyTable('completion_entries', ['id', 'task_id', 'date', 'note', 'kind', 'position']);
 		copyTable('meta', ['id', 'key', 'value', 'position']);
-		copyTable('goal', ['id', 'status', 'body', 'evidence', 'checkpoint', 'checkpoint_iteration']);
+		copyTable('goal', ['id', 'status', 'body', 'evidence', 'receipt', 'checkpoint', 'checkpoint_iteration']);
 	} finally {
 		target.close();
 	}
@@ -314,7 +317,8 @@ export class Backlog {
 		copyTable('tasks', ['id', 'category', 'title', 'body', 'done', 'completed_at', 'checkpoint', 'checkpoint_iteration', 'position']);
 		copyTable('completion_entries', ['id', 'task_id', 'date', 'note', 'kind', 'position']);
 		copyTable('meta', ['id', 'key', 'value', 'position']);
-		copyTable('goal', ['id', 'status', 'body', 'evidence', 'checkpoint', 'checkpoint_iteration']);
+		const version = fileDb.prepare('SELECT version FROM ralph_schema').get() as { version: number };
+		copyTable('goal', ['id', 'status', 'body', 'evidence', ...(version.version >= 3 ? ['receipt'] : []), 'checkpoint', 'checkpoint_iteration']);
 		// v1 → v2: the goal's title column is dropped; a title-only goal
 		// keeps its text as the body.
 		try {
@@ -843,6 +847,7 @@ export class Backlog {
 			status: row.status as GoalStatus,
 			body: (row.body as string | null) ?? null,
 			evidence: (row.evidence as string | null) ?? null,
+			...(typeof row.receipt === 'string' ? { receipt: JSON.parse(row.receipt) } : {}),
 			checkpoint: (row.checkpoint as string | null) ?? null,
 			checkpointIteration: (row.checkpoint_iteration as number | null) ?? null
 		};
@@ -913,14 +918,14 @@ export class Backlog {
 	 * Claim the goal: open → claimed, recording the completion evidence.
 	 * Throws when there is no goal or the goal is not open.
 	 */
-	claimGoal(evidence: string): Goal {
+	claimGoal(evidence: string, receipt?: Goal['receipt']): Goal {
 		const goal = this.requireGoal();
 		if (goal.status !== 'open') {
 			throw new Error(`cannot claim the goal: it is ${goal.status} (claim requires open)`);
 		}
 		const note = evidence.trim();
 		if (!note) throw new Error('goal evidence is required');
-		this.db.prepare("UPDATE goal SET status = 'claimed', evidence = ? WHERE id = 1").run(note);
+		this.db.prepare("UPDATE goal SET status = 'claimed', evidence = ?, receipt = ? WHERE id = 1").run(note, receipt ? JSON.stringify(receipt) : null);
 		return this.goal()!;
 	}
 
@@ -947,7 +952,7 @@ export class Backlog {
 		const text = note.trim();
 		if (!text) throw new Error('a withdrawal note is required');
 		this.db
-			.prepare("UPDATE goal SET status = 'open', evidence = NULL, checkpoint = ? WHERE id = 1")
+			.prepare("UPDATE goal SET status = 'open', evidence = NULL, receipt = NULL, checkpoint = ? WHERE id = 1")
 			.run(text);
 		return this.goal()!;
 	}
@@ -975,8 +980,8 @@ export class Backlog {
 	 */
 	setGoalRecord(goal: Goal): void {
 		this.db
-			.prepare('INSERT OR REPLACE INTO goal (id, status, body, evidence, checkpoint, checkpoint_iteration) VALUES (1, ?, ?, ?, ?, ?)')
-			.run(goal.status, goal.body, goal.evidence, goal.checkpoint, goal.checkpointIteration);
+			.prepare('INSERT OR REPLACE INTO goal (id, status, body, evidence, checkpoint, checkpoint_iteration, receipt) VALUES (1, ?, ?, ?, ?, ?, ?)')
+			.run(goal.status, goal.body, goal.evidence, goal.checkpoint, goal.checkpointIteration, goal.receipt ? JSON.stringify(goal.receipt) : null);
 	}
 
 	/** Mark the task with the given position number done. Records the completion timestamp and clears the context checkpoint (it described in-progress work). Throws when unknown. */

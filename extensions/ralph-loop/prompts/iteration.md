@@ -34,7 +34,7 @@ This is a planning iteration: the goal is open and the backlog has no tasks yet.
 Decompose the goal into small, ordered tasks covering every acceptance criterion. Record the plan as a new list with ralph_todo. Do not implement the goal in this iteration. Report the list name and task count.
 {{else if (eq phase "re-evaluation")}}
 This is a re-evaluation iteration: the goal is open and every planned task is complete.
-Verify every acceptance criterion of the goal against the repository and the running product where applicable. Run required checks. For known failures, reopen or add tasks for the missing work to the plan's list. Otherwise complete the goal with ralph_goal and evidence for user review.
+Verify every acceptance criterion of the goal against the repository and the running product where applicable. Run required checks. Inspect visual criteria in the running product when possible. Include visual/manual observations with steps, expected and actual results; mark anything requiring human judgment needs-human. Do not claim a missing required artifact or a known failure. For known failures, reopen or add tasks for the missing work to the plan's list. Otherwise complete the goal with ralph_goal and evidence for user review.
 {{else}}
 {{#if isGoal}}
 You are executing the goal: keep the plan honest; add or adjust tasks to the plan's list as needed. Never add a task whose only purpose is verifying work that is already complete and committed.

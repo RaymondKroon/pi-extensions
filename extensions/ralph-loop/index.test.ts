@@ -516,6 +516,42 @@ async function freshLoop(content = RALPH_V1, goal = false) {
 	return { fake, ui, call, settle, state };
 }
 
+describe('reviewing a goal without assuming a test script', () => {
+	const content = '# ralph v2\n\nG "Mobile menu" open\n\nT 1 - "Implement menu"\nD 1\n';
+	test('manual checks are visible in review and the user can reject them', async () => {
+		const { fake, ui, call } = await freshLoop(content, true);
+		expect(fake.userMessages[0]?.text).toContain('needs-human');
+		const observations = [{ criterion: 'Fits phone', method: 'visual', status: 'needs-human', steps: 'Open on phone', expected: 'Menu fits', actual: 'No device' }];
+		await call({action:'complete', note:'Implementation ready', observations}, 'ralph_goal');
+		expect(readBacklog().goal()?.status).toBe('claimed');
+		await fake.commands.get('ralph')!.handler('review',ui.ctx);
+		expect(ui.notifications.at(-1)?.message).toContain('Awaiting human review (visual): Fits phone');
+		await fake.commands.get('ralph')!.handler('reject Menu clips',ui.ctx);
+		expect(readBacklog().goal()).toMatchObject({status:'open',checkpoint:'Menu clips'});
+		expect(readBacklog().goal()?.receipt).toBeUndefined();
+	});
+	test('a configured check blocks failure and approval refuses a changed worktree', async () => {
+		const { saveChecks, repoRoot } = await import('./verification.ts');
+		execFileSync('git',['init','-q'],{cwd:dir});
+		const { fake, ui, call } = await freshLoop(content, true);
+		const claim = () => call({action:'complete', note:'Verified menu'}, 'ralph_goal');
+		const setCheck = (code:number) => saveChecks(agentDir,repoRoot(dir)!,[{id:'test',argv:[process.execPath,'-e',`process.exit(${code})`],timeoutSec:5}]);
+		await setCheck(1);
+		await expect(claim()).rejects.toThrow('failed');
+		expect(readBacklog().goal()?.status).toBe('open');
+		await setCheck(0);
+		await claim();
+		expect(readBacklog().goal()?.receipt?.checks[0]?.exitCode).toBe(0);
+		await writeFile(join(dir,'changed.ts'),'changed');
+		await fake.commands.get('ralph')!.handler('approve',ui.ctx);
+		expect(ui.notifications.at(-1)?.message).toContain('Source changed');
+		expect(readBacklog().goal()?.status).toBe('claimed');
+		await rm(join(dir,'changed.ts'));
+		await fake.commands.get('ralph')!.handler('approve',ui.ctx);
+		expect(readBacklog().goal()?.status).toBe('done');
+	});
+});
+
 describe('budget cycling and handoff', () => {
 	test('a completion grants a single continuation, not a spin on the iteration baseline', async () => {
 		const { fake, call, settle, state, ui } = await freshLoop();
