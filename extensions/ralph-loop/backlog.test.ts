@@ -1292,6 +1292,17 @@ describe('searchTasks / formatSearchResults', () => {
 		expect(text).not.toContain('Add sign-in.');
 	});
 
+	test('finds a task when only its completion note matches, respecting list scope', () => {
+		const backlog = Backlog.parse(SAMPLE);
+		const query = 'VERIFIED: BUN TEST';
+		expect(backlog.searchTasks(query).map((task) => task.id)).toEqual([1]);
+		const text = formatSearchResults(backlog, query, 'dossier');
+		expect(text).toContain('1 of 2 tasks match in list "dossier"');
+		expect(text).toContain('- [x] 1 Establish a clean local developer contract. [dossier]');
+		expect(text).toContain('~ log ✓ 2026-08-10 Replaced the starter README. Verified: bun test.');
+		expect(backlog.searchTasks(query, 'auth')).toEqual([]);
+	});
+
 	test('is case-insensitive and shows only the matching lines', () => {
 		const backlog = Backlog.parse(SAMPLE);
 		const text = formatSearchResults(backlog, 'STARTER README');

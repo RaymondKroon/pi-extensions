@@ -814,17 +814,21 @@ export class Backlog {
 	}
 
 	/**
-	 * Tasks whose title, body, or checkpoint contains the query
-	 * (case-insensitive substring). Completion log notes are matched
-	 * separately by the search renderer.
+	 * Tasks whose title, body, checkpoint, or completion log notes contain
+	 * the query (case-insensitive substring).
 	 */
 	searchTasks(query: string, category?: string): Task[] {
 		const needle = query.toLowerCase();
+		const logMatches = new Set<number>();
+		for (const entry of this.listLogEntries()) {
+			if (entry.note.toLowerCase().includes(needle)) logMatches.add(entry.taskId);
+		}
 		return this.listTasks(category).filter(
 			(task) =>
 				task.title.toLowerCase().includes(needle) ||
 				(task.body ?? '').toLowerCase().includes(needle) ||
-				(task.checkpoint ?? '').toLowerCase().includes(needle)
+				(task.checkpoint ?? '').toLowerCase().includes(needle) ||
+				logMatches.has(task.id)
 		);
 	}
 
