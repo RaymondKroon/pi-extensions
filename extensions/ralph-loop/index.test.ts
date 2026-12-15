@@ -567,6 +567,19 @@ describe('reviewing a goal without assuming a test script', () => {
 	});
 });
 
+async function openLoopSettings(fake: ReturnType<typeof createFakePi>, ui: FakeCtx) {
+	initTheme();
+	const views: unknown[] = [];
+	ui.customControl.factoryHook = view => views.push(view);
+	await fake.commands.get('ralph')!.handler('config', ui.ctx);
+	await flush();
+	ui.customControl.factoryHook = undefined;
+	const view = views[0] as { handleInput: (key: string) => void; render: (width: number) => string[] };
+	view.handleInput('\t');
+	expect(view.render(110).join(' ')).toContain('Commit policy');
+	return view;
+}
+
 describe('commit policy', () => {
 	test('new configs group tasks into milestones and flush verified work before stopping', async () => {
 		const { fake, call, state } = await freshLoop();
@@ -581,20 +594,13 @@ describe('commit policy', () => {
 	});
 
 	test('legacy config keeps task commits; the Loop tab changes the active policy and saves it', async () => {
-		initTheme();
 		await writeFile(autoFile(), RALPH_V1);
 		const fake = createFakePi();
 		extension(fake.pi as never);
 		const ui = createFakeCtx(dir);
 		await startLoop(fake, ui);
 		expect(fake.userMessages[0].text).toContain('Commit the completed task locally');
-		const views: unknown[] = [];
-		ui.customControl.factoryHook = view => views.push(view);
-		await fake.commands.get('ralph')!.handler('config', ui.ctx);
-		await flush();
-		const view = views[0] as { handleInput: (key:string) => void; render: (width:number) => string[] };
-		view.handleInput('\t');
-		expect(view.render(110).join(' ')).toContain('Commit policy');
+		const view = await openLoopSettings(fake, ui);
 		// In the Loop tab: scope, max iterations, DND, auto mode, commit policy.
 		for (let i = 0; i < 4; i++) view.handleInput('\x1b[B');
 		view.handleInput('\r');
@@ -4340,7 +4346,7 @@ GE "All routes render."
 		expect(preview).not.toMatch(/##|go test|more lines|\.\.\.|…/);
 		expect(draftPreview(ui, 18)).toContain('/ralph draft');
 		expect((await run({ action: 'show' })).content[0].text).toContain(body);
-		ui.customResultQueue.push('chat');
+		ui.customResultQueue.push({ action: 'chat', commitPolicy: 'task' });
 		expect((await run({ action: 'propose' })).content[0].text).toContain('do not reopen');
 		expect(ui.customFactories).toHaveLength(1);
 		expect(existsSync(autoFile())).toBe(false);
@@ -4424,7 +4430,11 @@ GE "All routes render."
 		Object.assign(ui.ctx, { hasUI: true });
 		Object.assign(ui.ctx.ui, {
 			editor: async (_: string, value: string) => { expect(value).toBe('Draft'); return final; },
-			confirm: async (_: string, message: string) => { expect(message).toContain(final); return true; }
+			confirm: async (_: string, message: string) => {
+				expect(message).toContain(final);
+				expect(message).toContain('Commit policy: task.');
+				return true;
+			}
 		});
 		expect((await propose()).terminate).toBe(true);
 		expect(existsSync(autoFile())).toBe(false);
@@ -4453,7 +4463,7 @@ GE "All routes render."
 	test('terminal review can edit, return to chat, and reopen without retyping the goal', async () => {
 		const { fake, ui, propose, command } = await autoProposalSession();
 		ui.ctx.mode = 'tui';
-		ui.customResultQueue.push('edit', 'chat');
+		ui.customResultQueue.push({ action: 'edit', commitPolicy: 'manual' }, { action: 'chat', commitPolicy: 'manual' });
 		await propose();
 		expect(ui.customFactories).toHaveLength(2);
 		expect(ui.customOptions[0]).toMatchObject({ overlay: true, overlayOptions: { width: '100%', maxHeight: '100%' } });
@@ -4461,11 +4471,54 @@ GE "All routes render."
 		expect(readBacklog().goal()).toBeUndefined();
 		await fake.fire('agent_settled', ui.ctx);
 		expect(statusLine(ui.widgets)).toContain('Ralph (auto): on');
-		ui.customResultQueue.push('start');
+		expect(lastState(fake)?.commitPolicy).toBe('task');
+		expect(fake.entries.some(entry => entry.customType === 'ralph-loop-config')).toBe(false);
+		ui.customResultQueue.push({ action: 'start', commitPolicy: 'manual' });
 		await command('draft');
 		expect(statusLine(ui.widgets)).toContain('Ralph (goal): on');
+		expect(lastState(fake)?.commitPolicy).toBe('manual');
+		expect(fake.userMessages.at(-1)?.text).toContain('Do not stage, commit or push');
 		expect(readBacklog().goal()?.body).toBe('Edited goal');
 		expect(draftPreview(ui)).toBeUndefined();
+	});
+
+	test('a review choice survives reload and unrelated settings, not a new loop', async () => {
+		await rm(join(dir, '.pi', 'ralph-loop.json'));
+		const { fake, ui, propose } = await proposalSession();
+		Object.assign(ui.ctx, { hasUI: true, mode: 'tui' });
+		ui.customResultQueue.push({ action: 'start', commitPolicy: 'manual' });
+		await propose();
+		expect(lastState(fake)).toBeUndefined();
+		await fake.fire('agent_settled', ui.ctx);
+		expect(lastState(fake)?.commitPolicy).toBe('manual');
+		expect(fake.entries.some(entry => entry.customType === 'ralph-loop-config')).toBe(false);
+		ui.branchEntries.push(...fake.entries);
+		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+		const view = await openLoopSettings(fake, ui);
+		// Change DND, not the configured milestone policy.
+		for (const key of ['\x1b[B', '\x1b[B', '\r']) view.handleInput(key);
+		expect(lastState(fake)).toMatchObject({ dndMode: true, commitPolicy: 'manual' });
+		expect(fake.entries.filter(entry => entry.customType === 'ralph-loop-config').at(-1)?.data).toMatchObject({ commitPolicy: 'milestone' });
+		await flush();
+		const command = fake.commands.get('ralph')!.handler;
+		await command('stop', ui.ctx);
+		await command('start --goal', ui.ctx);
+		expect(lastState(fake)).toMatchObject({ enabled: true, commitPolicy: 'milestone' });
+	});
+
+	test('changing the configured policy before settle invalidates review even if it matches the selection', async () => {
+		const { fake, ui, propose } = await proposalSession();
+		Object.assign(ui.ctx, { hasUI: true, mode: 'tui' });
+		ui.customResultQueue.push({ action: 'start', commitPolicy: 'manual' });
+		await propose();
+		const view = await openLoopSettings(fake, ui);
+		for (let i = 0; i < 4; i++) view.handleInput('\x1b[B');
+		view.handleInput('\r'); // task → manual
+		await flush();
+		await fake.fire('agent_settled', ui.ctx);
+		expect(ui.notifications.at(-1)?.message).toContain('changed during review');
+		expect(existsSync(autoFile())).toBe(false);
+		expect(fake.userMessages).toHaveLength(0);
 	});
 
 	test('an approved auto switch keeps every list and starts only the edited goal at settle', async () => {

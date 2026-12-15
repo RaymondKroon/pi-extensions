@@ -11,7 +11,8 @@ function review(goal = Array.from({ length: 60 }, (_, i) => `- Criterion ${i + 1
 	let rows = 9;
 	const view = createGoalReview({
 		title: 'Save this goal and start Ralph?',
-		summary: '2 open / 3 tasks · Commit policy: manual',
+		summary: '2 open / 3 tasks',
+		commitPolicy: 'manual',
 		goal,
 		tasks: ['• [Web] Display totals', '• [API] Retain orders'],
 		height: () => rows,
@@ -40,13 +41,14 @@ test('long reviews scroll by line, page, wheel and end without losing the title 
 	const { view, render, choices } = review();
 	const first = render();
 	expect(first.join('\n')).toContain('Criterion 1 📱');
-	expect(first.at(-2)).toContain('↑↓ scroll');
+	expect(first.at(-3)).toContain('↑↓ scroll');
+	expect(first.at(-2)).toContain('[C] Commit policy: manual');
 	expect(first.at(-1)).toContain('Yes, save & start');
 	expect(first.at(-1)).toContain('No, refine in chat');
 	view.handleInput('\x1b[B');
-	expect(render().at(-2)).toStartWith('2–');
+	expect(render().at(-3)).toStartWith('2–');
 	view.handleInput('\x1b[6~');
-	expect(render().at(-2)).toStartWith('8–');
+	expect(render().at(-3)).toStartWith('7–');
 	view.handleInput('\x1b[5~');
 	view.handleMouse({ type: 'wheel', wheelDelta: -3 } as TuiMouseEvent);
 	expect(render()).toEqual(first);
@@ -55,7 +57,7 @@ test('long reviews scroll by line, page, wheel and end without losing the title 
 	expect(last.join('\n')).toContain('Criterion 60 📱');
 	expect(last.join('\n')).toContain('[API] Retain orders');
 	expect(last[0]).toBe(first[0]);
-	expect(last.at(-1)).toBe(first.at(-1));
+	expect(last.slice(-2)).toEqual(first.slice(-2));
 	view.handleInput('\x1b[H');
 	expect(render()).toEqual(first);
 	expect(choices).toEqual([]);
@@ -92,7 +94,39 @@ test('a short review covers the whole transcript and only the centered controls 
 	click(1);
 	expect(choices).toEqual([]);
 	click(lines[y]!.indexOf('[E]'));
-	expect(choices).toEqual(['edit']);
+	expect(choices).toEqual([{ action: 'edit', commitPolicy: 'manual' }]);
+});
+
+test('C cycles in place, keeping the scroll position and returning the selected policy on edit', () => {
+	const { view, render, choices } = review();
+	render();
+	view.handleInput('\x1b[F');
+	const end = render();
+	for (const [key, policy] of [['c', 'milestone'], ['C', 'task'], ['c', 'manual']]) {
+		view.handleInput(key);
+		const lines = render();
+		expect(lines.slice(0, -2)).toEqual(end.slice(0, -2));
+		expect(lines.at(-2)).toBe(`[C] Commit policy: ${policy}  ·  this loop only`);
+	}
+	view.handleInput('c');
+	expect(render(18, 3).at(-2)).toBe('[C] milestone');
+	expect(choices).toEqual([]);
+	view.handleInput('e');
+	expect(choices).toEqual([{ action: 'edit', commitPolicy: 'milestone' }]);
+});
+
+test('clicking the centered policy label cycles it without starting the loop', () => {
+	const { view, render, choices } = review('Small goal.');
+	const lines = render(151, 42);
+	const y = lines.findIndex(line => line.includes('[C]'));
+	const click = (x: number) => view.handleMouse({ type: 'click', button: 'left', x, y } as TuiMouseEvent);
+	expect(click(lines[y]!.indexOf('[C]') - 1)).toBeUndefined();
+	expect(click(lines[y]!.indexOf('manual') + 6)).toBeUndefined();
+	expect(click(lines[y]!.indexOf('manual'))).toEqual({ handled: true });
+	expect(render(151)[y]).toContain('[C] Commit policy: milestone');
+	expect(choices).toEqual([]);
+	view.handleInput('y');
+	expect(choices).toEqual([{ action: 'start', commitPolicy: 'milestone' }]);
 });
 
 test('only explicit start activates the goal; Esc and No return to chat', () => {
@@ -102,10 +136,10 @@ test('only explicit start activates the goal; Esc and No return to chat', () => 
 		view.handleInput('\r');
 		expect(choices).toEqual([]);
 		view.handleInput(key);
-		expect(choices).toEqual([choice]);
+		expect(choices).toEqual([{ action: choice, commitPolicy: 'manual' }]);
 	}
 	const { view, render, choices } = review();
 	const page = render();
 	view.handleMouse({ type: 'click', button: 'left', x: 2, y: page.length - 1 } as TuiMouseEvent);
-	expect(choices).toEqual(['start']);
+	expect(choices).toEqual([{ action: 'start', commitPolicy: 'manual' }]);
 });

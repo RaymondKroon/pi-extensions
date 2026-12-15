@@ -36,6 +36,7 @@ import {
 } from './backlog.ts';
 import { createTodosView, type TodosView } from './todos-view.ts';
 import { cycleAction } from './cycle-policy.ts';
+import { COMMIT_POLICIES, isCommitPolicy, type CommitPolicy } from './commit-policy.ts';
 import { evidenceKey, findingKey, scoreHandoff, sourceKey, type Progress } from './progress.ts';
 import { loadChecks, parseChecks, repoRoot, reviewIssues, reviewSummary, saveChecks, verifyGoal } from './verification.ts';
 import { renderPrompt } from './prompt-template.ts';
@@ -124,12 +125,6 @@ const DEFAULT_AUTO_MODE: AutoMode = 'off';
  * iteration only at the context budget (fine-grained rolling handoff todos).
  */
 type CycleOnPolicy = 'task' | 'budget';
-const COMMIT_POLICIES = ['milestone', 'task', 'manual'] as const;
-type CommitPolicy = typeof COMMIT_POLICIES[number];
-
-function isCommitPolicy(value: unknown): value is CommitPolicy {
-	return COMMIT_POLICIES.some(policy => policy === value);
-}
 /** The cycle policy per loop mode. */
 interface CycleOn {
 	tasks: CycleOnPolicy;
@@ -345,6 +340,8 @@ interface RalphState {
 	/** The live cycle policy for this loop, updated when its mode's config setting changes. */
 	cycleOn: 'task' | 'budget';
 	commitPolicy: CommitPolicy;
+	/** Keep the settings fallback separate from a goal review's loop-only choice. */
+	configuredCommitPolicy?: CommitPolicy;
 	todoPath: string;
 	/** Compact backlog diff inputs at the start of the current loop (never cycled). */
 	loopStart: LoopStartSnapshot;
@@ -487,6 +484,7 @@ function isRalphState(value: unknown): value is RalphState {
 		(state.mode === undefined || state.mode === 'tasks' || state.mode === 'goal' || state.mode === 'auto') &&
 		(cycleOn === undefined || cycleOn === 'task' || cycleOn === 'budget') &&
 		(state.commitPolicy === undefined || isCommitPolicy(state.commitPolicy)) &&
+		(state.configuredCommitPolicy === undefined || isCommitPolicy(state.configuredCommitPolicy)) &&
 		typeof state.todoPath === 'string' &&
 		(isBaselineSnapshot(state.baseline) || typeof state.baselineTodo === 'string') &&
 		(state.loopStart === undefined ||
@@ -1525,6 +1523,7 @@ interface ConfirmedGoal {
 	body: string;
 	todoPath: string;
 	snapshot: string;
+	configuredCommitPolicy: CommitPolicy;
 	commitPolicy: CommitPolicy;
 }
 
@@ -3174,9 +3173,10 @@ export default function (pi: ExtensionAPI) {
 		}
 		const snapshot = evidenceKey('proposal', backlog.render());
 		const counts = backlog.counts();
-		const commitPolicy = config.commitPolicy;
+		const configuredCommitPolicy = config.commitPolicy;
+		let commitPolicy = configuredCommitPolicy;
 		const context = counts.total ? `Keeps all lists (${counts.open} open / ${counts.total} tasks). ` : '';
-		const summary = `${context}Commit policy: ${commitPolicy}. Completion still requires your approval.`;
+		const summary = `${context}Completion still requires your approval.`;
 		const tasks = switching ? backlog.listTasks().filter(task => !task.done).map(task =>
 			`• ${task.category ? `[${task.category}] ` : ''}${task.title}`) : [];
 		const title = switching ? 'Switch from the auto loop to this goal?' : 'Save this goal and start Ralph?';
@@ -3191,13 +3191,15 @@ export default function (pi: ExtensionAPI) {
 		while (true) {
 			if (ctx.mode === 'tui') {
 				const choice = await ctx.ui.custom<ReviewChoice>((tui, theme, keybindings, done) => createGoalReview({
-					title, summary, tasks, goal: edited, theme, keybindings, done,
+					title, summary, commitPolicy, tasks, goal: edited, theme, keybindings, done,
 					height: () => tui.terminal.rows,
 					requestRender: () => tui.requestRender()
 				}), { overlay: true, overlayOptions: { width: '100%', maxHeight: '100%' } });
 				checkSession();
-				if (choice !== 'edit') {
-					accepted = choice === 'start';
+				if (!choice || choice.action === 'chat') break;
+				commitPolicy = choice.commitPolicy;
+				if (choice.action === 'start') {
+					accepted = true;
 					break;
 				}
 			}
@@ -3206,7 +3208,7 @@ export default function (pi: ExtensionAPI) {
 			if (!input) break;
 			edited = input;
 			if (ctx.mode !== 'tui') {
-				accepted = await ctx.ui.confirm(title, [summary, ...tasks, 'No: keep this draft for refinement in chat.', '', edited].join('\n'));
+				accepted = await ctx.ui.confirm(title, [summary, `Commit policy: ${commitPolicy}.`, ...tasks, 'No: keep this draft for refinement in chat.', '', edited].join('\n'));
 				checkSession();
 				break;
 			}
@@ -3215,7 +3217,7 @@ export default function (pi: ExtensionAPI) {
 			setGoalDraft(ctx, edited, true);
 			return;
 		}
-		return { source, body: edited, todoPath, snapshot, commitPolicy };
+		return { source, body: edited, todoPath, snapshot, configuredCommitPolicy, commitPolicy };
 	};
 
 	// Read/update the single goal of the ralph-format backlog. The goal is the
@@ -3879,7 +3881,7 @@ export default function (pi: ExtensionAPI) {
 				// the loop state is set.
 				if (goal) {
 					if (proposal) {
-						if (todoPath !== proposal.todoPath || backlog.goal() || config.commitPolicy !== proposal.commitPolicy ||
+						if (todoPath !== proposal.todoPath || backlog.goal() || config.commitPolicy !== proposal.configuredCommitPolicy ||
 							evidenceKey('proposal', backlog.render()) !== proposal.snapshot) {
 							ctx.ui.notify('Ralph backlog or settings changed during review. Propose the goal again.', 'warning');
 							return;
@@ -3950,7 +3952,8 @@ export default function (pi: ExtensionAPI) {
 				blockedItem: undefined,
 				mode: goal ? 'goal' : 'tasks',
 				cycleOn: cycleOnFor(goal ? 'goal' : 'tasks', config),
-				commitPolicy: config.commitPolicy,
+				commitPolicy: proposal?.commitPolicy ?? config.commitPolicy,
+				configuredCommitPolicy: proposal && proposal.commitPolicy !== config.commitPolicy ? config.commitPolicy : undefined,
 				checkpointHandoff: true,
 				category
 			};
@@ -4163,7 +4166,7 @@ export default function (pi: ExtensionAPI) {
 				checkpointCapChars: state.checkpointCapChars,
 				compactionMode: DEFAULT_COMPACTION_MODE,
 				autoMode: DEFAULT_AUTO_MODE,
-				commitPolicy: state.commitPolicy,
+				commitPolicy: state.configuredCommitPolicy ?? state.commitPolicy,
 				cycleOn: { ...DEFAULT_CYCLE_ON },
 				rollover: { ...DEFAULT_ROLLOVER }
 			};
@@ -5562,7 +5565,7 @@ export default function (pi: ExtensionAPI) {
 							persistState({
 								...state,
 								cycleOn,
-								commitPolicy: next.commitPolicy,
+								...(id === 'commitPolicy' ? { commitPolicy: next.commitPolicy, configuredCommitPolicy: undefined } : {}),
 								dndMode: effectiveDndMode(),
 								maxIterations: next.maxIterations,
 								maxStalledIterations: next.maxStalledIterations,

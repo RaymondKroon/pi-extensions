@@ -94,8 +94,13 @@ Ralph decision workflow.
   offer editing and explicit confirmation. In the terminal, a full-screen
   themed background hides the transcript behind a centered, scrollable
   Markdown review. Actions stay visible at any scroll position. Y confirms,
-  E edits and returns to review, N/Esc keeps the draft for chat. Enter
-  alone never starts a goal. RPC uses the native editor and confirmation.
+  E edits and returns to review, N/Esc keeps the draft for chat. C or a
+  click on the pinned Commit policy cycles milestone → task → manual,
+  starting from the configured policy. Keep the selection across edits,
+  discard it on cancellation, and apply it only to the confirmed goal loop.
+  Reload and unrelated settings changes preserve the loop policy without
+  changing defaults. Enter alone never starts a goal. RPC uses the native
+  editor and confirmation with the configured policy.
   Esc in the editor keeps the previous draft; declining confirmation keeps
   submitted edits. Display formatting never changes the goal text.
   `/ralph draft discard`, reload and session changes clear the preview.

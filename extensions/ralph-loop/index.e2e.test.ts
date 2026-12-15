@@ -762,14 +762,14 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 	// Drive the actual overlay with scripted keystrokes instead of mocking confirmation.
 	function reviewDialogs(dialogs: string[], ...keys: string[]) {
 		initTheme();
-		return async (factory: (tui: unknown, theme: unknown, bindings: unknown, done: (value: string) => void) =>
+		return async (factory: (tui: unknown, theme: unknown, bindings: unknown, done: (value: unknown) => void) =>
 			{ render(width: number): string[]; handleInput(data: string): void }) => {
-			let answer: string | undefined;
+			let answer: unknown;
 			const component = factory({ terminal: { rows: 24 }, requestRender() {} },
 				{ fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, getBgAnsi: () => '', bold: (text: string) => text },
 				undefined, value => { answer = value; });
 			dialogs.push(stripVTControlCharacters(component.render(84).join('\n')));
-			component.handleInput(keys.shift() ?? '\x1b');
+			for (const key of keys.shift() ?? '\x1b') component.handleInput(key);
 			return answer;
 		};
 	}
@@ -782,18 +782,20 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		]);
 		const noop = () => {};
 		const dialogs: string[] = [];
-		const sess = await createRalphSession(endpoint.port, { contextThresholds: {}, commitPolicy: 'manual' }, {
+		const sess = await createRalphSession(endpoint.port, { contextThresholds: {}, commitPolicy: 'milestone' }, {
 			mode: 'tui',
 			uiContext: {
 				notify: noop, setStatus: noop, setWidget: noop, setHeader: noop,
 				editor: async () => edited,
-				custom: reviewDialogs(dialogs, 'e', 'y')
+				custom: reviewDialogs(dialogs, 'cCe', 'y')
 			}
 		});
 		await sess.prompt('Propose a Ralph goal for the cart.');
 		await waitFor(() => endpoint!.requests.length >= 2, 'goal iteration', 8000);
 		expect(dialogs[0]).toContain('Build a cart');
+		expect(dialogs[0]).toContain('[C] Commit policy: milestone');
 		expect(dialogs[1]).toContain(edited);
+		expect(dialogs[1]).toContain('[C] Commit policy: manual');
 		const prompt = lastUserText(endpoint!.requests[1]!.body);
 		expect(prompt).toContain('Run the Ralph goal loop');
 		expect(prompt).toContain(edited);

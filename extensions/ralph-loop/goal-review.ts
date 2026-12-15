@@ -4,14 +4,19 @@ import {
 	getKeybindings, Key, Markdown, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi,
 	type TuiMouseEvent
 } from '@earendil-works/pi-tui';
+import { COMMIT_POLICIES, type CommitPolicy } from './commit-policy.ts';
 import type { RalphViewKeybindings } from './view-kit.ts';
 
-export type ReviewChoice = 'start' | 'edit' | 'chat';
+export interface ReviewChoice {
+	action: 'start' | 'edit' | 'chat';
+	commitPolicy: CommitPolicy;
+}
 
 interface ReviewOptions {
 	title: string;
 	goal: string;
 	summary: string;
+	commitPolicy: CommitPolicy;
 	tasks: string[];
 	height: () => number;
 	theme: Pick<Theme, 'fg' | 'bg' | 'bold' | 'getBgAnsi'>;
@@ -56,7 +61,13 @@ export function createDraftPreview(body: string, theme: Pick<Theme, 'fg' | 'bold
 
 /** Only the review body scrolls. A bare Enter never starts a loop. */
 export function createGoalReview(options: ReviewOptions) {
-	const { theme, done } = options;
+	const { theme } = options;
+	let commitPolicy = options.commitPolicy;
+	const done = (action: ReviewChoice['action']) => options.done({ action, commitPolicy });
+	const cyclePolicy = () => {
+		commitPolicy = COMMIT_POLICIES[(COMMIT_POLICIES.indexOf(commitPolicy) + 1) % COMMIT_POLICIES.length]!;
+		options.requestRender();
+	};
 	const keys = options.keybindings ?? getKeybindings();
 	const text = (value: string) => theme.fg('customMessageText', value);
 	const accent = (value: string) => theme.fg('accent', value);
@@ -68,7 +79,8 @@ export function createGoalReview(options: ReviewOptions) {
 	let buttonRow = -1;
 	let buttonColumn = 0;
 	let buttons: string[] = [];
-	const choices: ReviewChoice[] = ['start', 'edit', 'chat'];
+	let policyLabel = '';
+	const choices: ReviewChoice['action'][] = ['start', 'edit', 'chat'];
 	const scroll = (offset: number) => {
 		top = Math.max(0, Math.min(maxTop, offset));
 		options.requestRender();
@@ -97,13 +109,20 @@ export function createGoalReview(options: ReviewOptions) {
 			if (framed) header.push('');
 			const showHint = height >= 5;
 			const borders = framed ? 2 : 0;
-			page = Math.max(0, height - borders - header.length - Number(showHint) - 1);
+			policyLabel = `[C] Commit policy: ${commitPolicy}`;
+			if (visibleWidth(policyLabel) > inner) policyLabel = `[C] ${commitPolicy}`;
+			const showPolicy = height >= 2;
+			page = height - borders - header.length - Number(showHint) - Number(showPolicy) - 1;
 			maxTop = Math.max(0, body.length - page);
 			top = Math.min(top, maxTop);
 			const lines = [...header, ...body.slice(top, top + page)];
 			if (showHint) {
 				const range = `${top + 1}–${Math.min(top + page, body.length)}/${body.length}`;
 				lines.push(maxTop ? text(`${range}  ↑↓ scroll · PgUp/PgDn · Home/End`) : accent('─'.repeat(inner)));
+			}
+			if (showPolicy) {
+				const scope = '  ·  this loop only';
+				lines.push(accent(theme.bold(policyLabel)) + (visibleWidth(policyLabel + scope) <= inner ? text(scope) : ''));
 			}
 			const above = Math.floor((height - borders - lines.length - 1) / 2);
 			buttonRow = above + Number(framed) + lines.length;
@@ -137,6 +156,7 @@ export function createGoalReview(options: ReviewOptions) {
 		},
 		handleInput(data: string) {
 			if (keys.matches(data, 'tui.select.cancel') || matchesKey(data, 'n') || data === 'N') done('chat');
+			else if ((matchesKey(data, 'c') || data === 'C') && options.height() >= 2) cyclePolicy();
 			else if (matchesKey(data, 'e') || data === 'E') done('edit');
 			else if (matchesKey(data, 'y') || data === 'Y') done('start');
 			else if (keys.matches(data, 'tui.select.down') || data === 'j') scroll(top + 1);
@@ -151,7 +171,12 @@ export function createGoalReview(options: ReviewOptions) {
 				scroll(top + (event.wheelDelta ?? 0));
 				return { handled: true };
 			}
-			if (event.type !== 'click' || event.button !== 'left' || event.y !== buttonRow) return;
+			if (event.type !== 'click' || event.button !== 'left') return;
+			if (event.y === buttonRow - 1 && event.x >= buttonColumn && event.x < buttonColumn + visibleWidth(policyLabel)) {
+				cyclePolicy();
+				return { handled: true };
+			}
+			if (event.y !== buttonRow) return;
 			let left = buttonColumn;
 			for (const [index, label] of buttons.entries()) {
 				const right = left + visibleWidth(label);

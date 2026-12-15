@@ -165,6 +165,11 @@ In the terminal, a full-screen review hides the chat and keeps the actions visib
 Use **↑/↓**, **PgUp/PgDn** or **Home/End** to scroll. Fullscreen terminals
 also support the mouse wheel and clickable actions.
 
+- **C** or a click on **Commit policy** cycles `milestone` → `task` →
+  `manual` → `milestone`, starting from the configured policy. The selection
+  stays visible while scrolling and survives edits. Only **Y** applies it,
+  for this goal loop only. Returning to chat discards the selection, not
+  the draft. To change the default, use `/ralph config`.
 - **Y** saves the reviewed text and starts the goal loop when the turn ends.
   Only the user can approve completion later. A proposal cannot replace an
   existing goal. For a noninteractive start use `--ralph-goal`.
@@ -172,7 +177,7 @@ also support the mouse wheel and clickable actions.
   it does not start the goal. Esc in the editor keeps the previous draft.
 - **N or Esc** returns the draft to chat for refinement. Don't reopen
   review until the user asks. RPC clients use their editor and confirmation
-  dialogs instead.
+  dialogs instead and use the configured commit policy.
 - **`/ralph draft`** lets the user reopen the full draft and confirm a
   start directly. **`/ralph draft discard`** clears the preview and draft.
   This temporary draft is cleared on reload or session change; discarding
