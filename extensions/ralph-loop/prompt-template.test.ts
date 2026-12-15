@@ -84,25 +84,17 @@ describe('prompt-template', () => {
 		expect(text).toContain('Run the Ralph loop for this repository. CTX');
 	});
 
-	test('close-step renders all four commit/task combinations', () => {
-		const taskOnly = renderPrompt('close-step', { commit: false, task: true });
-		const budgetOnly = renderPrompt('close-step', { commit: false, task: false });
-		const commitTask = renderPrompt('close-step', { commit: true, task: true });
-		const commitBudget = renderPrompt('close-step', { commit: true, task: false });
-
-		// Both cycle policies render a non-empty bullet, with different instructions.
-		for (const text of [taskOnly, budgetOnly, commitTask, commitBudget]) {
-			expect(text).toMatch(/^- \S/);
-			expect(text).not.toContain('{{');
+	test('commit policy is independent of context isolation', () => {
+		for (const task of [true, false]) {
+			const render = (policy: string) => renderPrompt('close-step', { policy, task });
+			expect(render('task')).toContain('Commit the completed task locally');
+			expect(render('milestone')).toContain('Group related tasks');
+			expect(render('milestone')).toContain('before any handoff or stop');
+			expect(render('manual')).toContain('Do not stage, commit or push');
+			for (const policy of ['manual', 'task', 'milestone']) {
+				expect(render(policy)).toContain(task ? 'stop working' : 'continue with the next open task');
+			}
 		}
-		expect(taskOnly).not.toBe(budgetOnly);
-
-		// Enabling commit prepends the same non-empty instructions to either policy.
-		expect(commitTask.endsWith(taskOnly.slice(2))).toBe(true);
-		expect(commitBudget.endsWith(budgetOnly.slice(2))).toBe(true);
-		const commitPrefix = commitTask.slice(2, -taskOnly.slice(2).length);
-		expect(commitPrefix.trim().length).toBeGreaterThan(0);
-		expect(commitBudget.slice(2, -budgetOnly.slice(2).length)).toBe(commitPrefix);
 	});
 
 	test('each loop phase renders only its instructions, with a single resume packet', () => {
@@ -115,7 +107,7 @@ describe('prompt-template', () => {
 					loopWord: 'loop', isGoal, isAuto, phase: isGoal ? mode : '', category: 'General', categoryScope: '',
 					contextNote: 'Resume.', backlogNote: 'Backlog.', goalBlock: 'Goal.', resumePacket: 'SELECTED_TASK',
 					decisionNote: renderPrompt('decision-note', { dndMode }),
-					closeStep: renderPrompt('close-step', { commit: true, task })
+					closeStep: renderPrompt('close-step', { policy: 'task', task })
 				});
 				expect(text.match(/SELECTED_TASK/g)?.length ?? 0).toBe(execution ? 1 : 0);
 				expect(text.includes('Do Not Disturb is on')).toBe(dndMode);

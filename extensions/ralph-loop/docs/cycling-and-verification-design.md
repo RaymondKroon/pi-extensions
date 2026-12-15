@@ -4,7 +4,7 @@
 
 ## Decision
 
-Keep related work in one context. Start fresh for goal review, when context gets expensive, or when recovery requires it. Preserve per-task completion records and the existing local commit policy. A task boundary, a context boundary and proof of correctness are three different things.
+Keep related work in one context. Start fresh for goal review, when context gets expensive, or when recovery requires it. Preserve per-task completion records independently of the configured commit policy. A task boundary, a context boundary and proof of correctness are three different things.
 
 Design for **one task spanning several contexts**. Example: context 1 records the plan, reproduces the failure and writes a regression test. Context 2 implements a partial fix and isolates a remaining edge case. Context 3 fixes the edge case, verifies and completes the task. The next task can start in context 3 only if there is headroom. There is no target number of tasks per context.
 
@@ -131,7 +131,7 @@ These limits bound fresh starts, not time or spend. Measure elapsed time and tok
 
 ## 5. Shorter, state-specific prompts
 
-Give the model the objective, relevant constraints, evidence requirements and the next decision. Let it choose the implementation approach. Put mechanical rules in Ralph's state transitions and tool results rather than asking the model to remember them. Keep the automated sender label, user instructions, approval, decision and DND rules, applicable test requirements and local-only commit policy.
+Give the model the objective, relevant constraints, evidence requirements and the next decision. Let it choose the implementation approach. Put mechanical rules in Ralph's state transitions and tool results rather than asking the model to remember them. Keep the automated sender label, user instructions, approval, decision and DND rules, applicable test requirements and configured commit policy (never push).
 
 ### What changes
 

@@ -53,9 +53,9 @@ match. Use it instead of grepping the backlog file.
 Marks the task (number via `task`) done. In a new active loop include a
 nonempty `note` with the outcome and verification, or why verification is
 not applicable. The note becomes the self-reported completion log entry.
-Manual editing outside loops still permits no note. Commit verified work
-locally, never push. Under `task`, stop after committing; under `budget`
-continue if more work remains and no handoff is pending.
+Manual editing outside loops still permits no note. Follow the configured
+commit policy and the tool result. With task cycling stop after each task;
+with budget cycling continue if work remains and no handoff is pending.
 
 With `kind: "reopen"` it re-opens a completed task instead (the task must be
 done; an already-open task is an error). This clears the completion
@@ -270,10 +270,8 @@ The handoff is deliberately tolerant of a bad state: when an iteration reaches
 its context budget, the model may leave the code broken or half-done — the
 finish-up turn records the remaining work (including what is broken) by
 checkpointing the in-progress task without changing its body, and
-adds todos only for genuinely new work items. Auto mode commits every completed
-task locally (never pushes): the backlog is the handoff, and the per-task
-commit is the durable checkpoint of finished work. The finish-up turn commits
-completed work that is still uncommitted, but never broken or half-done work.
+adds todos only for genuinely new work items. The same commit policy applies
+to auto, task and goal loops.
 Record relevant findings in the checkpoint. A handoff does not require
 editing project documentation, creating a skill, or installing a tool.
 
@@ -283,6 +281,20 @@ session backlog start the auto loop first when auto mode is "on" and no loop
 is active yet — including right after an explicit `/ralph stop`, because the
 recorded todo is a new request that supersedes the stop (the stop only
 suspends the automatic context-budget intercept).
+
+## Commit policy (`commitPolicy`)
+
+Choose **Commit policy** in the Loop tab of `/ralph config`. It controls the
+instructions Ralph gives the model, not Git permissions. It is independent of
+when Ralph starts a new context and does not change per-task completion notes.
+
+- `milestone` (new configurations): group related tasks into coherent, verified
+  local commits. Commit finished work before handing off or stopping.
+- `task` (older configurations and sessions without this field): commit each
+  verified task separately.
+- `manual`: leave staging and commits to the user, including during handoffs.
+
+Never push, include unrelated changes, or commit unfinished or broken work.
 
 ## Cycle policy (`cycleOn`)
 

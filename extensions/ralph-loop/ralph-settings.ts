@@ -4,7 +4,7 @@ import type { RalphViewTheme } from './view-kit.ts';
 
 const groups = [
 	{ name: 'All', ids: [] },
-	{ name: 'Loop', ids: ['autoMode', 'dndMode', 'maxIterations', 'maxStalledIterations'] },
+	{ name: 'Loop', ids: ['autoMode', 'dndMode', 'commitPolicy', 'maxIterations', 'maxStalledIterations'] },
 	{ name: 'Context', ids: ['contextThreshold', 'checkpointCapChars', 'compactionMode', 'finishUpWorkToolLimit'] },
 	{ name: 'Cycling', ids: ['cycleOnTasks', 'cycleOnGoal', 'cycleOnAuto'] },
 	{ name: 'Rollover', ids: ['rolloverEnabled', 'rolloverMaxMB', 'rolloverMaxMessages'] }

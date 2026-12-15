@@ -123,6 +123,12 @@ const DEFAULT_AUTO_MODE: AutoMode = 'off';
  * iteration only at the context budget (fine-grained rolling handoff todos).
  */
 type CycleOnPolicy = 'task' | 'budget';
+const COMMIT_POLICIES = ['milestone', 'task', 'manual'] as const;
+type CommitPolicy = typeof COMMIT_POLICIES[number];
+
+function isCommitPolicy(value: unknown): value is CommitPolicy {
+	return COMMIT_POLICIES.some(policy => policy === value);
+}
 /** The cycle policy per loop mode. */
 interface CycleOn {
 	tasks: CycleOnPolicy;
@@ -265,6 +271,7 @@ interface RalphConfig {
 	autoMode: AutoMode;
 	/** When a fresh iteration starts, per loop mode: task — after every completed task; budget — only at the context budget. */
 	cycleOn: CycleOn;
+	commitPolicy: CommitPolicy;
 	/** Session rollover at cycle boundaries (opt-in; see RolloverConfig). */
 	rollover: RolloverConfig;
 }
@@ -338,6 +345,7 @@ interface RalphState {
 	mode: 'tasks' | 'goal' | 'auto';
 	/** The live cycle policy for this loop, updated when its mode's config setting changes. */
 	cycleOn: 'task' | 'budget';
+	commitPolicy: CommitPolicy;
 	todoPath: string;
 	/** Compact backlog diff inputs at the start of the current loop (never cycled). */
 	loopStart: LoopStartSnapshot;
@@ -479,6 +487,7 @@ function isRalphState(value: unknown): value is RalphState {
 		typeof state.enabled === 'boolean' &&
 		(state.mode === undefined || state.mode === 'tasks' || state.mode === 'goal' || state.mode === 'auto') &&
 		(cycleOn === undefined || cycleOn === 'task' || cycleOn === 'budget') &&
+		(state.commitPolicy === undefined || isCommitPolicy(state.commitPolicy)) &&
 		typeof state.todoPath === 'string' &&
 		(isBaselineSnapshot(state.baseline) || typeof state.baselineTodo === 'string') &&
 		(state.loopStart === undefined ||
@@ -557,6 +566,7 @@ function normalizeState(state: RalphState): RalphState {
 		...rest,
 		mode,
 		cycleOn: state.cycleOn ?? legacyCycleOn ?? (mode === 'auto' ? 'budget' : 'task'),
+		commitPolicy: state.commitPolicy ?? 'task',
 		dndMode: state.dndMode ?? (typeof legacyAutoApprove === 'boolean' ? legacyAutoApprove : DEFAULT_DND_MODE),
 		iteration: state.iteration ?? 1,
 		taskIteration: state.taskIteration ?? 1,
@@ -617,6 +627,7 @@ function isRalphConfig(value: unknown): value is RalphConfig {
 		isFinishUpWorkToolLimit(config.finishUpWorkToolLimit) &&
 		isAutoMode(config.autoMode) &&
 		isCycleOn(config.cycleOn) &&
+		isCommitPolicy(config.commitPolicy) &&
 		isRolloverConfig(config.rollover)
 	);
 }
@@ -640,6 +651,7 @@ function isRalphConfigPartial(
 		(config.finishUpWorkToolLimit === undefined || isFinishUpWorkToolLimit(config.finishUpWorkToolLimit)) &&
 		(config.autoMode === undefined || normalizeAutoMode(config.autoMode) !== undefined) &&
 		(config.cycleOn === undefined || isCycleOn(config.cycleOn) || isLegacyCycleOn(config.cycleOn)) &&
+		(config.commitPolicy === undefined || isCommitPolicy(config.commitPolicy)) &&
 		// Configs saved before the cycle rename carry the per-mode policy under the old key.
 		(config.rotateOn === undefined || isCycleOn(config.rotateOn) || isLegacyCycleOn(config.rotateOn)) &&
 		// Configs saved before session rollover has no rollover section; migrateRollover fills it.
@@ -672,6 +684,7 @@ function normalizeConfig(value: unknown): RalphConfig | undefined {
 			finishUpWorkToolLimit: value.finishUpWorkToolLimit ?? DEFAULT_FINISH_UP_WORK_TOOL_LIMIT,
 			autoMode: normalizeAutoMode(value.autoMode) ?? DEFAULT_AUTO_MODE,
 			cycleOn: migrateCycleOn(value.cycleOn ?? legacyCycleOn),
+			commitPolicy: value.commitPolicy ?? 'task',
 			rollover: migrateRollover(value.rollover)
 		};
 	}
@@ -686,6 +699,7 @@ function normalizeConfig(value: unknown): RalphConfig | undefined {
 			finishUpWorkToolLimit: DEFAULT_FINISH_UP_WORK_TOOL_LIMIT,
 			autoMode: DEFAULT_AUTO_MODE,
 			cycleOn: { ...LEGACY_CYCLE_ON },
+			commitPolicy: 'task',
 			rollover: { ...DEFAULT_ROLLOVER }
 		};
 	}
@@ -702,6 +716,7 @@ function defaultConfig(): RalphConfig {
 		finishUpWorkToolLimit: DEFAULT_FINISH_UP_WORK_TOOL_LIMIT,
 		autoMode: DEFAULT_AUTO_MODE,
 		cycleOn: { ...DEFAULT_CYCLE_ON },
+		commitPolicy: 'milestone',
 		rollover: { ...DEFAULT_ROLLOVER }
 	};
 }
@@ -1241,6 +1256,18 @@ function resumePacket(state: RalphState): string {
 	return [detail, state.worktreeNote, `${openWorkTaskCount(backlog, scope)} tasks remaining including this one.`].filter(Boolean).join('\n');
 }
 
+function afterCompletion(state: RalphState, moreWork: boolean): string {
+	const stop = state.cycleOn === 'task' || state.cycleQueued || state.stopRequested || !moreWork;
+	if (state.commitPolicy === 'manual') {
+		return stop ? 'Leave changes uncommitted, then stop working.' : 'Leave changes uncommitted. Continue with the next open task.';
+	}
+	if (stop) return 'Commit completed, verified work locally if needed, then stop working.';
+	return (state.commitPolicy === 'task'
+		? 'Commit the verified task locally if needed. '
+		: 'Commit locally if this closes a verified milestone; otherwise keep related work together. ') +
+		'Continue with the next open task.';
+}
+
 function iterationPrompt(state: RalphState, reason?: CycleReason): string {
 	return automatedPrefix() + iterationPromptBody(state, reason);
 }
@@ -1259,7 +1286,7 @@ function iterationPromptBody(state: RalphState, reason?: CycleReason): string {
 				checkpointHandoff: state.checkpointHandoff === true
 			})
 		: renderPrompt('context-note', { reason: reason ?? 'first', cycleNoteClause });
-	const closeStep = renderPrompt('close-step', { commit: true, task: state.cycleOn === 'task' });
+	const closeStep = renderPrompt('close-step', { policy: state.commitPolicy, task: state.cycleOn === 'task' });
 
 	const goalInfo = goalPhase(state);
 	const categoryScope = state.category ? ` in category "${state.category}"` : '';
@@ -1413,6 +1440,7 @@ function finishUpPrompt(
 		opening,
 		categoryClause,
 		isAuto,
+		manual: state.commitPolicy === 'manual',
 		checkpointHandoff
 	})}`;
 }
@@ -1436,6 +1464,7 @@ function completionRecordingPromptBody(state: RalphState): string {
 			: `Ralph TODO tasks were just completed: ${target}.`;
 		return renderPrompt('completion-recording', {
 			intro,
+			manual: state.commitPolicy === 'manual',
 			target
 		});
 	}
@@ -1445,6 +1474,7 @@ function completionRecordingPromptBody(state: RalphState): string {
 	// turn, so it knows which one.
 	return renderPrompt('completion-recording', {
 		intro: 'A Ralph TODO task was just completed.',
+		manual: state.commitPolicy === 'manual',
 		target: 'the task you just completed'
 	});
 }
@@ -2873,11 +2903,10 @@ export default function (pi: ExtensionAPI) {
 							backlog.addLogEntry({ task: String(number), date, note: params.note.trim() }, scope);
 							recorded = true;
 						}
+						const log = recorded ? ' and recorded the completion log entry' : '';
 						output = state?.enabled
-							? state.cycleOn === 'task' || state.cycleQueued || state.stopRequested || !openWorkTaskCount(backlog, scope)
-								? `Marked task ${number} "${task.title}" done${recorded ? ' and recorded the completion log entry' : ''}. Commit the verified change locally if needed, then stop working.`
-								: `Marked task ${number} "${task.title}" done${recorded ? ' and recorded the completion log entry' : ''}. Commit locally if needed. Continue with the next open task.${armedNote}`
-							: `Marked task ${number} "${task.title}" done in ${todoPath}${recorded ? ' and recorded the completion log entry' : ''}.${armedNote}`;
+							? `Marked task ${number} "${task.title}" done${log}. ${afterCompletion(state, openWorkTaskCount(backlog, scope) > 0)}${armedNote}`
+							: `Marked task ${number} "${task.title}" done in ${todoPath}${log}.`;
 						break;
 					}
 					case 'checkpoint': {
@@ -3641,6 +3670,7 @@ export default function (pi: ExtensionAPI) {
 				blockedItem: undefined,
 				mode: 'auto',
 				cycleOn: cycleOnFor('auto', config),
+				commitPolicy: config.commitPolicy,
 				category,
 				checkpointHandoff: true
 			};
@@ -3787,6 +3817,7 @@ export default function (pi: ExtensionAPI) {
 				blockedItem: undefined,
 				mode: goal ? 'goal' : 'tasks',
 				cycleOn: cycleOnFor(goal ? 'goal' : 'tasks', config),
+				commitPolicy: config.commitPolicy,
 				checkpointHandoff: true,
 				category
 			};
@@ -3997,6 +4028,7 @@ export default function (pi: ExtensionAPI) {
 				checkpointCapChars: state.checkpointCapChars,
 				compactionMode: DEFAULT_COMPACTION_MODE,
 				autoMode: DEFAULT_AUTO_MODE,
+				commitPolicy: state.commitPolicy,
 				cycleOn: { ...DEFAULT_CYCLE_ON },
 				rollover: { ...DEFAULT_ROLLOVER }
 			};
@@ -4264,7 +4296,9 @@ export default function (pi: ExtensionAPI) {
 				'Continue the current task from the tool results. ' +
 				'A human question during the loop is not an iteration boundary: answer it, apply any new direction, ' +
 				'then resume the ongoing work in the same context. Do not finish up merely because you answered. ' +
-				`Honor a user request to stop or pause.\n\n${decisionGuidance}`
+				`Honor a user request to stop or pause.\n` +
+				(state.commitPolicy === 'manual' ? 'Manual commit policy: leave commits to the user. Do not stage, commit or push.\n' : '') +
+				`\n${decisionGuidance}`
 		};
 	});
 
@@ -4324,6 +4358,7 @@ export default function (pi: ExtensionAPI) {
 					finishUpReminded = true;
 					pi.sendUserMessage(
 						`${automatedPrefix()}${renderPrompt('finish-up-reminder', {
+							manual: state.commitPolicy === 'manual',
 							count: runWorkToolCallCount - finishUpWorkCallsAtStart
 						})}`,
 						{ deliverAs: 'steer' }
@@ -5046,7 +5081,8 @@ export default function (pi: ExtensionAPI) {
 		let scope: 'directory' | 'defaults' = 'directory';
 		const sourceConfig = () => (scope === 'defaults' ? defaultsConfig : config);
 		const displayValue = (id: string, cfg: RalphConfig): string =>
-			id === 'rolloverEnabled' ? (cfg.rollover.enabled ? 'enabled' : 'disabled')
+			id === 'commitPolicy' ? cfg.commitPolicy
+			: id === 'rolloverEnabled' ? (cfg.rollover.enabled ? 'enabled' : 'disabled')
 			: id === 'rolloverMaxMB' ? String(cfg.rollover.maxMB)
 			: id === 'rolloverMaxMessages' ? String(cfg.rollover.maxMessages)
 			: id === 'contextThreshold'
@@ -5075,7 +5111,8 @@ export default function (pi: ExtensionAPI) {
 									? cfg.cycleOn.goal
 									: cfg.cycleOn.auto;
 		const applySetting = (cfg: RalphConfig, id: string, value: string): RalphConfig =>
-			id === 'contextThreshold'
+			id === 'commitPolicy' && isCommitPolicy(value) ? { ...cfg, commitPolicy: value }
+			: id === 'contextThreshold'
 				? {
 						...cfg,
 						contextThresholds: {
@@ -5109,7 +5146,8 @@ export default function (pi: ExtensionAPI) {
 								? { ...cfg, rollover: { ...cfg.rollover, maxMessages: Number.parseInt(value, 10) } }
 								: { ...cfg, dndMode: value === 'enabled' };
 		const savedDescription = (id: string, next: RalphConfig): string =>
-			id === 'contextThreshold'
+			id === 'commitPolicy' ? `commit policy ${next.commitPolicy}`
+			: id === 'contextThreshold'
 				? contextThresholdLabel(contextThresholdFor(next, ctx))
 				: id === 'maxIterations'
 					? `maximum iterations ${next.maxIterations}`
@@ -5326,6 +5364,13 @@ export default function (pi: ExtensionAPI) {
 					)
 			},
 			{
+				id: 'commitPolicy',
+				label: 'Commit policy',
+				description: 'milestone — group related verified tasks; commit before handoff or stopping. task — one local commit per verified task. manual — leave commits to you. Never push.',
+				currentValue: config.commitPolicy,
+				values: [...COMMIT_POLICIES]
+			},
+			{
 				id: 'maxStalledIterations',
 				label: 'Stalled iteration limit',
 				description: 'Pause after consecutive handoffs with no new evidence; 0 disables the guard.',
@@ -5370,6 +5415,7 @@ export default function (pi: ExtensionAPI) {
 							persistState({
 								...state,
 								cycleOn,
+								commitPolicy: next.commitPolicy,
 								dndMode: effectiveDndMode(),
 								maxIterations: next.maxIterations,
 								maxStalledIterations: next.maxStalledIterations,
@@ -5878,7 +5924,7 @@ export default function (pi: ExtensionAPI) {
 							? state.cycleReason === 'completed-task'
 								? `${loopName} is recording the completed task’s progress`
 								: state.cycleReason === 'plan-updated'
-									? `${loopName} is committing the updated plan`
+									? `${loopName} is recording the updated plan`
 									: state.cycleReason === 'phase-changed'
 										? `${loopName} is finishing up after the goal phase change`
 										: state.cycleReason === 'model-requested'

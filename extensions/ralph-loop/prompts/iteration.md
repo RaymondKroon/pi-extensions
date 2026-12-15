@@ -47,7 +47,7 @@ Check the named files and findings against the worktree, then continue from the 
 Call ralph_todo with action "next" to get the next open task{{categoryScope}}.
 {{/if}}
 {{#if isGoal}}
-When the plan is complete, stop after committing for goal review.
+When the plan is complete, stop for goal review.
 {{else}}
 If there are no open tasks, do the work the user asked for in chat (if any); do not invent backlog work.
 {{/if}}

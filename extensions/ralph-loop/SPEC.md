@@ -353,6 +353,11 @@ task/goal/auto code paths to one loop with two orthogonal axes.
   set (`ralph_todo` + `ralph_cycle`) is pre-activated at session start when
   auto mode is "on" (cache-neutral arming). `next` skips `Findings: `
   reference entries (the session backlog is the only backlog).
+- **Commit policy: `commitPolicy`.** Independent of cycling. New configurations
+  use `milestone`: group related verified work and commit locally before a
+  handoff or stop. Existing settings and sessions default to `task` (one
+  commit per verified task). With `manual` leave staging and commits to the
+  user. All policies retain per-task logs and forbid pushes.
 - **Cycle policy: `cycleOn`.** Per loop mode, each `"task"` | `"budget"`
   (new configurations default to `"budget"` in all modes), configurable
   per mode in `/ralph config`, captured into `RalphState` at loop start.
@@ -394,7 +399,7 @@ task/goal/auto code paths to one loop with two orthogonal axes.
   policy) send the completion/plan recording prompt; `context-limit`/
   `phase-changed`/`iteration-ended` send one merged finish-up prompt (wrap
   up, completion log
-  entries, local commit of finished work only, record remaining work as
+  entries, policy-permitted local commits of finished work only, record remaining work as
   todos; the auto loop adds the findings layer). The old
   mid-task `contextCheckpointPrompt` is kept only for task-less goal
   iterations (planning/re-evaluation checkpoint the goal via

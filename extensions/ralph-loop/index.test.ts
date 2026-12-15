@@ -567,6 +567,65 @@ describe('reviewing a goal without assuming a test script', () => {
 	});
 });
 
+describe('commit policy', () => {
+	test('new configs group tasks into milestones and flush verified work before stopping', async () => {
+		const { fake, call, state } = await freshLoop();
+		expect(state()).toMatchObject({ commitPolicy: 'milestone' });
+		expect(fake.userMessages[0].text).toContain('Group related tasks');
+		expect(await call({action:'complete', task:'1', note:'Verified.'})).toContain('if this closes a verified milestone');
+		const count = readBacklog().counts().total;
+		for (let i = 2; i <= count; i++) {
+			const result = await call({action:'complete', task:String(i), note:'Verified.'});
+			if (i === count) expect(result).toContain('Commit completed, verified work locally if needed, then stop working');
+		}
+	});
+
+	test('legacy config keeps task commits; the Loop tab changes the active policy and saves it', async () => {
+		initTheme();
+		await writeFile(autoFile(), RALPH_V1);
+		const fake = createFakePi();
+		extension(fake.pi as never);
+		const ui = createFakeCtx(dir);
+		await startLoop(fake, ui);
+		expect(fake.userMessages[0].text).toContain('Commit the completed task locally');
+		const views: unknown[] = [];
+		ui.customControl.factoryHook = view => views.push(view);
+		await fake.commands.get('ralph')!.handler('config', ui.ctx);
+		await flush();
+		const view = views[0] as { handleInput: (key:string) => void; render: (width:number) => string[] };
+		view.handleInput('\t');
+		expect(view.render(110).join(' ')).toContain('Commit policy');
+		// In the Loop tab: scope, max iterations, DND, auto mode, commit policy.
+		for (let i = 0; i < 4; i++) view.handleInput('\x1b[B');
+		view.handleInput('\r');
+		expect(fake.entries.filter(e => e.customType === 'ralph-loop-state').at(-1)?.data).toMatchObject({commitPolicy:'manual'});
+		await flush();
+		const reload = createFakePi();
+		extension(reload.pi as never);
+		await startLoop(reload, createFakeCtx(dir));
+		expect(reload.userMessages[0].text).toContain('Do not stage, commit or push');
+	});
+
+	for (const cycleOn of ['budget','task']) test(`manual never requests a commit during ${cycleOn} handoff`, async () => {
+		await writeFile(join(dir,'.pi','ralph-loop.json'),JSON.stringify({
+			contextThresholds:{}, commitPolicy:'manual', cycleOn, finishUpWorkToolLimit:1
+		}));
+		await writeFile(autoFile(), RALPH_V1);
+		const fake = createFakePi();
+		extension(fake.pi as never);
+		const ui = createFakeCtx(dir);
+		await startLoop(fake, ui);
+		const tool = fake.tools.get('ralph_todo') as {execute: (...args:unknown[])=>Promise<{content:{text:string}[]}>};
+		const done = await tool.execute('id',{action:'complete',task:'1',note:'Verified.'},undefined,undefined,ui.ctx);
+		expect(done.content[0].text).toContain('Leave changes uncommitted');
+		ui.usagePercent.value = 75;
+		await fake.fire('agent_settled',ui.ctx);
+		expect(fake.userMessages.at(-1)?.text).toContain('Do not stage, commit or push');
+		await fake.fire('tool_execution_end',ui.ctx,{toolName:'read'});
+		expect(fake.userMessages.at(-1)?.text).toContain('leave changes uncommitted');
+	});
+});
+
 describe('budget cycling and handoff', () => {
 	test('twelve small tasks fit one execution context and still require fresh goal review', async () => {
 		const tasks = Array.from({length:12}, (_,i) => `T ${i+1} - "Task ${i+1}"`).join('\n\n');

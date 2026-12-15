@@ -101,7 +101,7 @@ for (const mode of ['tasks','auto','planning','execution','re-evaluation']) {
 		isAuto, isGoal, phase: isGoal ? mode : '', contextNote, category: 'General', categoryScope: '',
 		goalBlock: 'Goal: fix the parser.', backlogNote: 'The backlog is accessible with the ralph_todo tool.',
 		resumePacket: '', decisionNote: renderPrompt('decision-note', { dndMode: false }),
-		closeStep: renderPrompt('close-step', { commit: true, task: false })
+		closeStep: renderPrompt('close-step', { policy: 'milestone', task: false })
 	});
 	const text = `${renderPrompt('prefix', {})}\n\n${iteration}`;
 	console.log(`  ${mode.padEnd(18)} ${text.length} characters, ${tok(text)} tok`);
