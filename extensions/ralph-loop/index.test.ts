@@ -4823,6 +4823,55 @@ describe('ralph-loop extension (/ralph home view)', () => {
 		await writeFile(join(dir, 'TODO.md'), RALPH_MD);
 	});
 
+	test('Home shows live usage, edits settings in place, and pauses and resumes the active loop', async () => {
+		initTheme();
+		const fake = createFakePi();
+		extension(fake.pi as never);
+		const ui = createFakeCtx(dir);
+		await fake.fire('session_start', ui.ctx, { reason: 'startup' });
+		const ralph = fake.commands.get('ralph')!;
+		await ralph.handler('import TODO.md', ui.ctx);
+		await ralph.handler('', ui.ctx);
+		let closed = false;
+		const view = ui.customFactories[0]!({ requestRender: () => {} }, fakeTheme, undefined, () => { closed = true; }) as {
+			render(width: number): string[]; handleInput(data: string): void;
+		};
+		const text = () => view.render(100).join('\n');
+		expect(text()).toContain('Idle · auto off');
+		expect(text()).not.toContain('p: pause');
+		await ralph.handler('start', ui.ctx);
+		ui.usagePercent.value = 25;
+		expect(text()).toContain('Running · tasks');
+		expect(text()).toContain('Iteration 1/');
+		expect(text()).toContain('25% /');
+		expect(text()).toContain('p: pause');
+		view.handleInput('j');
+		view.handleInput('c');
+		await flush();
+		expect(text()).toContain('Ralph configuration');
+		view.handleInput('\t');
+		expect(text()).toContain('[Loop]');
+		expect(text()).not.toContain('Compaction mode');
+		view.handleInput('\t');
+		expect(text()).toContain('[Context]');
+		view.handleInput('\x1b[B');
+		view.handleInput('\r');
+		view.handleInput('\x15');
+		view.handleInput('65.5');
+		view.handleInput('\r');
+		view.handleInput('\x1b');
+		expect(text()).toContain('> General');
+		expect(text()).toContain('25% / 65.5%');
+		expect(closed).toBe(false);
+		view.handleInput('p');
+		expect(text()).toContain('Paused · tasks');
+		expect(text()).toContain('p: resume');
+		view.handleInput('p');
+		expect(closed).toBe(true);
+		expect(fake.userMessages.at(-1)?.text).toContain('resumed Ralph');
+		await flush();
+	});
+
 	test('bare /ralph opens the home view for the active loop; enter opens the task view, q closes it', async () => {
 		const fake = createFakePi();
 		extension(fake.pi as never);
@@ -8297,6 +8346,30 @@ describe('ralph-loop extension (global config store)', () => {
 		const lines = view.render(200);
 		expect(maxLine(lines)).toMatch(/Maximum iterations\s+5$/);
 		expect(stripAnsi(lines.find((line) => line.includes('Auto mode'))!)).toMatch(/Auto mode\s+on$/);
+	});
+
+	test('settings tabs share the selected scope and display that scope’s rollover limits', async () => {
+		initTheme();
+		await writeStore({
+			defaults: fullConfig({ rollover: { enabled: true, maxMB: 72, maxMessages: 4567 } }),
+			dirs: { [dir]: { default: fullConfig() } }
+		});
+		const fake = createFakePi();
+		extension(fake.pi as never);
+		const ui = createFakeCtx(dir);
+		await fake.fire('session_start', ui.ctx, { reason: 'startup' });
+		const view = await openConfigUi(fake, ui);
+		view.handleInput('\r'); // switch to global defaults
+		view.handleInput('\x1b[Z'); // Shift+Tab wraps to Rollover
+		const text = () => view.render(100).join('\n').replace(/\u001b\[[0-9;]*m/g, '');
+		expect(text()).toContain('[Rollover]');
+		expect(text()).toMatch(/Auto session rollover\s+enabled/);
+		expect(text()).toMatch(/session file limit \(MB\)\s+72/);
+		expect(text()).toMatch(/message limit\s+4567/);
+		view.handleInput('\r');
+		view.handleInput('\t');
+		expect(text()).toContain('[All]');
+		expect(text()).toMatch(/Auto session rollover\s+disabled/);
 	});
 
 	test('the config UI edits the per-mode cycle policies', async () => {

@@ -29,7 +29,23 @@ import {
 	type RalphViewTheme
 } from './view-kit.ts';
 
+export interface RalphDashboard {
+	status: string;
+	iteration?: string;
+	stalls?: string;
+	context: string;
+	usage?: number;
+	cycle: string;
+	dnd: boolean;
+	rollover: boolean;
+	action?: 'pause' | 'resume';
+}
+
 export interface RalphHomeOptions {
+	/** Session data is read on each render, not copied from the backlog. */
+	dashboard?: () => RalphDashboard;
+	onConfig?: () => void;
+	onLoopAction?: (action: 'pause' | 'resume') => void;
 	backlog: Backlog;
 	/** Configured navigation actions from the host custom UI. */
 	keybindings?: RalphViewKeybindings;
@@ -182,10 +198,11 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 
 	// --- scrolling -------------------------------------------------------------
 
+	const dashboardHeight = () => options.dashboard ? Math.min(3, Math.max(0, (options.height?.() ?? 10) - 5)) : 0;
 	const bodyHeight = (): number | undefined => {
 		const total = options.height?.();
 		if (total === undefined) return undefined;
-		return Math.max(1, total - 3); // header + two footer lines
+		return Math.max(1, total - 3 - dashboardHeight()); // header + dashboard + two footer lines
 	};
 
 	const computeLayout = (width: number) => {
@@ -304,8 +321,29 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 		return truncateToWidth(`${title}  ${summary}${noticePart}`, width, '…');
 	};
 
-	const footerSegments = (): string[] => {
+	const dashboardLines = (width: number, info: RalphDashboard): string[] => {
+		const used = Math.round(Math.max(0, Math.min(1, info.usage ?? 0)) * 10);
+		const meter = info.usage === undefined || width < 48 ? ''
+			: theme.fg('accent', '█'.repeat(used)) + theme.fg('dim', '░'.repeat(10 - used)) + ' ';
+		const join = (parts: string[]) => parts.filter(Boolean).join(theme.fg('dim', ' · '));
+		const status = join([
+			theme.fg('accent', theme.bold(info.status)),
+			info.iteration ? `${width < 50 ? 'Iter' : 'Iteration'} ${info.iteration}` : '',
+			info.stalls ? `Stalled ${info.stalls}` : ''
+		]);
+		const context = `Context ${meter}${info.context}`;
+		const flags = join([`Cycle ${info.cycle}`, `DND ${info.dnd ? 'on' : 'off'}`, `Rollover ${info.rollover ? 'on' : 'off'}`]);
+		const summary = join([context, flags]);
+		const lines = visibleWidth(summary) <= width
+			? [status, summary, theme.fg('dim', '─'.repeat(width))]
+			: [status, context, flags];
+		return lines.slice(0, dashboardHeight()).map(line => truncateToWidth(line, width, '…'));
+	};
+
+	const footerSegments = (action?: RalphDashboard['action']): string[] => {
 		const segments = ['jk: move', 'enter: open list', '?: Help'];
+		if (options.onConfig) segments.push('c: config');
+		if (action && options.onLoopAction) segments.push(`p: ${action}`);
 		const hasGoal = state.selectable.some((row) => row.kind === 'goal');
 		if (hasGoal) segments.push('O: goal detail');
 		if (options.mutate) {
@@ -318,8 +356,14 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 		return segments;
 	};
 
-	const footerLines = (width: number): string[] =>
-		layoutFooter(footerSegments(), width, (text) => theme.fg('dim', text));
+	const footerLines = (width: number, action?: RalphDashboard['action']): string[] => {
+		const segments = footerSegments(action);
+		if (width < 96 && options.onConfig) {
+			return ['Enter: open · ?: Help · q: quit', `c: config${action ? ` · p: ${action}` : ''} · r: reload`]
+				.map(line => truncateToWidth(theme.fg('dim', line), width));
+		}
+		return layoutFooter(segments, width, (text) => theme.fg('dim', text));
+	};
 
 	const renderGoalRow = (goal: Goal | undefined, highlighted: boolean, width: number): string[] => {
 		if (!goal) return [];
@@ -349,7 +393,12 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 		const counts = backlog.counts(row.category);
 		const name = row.category ?? '(all)';
 		const label = `${name} — ${counts.open} open / ${counts.total} total`;
-		const text = highlighted ? `> ${label}` : theme.fg('dim', `  ${label}`);
+		const text = highlighted ? theme.fg('accent', `> ${label}`) : theme.fg('dim', `  ${label}`);
+		if (options.dashboard && counts.total && width >= 58) {
+			const done = theme.fg('dim', `${counts.completed} done`);
+			const gap = Math.min(80, width) - visibleWidth(text) - visibleWidth(done);
+			if (gap >= 3) return [text + ' '.repeat(gap) + done];
+		}
 		return [truncateToWidth(text, width, '…')];
 	};
 
@@ -388,7 +437,9 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 	// the popup height (the overlay would otherwise clip the footer).
 	const browseLines = (width: number): string[] => {
 		const header = headerLine(width);
-		const footer = footerLines(width);
+		const info = options.dashboard?.();
+		const dashboard = info ? dashboardLines(width, info) : [];
+		const footer = footerLines(width, info?.action);
 		const bh = bodyHeight();
 		// Render every row once; the per-row line counts double as the scroll
 		// layout (cached for handleInput).
@@ -422,11 +473,11 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 			// chat behind it even for short lists.
 			const totalHeight = options.height?.();
 			if (totalHeight !== undefined) {
-				const target = totalHeight - 1 - footer.length;
+				const target = totalHeight - 1 - dashboard.length - footer.length;
 				while (body.length < target) body.push('');
 			}
 		}
-		return [header, ...body, ...footer];
+		return [header, ...dashboard, ...body, ...footer];
 	};
 	// Initial clamp (deferred: the scroll layout needs renderRow).
 	clampScroll();
@@ -443,7 +494,8 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 		dimmed = false;
 		theme = options.theme;
 		const bodyTop = 1;
-		const bodyBottom = lines.length - 1 - footerLines(width).length;
+		const footer = footerLines(width, options.dashboard?.().action);
+		const bodyBottom = lines.length - 1 - footer.length;
 		const areaHeight = bodyBottom - bodyTop + 1;
 		const popup = makePopup(areaHeight);
 		const pad = (line: string) => line + ' '.repeat(Math.max(0, width - visibleWidth(line)));
@@ -452,7 +504,7 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 			// the top of the body and let it grow past the footer.
 			const out: string[] = [lines[0]!];
 			for (const line of popup) out.push(pad(line));
-			out.push(...footerLines(width));
+			out.push(...footer);
 			return out;
 		}
 		for (let i = bodyTop; i <= bodyBottom; i += 1) lines[i] = '';
@@ -468,6 +520,7 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 		const footer = layoutFooter(['j/k: scroll', 'PgUp/PgDn: page', 'Esc: back'], width, (text) => theme.fg('dim', text));
 		const commands = [
 			...wrapTextWithAnsi('/ralph [file] — Open Ralph Home for the session or a backlog file.', width),
+			...wrapTextWithAnsi(footerSegments(options.dashboard?.().action).join(' · '), width),
 			...RALPH_COMMANDS.flatMap(({ usage, description }) => wrapTextWithAnsi(`/ralph ${usage} — ${description}`, width))
 		];
 		const height = options.height?.();
@@ -508,6 +561,15 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 			notice = undefined;
 			if (data === 'q' || keybindings.matches(data, 'tui.select.cancel')) {
 				options.onClose();
+				return;
+			}
+			if (data === 'c' && options.onConfig) {
+				options.onConfig();
+				return;
+			}
+			if (data === 'p' && options.onLoopAction) {
+				const action = options.dashboard?.().action;
+				if (action) options.onLoopAction(action);
 				return;
 			}
 			let movedCursor = false;

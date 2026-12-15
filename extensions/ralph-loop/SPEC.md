@@ -40,8 +40,12 @@ repository; the pi core is untouched.
   `withdraw` — separate from `ralph_todo`.
 - User approval gate for goal completion, reusing the existing decision
   workflow (`blockLoop` / `ralph_request_decision` pattern).
-- Bare `/ralph [file]` opens a **home GUI**: pinned goal row + list rows;
-  the `todos` subcommand and the standalone list picker are removed.
+- Bare `/ralph` opens the terminal dashboard above the goal and lists.
+  It shows session state, context usage and threshold, cycling, DND,
+  automatic rollover and active iteration/stall counts. Press `p` to pause
+  or resume when available. A pending decision still requires review.
+  `/ralph <file>` browses that backlog without the session dashboard or `p` shortcut.
+  Press `c` for settings, Esc to return to the same selection, or `?` for help.
 - Status line shows loop mode and goal state.
 
 ### Explicitly out of scope
@@ -305,7 +309,9 @@ in one deterministic step — when **compaction mode** is enabled (config
   defaults. Session start notifies while a legacy project file exists —
   either in use (re-save with `/ralph config`, then delete) or shadowed by
   a store entry (can be deleted) — so the files work their way out.
-  `/ralph config` edits either scope: the "Save to" row switches between
+  `/ralph config` and Home’s `c` open the same settings. Tab / Shift+Tab
+  cycle through All, Loop, Context, Cycling and Rollover. Changes save
+  immediately. The "Save to" row switches between
   the current directory's entry (per branch in git repositories) and the
   global `defaults` section, and the other rows show the selected source's
   values. A defaults edit applies to the running session as well when the

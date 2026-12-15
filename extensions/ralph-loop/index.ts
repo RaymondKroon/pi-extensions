@@ -2,18 +2,15 @@ import {
 	CONFIG_DIR_NAME,
 	getAgentDir,
 	getMarkdownTheme,
-	getSettingsListTheme,
 	type ExtensionAPI,
 	type ExtensionCommandContext,
 	type ExtensionContext
 } from '@earendil-works/pi-coding-agent';
 import {
-	Container,
 	Input,
 	Markdown,
 	type AutocompleteItem,
 	type SettingItem,
-	SettingsList,
 	Text,
 	truncateToWidth,
 	visibleWidth
@@ -42,7 +39,9 @@ import { cycleAction } from './cycle-policy.ts';
 import { evidenceKey, findingKey, scoreHandoff, sourceKey, type Progress } from './progress.ts';
 import { loadChecks, parseChecks, repoRoot, reviewIssues, reviewSummary, saveChecks, verifyGoal } from './verification.ts';
 import { renderPrompt } from './prompt-template.ts';
-import { createRalphHome, type RalphHome } from './ralph-home.ts';
+import { createRalphHome, type RalphDashboard, type RalphHome } from './ralph-home.ts';
+import { createRalphSettings } from './ralph-settings.ts';
+import type { RalphViewTheme } from './view-kit.ts';
 import { RALPH_COMMANDS, RALPH_COMMAND_SUMMARY } from './ralph-commands.ts';
 
 const Finding = Type.Optional(Type.Object({
@@ -789,7 +788,10 @@ function wrapStatusSegments(status: string, width: number): string[] {
 }
 
 function contextUsageLabel(ctx: ExtensionContext, threshold: number): string {
-	const fraction = contextUsageFraction(ctx);
+	return formatContextUsage(contextUsageFraction(ctx), threshold);
+}
+
+function formatContextUsage(fraction: number | undefined, threshold: number): string {
 	if (fraction === undefined) return `calculating… / ${contextThresholdLabel(threshold)}`;
 	const percentage = `${fraction * 100 < 10 ? (fraction * 100).toFixed(1) : Math.round(fraction * 100)}%`;
 	return `${percentage} / ${contextThresholdLabel(threshold)}`;
@@ -2290,25 +2292,21 @@ export default function (pi: ExtensionAPI) {
 		if (next.length !== active.length || next.some((name, index) => name !== active[index])) pi.setActiveTools(next);
 	};
 
+	const loopStatusWord = () => {
+		if (state?.blocked) return 'waiting';
+		if (state?.paused) return 'paused';
+		if (state?.cycleCheckpointing) {
+			if (state.cycleReason === 'completed-task' || state.cycleReason === 'plan-updated') return 'recording';
+			return state.mode === 'goal' && baselineGoalPhase(state) !== 'execution' ? 'checkpointing' : 'finishing';
+		}
+		if (state?.stopRequested) return 'stopping';
+		if (state?.cycleQueued || freshIterationPending) return 'starting';
+		return state?.rolloverRequested ? 'on (rollover: next cycle)' : 'on';
+	};
+
 	const updateStatus = (ctx: ExtensionContext) => {
 		const dndMode = state?.enabled ? state.dndMode : effectiveDndMode();
-		const mode = state?.blocked
-			? 'waiting'
-			: state?.paused
-				? 'paused'
-			: state?.cycleCheckpointing
-				? state?.cycleReason === 'completed-task' || state?.cycleReason === 'plan-updated'
-					? 'recording'
-					: state?.mode === 'goal' && baselineGoalPhase(state) !== 'execution'
-						? 'checkpointing'
-						: 'finishing'
-					: state?.stopRequested
-						? 'stopping'
-				: state?.cycleQueued || freshIterationPending
-						? 'starting'
-					: state?.rolloverRequested
-						? 'on (rollover: next cycle)'
-						: 'on';
+		const mode = loopStatusWord();
 		// The label reflects the active loop's mode; a stopped goal loop keeps
 		// its marker only while auto mode is off — with auto mode "on" the
 		// setting shows in the state word instead (the stale marker would hide
@@ -4980,12 +4978,56 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
-	const openConfig = async (ctx: ExtensionCommandContext) => {
-		if (ctx.mode !== 'tui') {
-			ctx.ui.notify('/ralph config requires TUI mode', 'error');
-			return;
+	const requestPause = (ctx: ExtensionCommandContext) => {
+		if (!state?.enabled) {
+			ctx.ui.notify('No active Ralph loop to pause.', 'info');
+		} else if (state.blocked) {
+			ctx.ui.notify('Ralph is already waiting for you. See /ralph review.', 'info');
+		} else if (state.paused || state.stopRequested) {
+			ctx.ui.notify(state.paused ? 'Ralph is already paused.' : 'Ralph is already stopping.', 'info');
+		} else {
+			pauseLoop(ctx, ctx.isIdle()
+				? 'Ralph paused. Use /ralph resume to continue.'
+				: 'Ralph will pause after the current turn. Use /ralph resume to continue.');
 		}
+	};
 
+	const requestResume = (ctx: ExtensionCommandContext, note?: string) => {
+		if (state?.enabled && state.blocked) {
+			ctx.ui.notify('Ralph is waiting for your input. See /ralph review; resume does not clear it.', 'info');
+		} else if (!state?.enabled || !state.paused) {
+			ctx.ui.notify('No paused Ralph loop to resume.', 'info');
+		} else if (!ctx.isIdle()) {
+			ctx.ui.notify('Wait for the current turn to finish, then use /ralph resume.', 'info');
+		} else {
+			const prompt = resumePausedLoop(ctx, note);
+			if (prompt !== undefined) pi.sendUserMessage(prompt);
+		}
+	};
+
+	const dashboard = (ctx: ExtensionCommandContext): RalphDashboard => {
+		const active = state?.enabled ? state : undefined;
+		const auto = autoModeEnabled();
+		const usage = contextUsageFraction(ctx);
+		const word = loopStatusWord();
+		const status = active
+			? `${word === 'on' ? 'Running' : word[0]!.toUpperCase() + word.slice(1)} · ${active.mode}`
+			: auto ? 'Idle · auto armed' : 'Idle · auto off';
+		return {
+			status,
+			iteration: active ? `${active.iteration}/${active.maxIterations}` : undefined,
+			stalls: active?.maxStalledIterations ? `${active.progress?.streak ?? 0}/${active.maxStalledIterations}` : undefined,
+			context: formatContextUsage(usage, active?.contextThreshold ?? contextThresholdFor(config, ctx)),
+			usage,
+			cycle: active?.cycleOn ?? (auto ? config.cycleOn.auto : config.cycleOn.tasks),
+			dnd: active?.dndMode ?? effectiveDndMode(),
+			rollover: config.rollover.enabled,
+			action: !active || active.blocked || active.stopRequested ? undefined
+				: !active.paused ? 'pause' : ctx.isIdle() ? 'resume' : undefined
+		};
+	};
+
+	const prepareConfig = async (ctx: ExtensionCommandContext) => {
 		// The global defaults section (the general settings for directories
 		// without their own settings); the built-in defaults when it has none.
 		let defaultsConfig: RalphConfig;
@@ -5000,7 +5042,10 @@ export default function (pi: ExtensionAPI) {
 		let scope: 'directory' | 'defaults' = 'directory';
 		const sourceConfig = () => (scope === 'defaults' ? defaultsConfig : config);
 		const displayValue = (id: string, cfg: RalphConfig): string =>
-			id === 'contextThreshold'
+			id === 'rolloverEnabled' ? (cfg.rollover.enabled ? 'enabled' : 'disabled')
+			: id === 'rolloverMaxMB' ? String(cfg.rollover.maxMB)
+			: id === 'rolloverMaxMessages' ? String(cfg.rollover.maxMessages)
+			: id === 'contextThreshold'
 				? contextThresholdLabel(contextThresholdFor(cfg, ctx))
 			: id === 'maxStalledIterations'
 				? String(cfg.maxStalledIterations)
@@ -5031,7 +5076,7 @@ export default function (pi: ExtensionAPI) {
 						...cfg,
 						contextThresholds: {
 							...cfg.contextThresholds,
-							[modelConfigKey(ctx)]: Number.parseInt(value, 10) / 100
+							[modelConfigKey(ctx)]: Number.parseFloat(value) / 100
 						}
 					}
 				: id === 'maxIterations'
@@ -5289,19 +5334,16 @@ export default function (pi: ExtensionAPI) {
 			},
 		];
 
-		await ctx.ui.custom((tui, theme, _kb, done) => {
-			const container = new Container();
-			container.addChild(new Text(theme.fg('accent', theme.bold('Ralph configuration')), 1, 1));
-			const settingsList = new SettingsList(
+		return (theme: RalphViewTheme, onClose: () => void, requestRender: () => void, height: () => number) =>
+			createRalphSettings(
 				items,
-				items.length + 2,
-				getSettingsListTheme(),
+				theme,
 				(id, value) => {
 					if (id === 'scope') {
 						scope = value === 'global defaults' ? 'defaults' : 'directory';
 						// Show the selected source's values in the other rows.
 						for (const item of items) {
-							if (item.id !== 'scope') settingsList.updateValue(item.id, displayValue(item.id, sourceConfig()));
+							if (item.id !== 'scope') item.currentValue = displayValue(item.id, sourceConfig());
 						}
 						return;
 					}
@@ -5353,18 +5395,21 @@ export default function (pi: ExtensionAPI) {
 					applyToSession(next, wasAutoEnabled);
 					ctx.ui.notify(`Ralph configuration saved: ${savedDescription(id, next)}`, 'info');
 				},
-				() => done(undefined)
+				onClose,
+				requestRender,
+				height
 			);
-			container.addChild(settingsList);
-			return {
-				render: (width: number) => container.render(width),
-				invalidate: () => container.invalidate(),
-				handleInput: (data: string) => {
-					settingsList.handleInput?.(data);
-					tui.requestRender();
-				}
-			};
-		});
+	};
+
+	const openConfig = async (ctx: ExtensionCommandContext) => {
+		if (ctx.mode !== 'tui') {
+			ctx.ui.notify('/ralph config requires TUI mode', 'error');
+			return;
+		}
+		const build = await prepareConfig(ctx);
+		await ctx.ui.custom((tui, theme, _kb, done) =>
+			build(theme, () => done(undefined), () => tui.requestRender(), () => tui.terminal?.rows ?? 40)
+		);
 	};
 
 	/**
@@ -5476,6 +5521,20 @@ export default function (pi: ExtensionAPI) {
 		await ctx.ui.custom((tui, theme, keybindings, done) => {
 			// The stage currently rendered. Swapping stages does not close
 			// the overlay, so the chat behind never flashes through.
+			let settings: ReturnType<typeof createRalphSettings> | undefined;
+			let loadingSettings = false;
+			const showSettings = async () => {
+				loadingSettings = true;
+				try {
+					const build = await prepareConfig(ctx);
+					if (loadingSettings) settings = build(theme, () => { settings = undefined; }, () => tui.requestRender(), viewHeight);
+				} catch (error) {
+					ctx.ui.notify(`Could not open Ralph settings: ${error}`, 'error');
+				} finally {
+					loadingSettings = false;
+					tui.requestRender();
+				}
+			};
 			let stage: RalphHome | TodosView | undefined;
 			const showStage = (next: RalphHome | TodosView) => {
 				stage?.dispose();
@@ -5518,6 +5577,17 @@ export default function (pi: ExtensionAPI) {
 						onClose: () => done(undefined),
 						reload: loadBacklog,
 						mutate: persist,
+						dashboard: fileArg ? undefined : () => dashboard(ctx),
+						onConfig: () => void showSettings(),
+						onLoopAction: action => {
+							if (action === 'pause') {
+								requestPause(ctx);
+								tui.requestRender();
+							} else {
+								done(undefined);
+								requestResume(ctx);
+							}
+						},
 						onOpenList: (category) => showView(category),
 						onStartGoalLoop: () => {
 							void startLoop(ctx, { goal: true });
@@ -5527,10 +5597,23 @@ export default function (pi: ExtensionAPI) {
 			};
 			showHome();
 			return {
-				render: (width: number) => stage?.render(width) ?? [],
-				handleInput: (data: string) => stage?.handleInput(data),
-				invalidate: () => stage?.invalidate(),
-				dispose: () => stage?.dispose()
+				render: (width: number) => {
+					if (!settings) return stage?.render(width) ?? [];
+					const lines = settings.render(width).slice(0, viewHeight());
+					while (lines.length < viewHeight()) lines.push('');
+					return lines;
+				},
+				handleInput: (data: string) => {
+					if (!loadingSettings) (settings ?? stage)?.handleInput(data);
+				},
+				invalidate: () => {
+					settings?.invalidate();
+					stage?.invalidate();
+				},
+				dispose: () => {
+					loadingSettings = false;
+					stage?.dispose();
+				}
 			};
 		}, { overlay: true, overlayOptions: { width: '100%', maxHeight: OVERLAY_MAX_HEIGHT } });
 	};
@@ -5597,32 +5680,12 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			if (command === 'pause') {
-				if (commandArgs.length !== 1) {
-					ctx.ui.notify('Usage: /ralph pause', 'warning');
-				} else if (!state?.enabled) {
-					ctx.ui.notify('No active Ralph loop to pause.', 'info');
-				} else if (state.blocked) {
-					ctx.ui.notify('Ralph is already waiting for you. See /ralph review.', 'info');
-				} else if (state.paused || state.stopRequested) {
-					ctx.ui.notify(state.paused ? 'Ralph is already paused.' : 'Ralph is already stopping.', 'info');
-				} else {
-					pauseLoop(ctx, ctx.isIdle()
-						? 'Ralph paused. Use /ralph resume to continue.'
-						: 'Ralph will pause after the current turn. Use /ralph resume to continue.');
-				}
+				if (commandArgs.length !== 1) ctx.ui.notify('Usage: /ralph pause', 'warning');
+				else requestPause(ctx);
 				return;
 			}
 			if (command === 'resume') {
-				if (state?.enabled && state.blocked) {
-					ctx.ui.notify('Ralph is waiting for your input. See /ralph review; resume does not clear it.', 'info');
-				} else if (!state?.enabled || !state.paused) {
-					ctx.ui.notify('No paused Ralph loop to resume.', 'info');
-				} else if (!ctx.isIdle()) {
-					ctx.ui.notify('Wait for the current turn to finish, then use /ralph resume.', 'info');
-				} else {
-					const prompt = resumePausedLoop(ctx, commandArgs[1] || undefined);
-					if (prompt !== undefined) pi.sendUserMessage(prompt);
-				}
+				requestResume(ctx, commandArgs[1] || undefined);
 				return;
 			}
 			if (command === 'review' || command === 'next') {

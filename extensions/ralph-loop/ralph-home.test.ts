@@ -137,6 +137,36 @@ describe('home command help', () => {
 });
 
 describe('home view rendering', () => {
+	test('dashboard fits a short terminal, keeps navigation usable and guards shortcuts', () => {
+		const actions: string[] = [];
+		const { view, lines } = createHomeWith({
+			height: () => 10,
+			dashboard: () => ({
+				status: 'Waiting · goal', iteration: '3/30', stalls: '0/3',
+				context: '20% / 50%', usage: 0.2, cycle: 'budget', dnd: true, rollover: false
+			}),
+			onConfig: () => actions.push('config'),
+			onLoopAction: action => actions.push(action)
+		});
+		for (const width of [100, 54, 40]) {
+			const rendered = lines(width);
+			expect(rendered).toHaveLength(10);
+			for (const line of rendered) expect(visibleWidth(line)).toBeLessThanOrEqual(width);
+			expect(rendered.join('\n')).toContain('20% / 50%');
+			expect(rendered.join('\n')).toContain('DND on');
+			expect(rendered.join('\n')).not.toContain('p: resume');
+		}
+		view.handleInput('p');
+		view.handleInput('?');
+		view.handleInput('c');
+		view.handleInput('?');
+		expect(actions).toEqual([]);
+		view.handleInput('G');
+		expect(lines(54).join('\n')).toContain('> auth');
+		view.handleInput('c');
+		expect(actions).toEqual(['config']);
+	});
+
 	test('renders the goal row, list rows with counts, and footer', () => {
 		const { lines } = createHome();
 		const rendered = lines();
