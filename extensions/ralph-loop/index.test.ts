@@ -4322,6 +4322,30 @@ GE "All routes render."
 		return widget?.({}, fakeTheme).render(width).join('\n');
 	}
 
+	test('draft guidance leads to review after clarification, not another permission question', async () => {
+		const { fake, ui } = await proposalSession();
+		Object.assign(ui.ctx, { hasUI: true, mode: 'tui' });
+		const run = (params: Record<string, unknown>) => goalTool(fake).execute('g', params, undefined, undefined, ui.ctx);
+		const objective = 'Build a Go-based MCP server exposing SharePoint, Outlook, and Teams with delegated authentication.';
+		const body = objective + '\n\n## Acceptance criteria\n\n- `go test ./...` passes\n- Support single sign-on';
+		for (const version of [objective, body]) {
+			const message = (await run({ action: 'draft', body: version })).content[0].text;
+			expect(message).toContain('{"action":"propose"}');
+			expect(message).not.toContain('do not reopen');
+		}
+		expect(ui.customFactories).toHaveLength(0);
+		const preview = draftPreview(ui)!;
+		expect(preview).toContain('Goal draft · 2 criteria');
+		expect(preview.replace(/\s+/g, ' ')).toContain(objective);
+		expect(preview).not.toMatch(/##|go test|more lines|\.\.\.|…/);
+		expect(draftPreview(ui, 18)).toContain('/ralph draft');
+		expect((await run({ action: 'show' })).content[0].text).toContain(body);
+		ui.customResultQueue.push('chat');
+		expect((await run({ action: 'propose' })).content[0].text).toContain('do not reopen');
+		expect(ui.customFactories).toHaveLength(1);
+		expect(existsSync(autoFile())).toBe(false);
+	});
+
 	test('Esc keeps the draft visible and chat can refine it without reopening review', async () => {
 		const { fake, ui, propose } = await proposalSession();
 		const run = (params: Record<string, unknown>) => goalTool(fake).execute('g', params, undefined, undefined, ui.ctx);
@@ -4334,19 +4358,19 @@ GE "All routes render."
 			},
 			confirm: async () => true
 		});
-		const original = 'Checkout\n- Pay by card';
+		const original = 'Checkout\n\n## Acceptance criteria\n\n- Pay by card';
 		expect((await propose(original)).content[0].text).toContain(original);
 		await fake.fire('agent_settled', ui.ctx);
-		expect(draftPreview(ui)).toContain('Goal draft: Checkout');
-		expect(draftPreview(ui)).toContain('Type changes in chat');
+		expect(draftPreview(ui)).toContain('Goal draft · 1 criterion\nCheckout');
+		expect(draftPreview(ui)).toContain('refine in chat');
 		expect(draftPreview(ui)).toContain('/ralph draft');
 		expect((await run({ action: 'show' })).content[0].text).toContain(original);
 
 		const revised = original + '\n- Pay by bank\n- Show a receipt\n- Test mobile';
-		await run({ action: 'draft', body: revised });
+		const updated = await run({ action: 'draft', body: revised });
+		expect(updated.content[0].text).toContain('do not reopen');
 		expect(editors).toEqual([original]);
-		expect(draftPreview(ui)).toContain('Pay by bank');
-		expect(draftPreview(ui)).toContain('+2 more lines');
+		expect(draftPreview(ui)).toContain('4 criteria');
 		expect((await run({ action: 'show' })).content[0].text).toContain(revised);
 		expect(fake.userMessages).toHaveLength(0);
 		expect(existsSync(autoFile())).toBe(false);

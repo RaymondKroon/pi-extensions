@@ -28,6 +28,32 @@ function reviewMarkdown(body: string): string {
 		(_, label: string) => `\n\n### ${label}\n\n`).trim();
 }
 
+/** Show a complete objective or just the status, never a clipped Markdown excerpt. */
+export function createDraftPreview(body: string, theme: Pick<Theme, 'fg' | 'bold'>) {
+	const lines = stripVTControlCharacters(body).split('\n').map(line => line.trim());
+	const heading = lines.findIndex(line => /^(?:#{1,6}\s+)?acceptance criteria:?$/i.test(line));
+	const objective = lines.slice(0, heading < 0 ? undefined : heading)
+		.map(line => line.replace(/^#{1,6}\s+/, '').replace(/\*\*|`/g, '').replace(/^(?:objective|goal)(?::\s*|$)/i, ''))
+		.find(Boolean);
+	let count = 0;
+	if (heading >= 0) {
+		for (const line of lines.slice(heading + 1)) {
+			if (/^#|^[A-Za-z ]+:$/.test(line)) break;
+			if (/^(?:[-*+]|\d+[.)])\s/.test(line)) count++;
+		}
+	}
+	const label = count ? `Goal draft · ${count} ${count === 1 ? 'criterion' : 'criteria'}` : 'Goal draft';
+	return {
+		invalidate() {},
+		render(width: number) {
+			const title = theme.fg('accent', theme.bold(width >= visibleWidth(label) ? label : 'Goal draft'));
+			const hint = theme.fg('accent', '/ralph draft') + (width >= 40 ? ' to review · refine in chat' : width >= 22 ? ' to review' : '');
+			const summary = objective ? wrapTextWithAnsi(objective, Math.max(1, width)) : [];
+			return [title, ...(summary.length <= 3 ? summary : []), hint].map(line => truncateToWidth(line, width));
+		}
+	};
+}
+
 /** Only the review body scrolls. A bare Enter never starts a loop. */
 export function createGoalReview(options: ReviewOptions) {
 	const { theme, done } = options;

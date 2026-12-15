@@ -150,8 +150,11 @@ Keep the objective short. Separate sections with blank lines and give
 each acceptance criterion its own bullet.
 
 ### propose
-When the user is ready to review a new goal, call this action alone while
-idle or during an auto loop. Omit `body` to review the current draft, or
+When the user requests a new goal, open review as soon as the goal is clear.
+If you needed clarifications, incorporate the answers and call `propose`
+alone without asking for another yes. Opening review is not consent to
+start. Stay in chat if the user wants only a draft or has dismissed review.
+Omit `body` to review the current draft, or
 supply the full objective and acceptance criteria:
 
 ```json
