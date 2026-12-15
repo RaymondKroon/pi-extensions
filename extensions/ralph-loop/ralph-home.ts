@@ -29,6 +29,13 @@ import {
 	type RalphViewTheme
 } from './view-kit.ts';
 
+/** Filled cells show the share of the model window used, not the cycle threshold. */
+export function contextMeter(usage: number | undefined, theme: RalphViewTheme, cells = 10): string {
+	if (usage === undefined) return theme.fg('dim', '┄'.repeat(cells));
+	const used = Math.round(Math.max(0, Math.min(1, usage)) * cells);
+	return theme.fg('accent', '█'.repeat(used)) + theme.fg('dim', '░'.repeat(cells - used));
+}
+
 export interface RalphDashboard {
 	status: string;
 	iteration?: string;
@@ -322,9 +329,7 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 	};
 
 	const dashboardLines = (width: number, info: RalphDashboard): string[] => {
-		const used = Math.round(Math.max(0, Math.min(1, info.usage ?? 0)) * 10);
-		const meter = info.usage === undefined || width < 48 ? ''
-			: theme.fg('accent', '█'.repeat(used)) + theme.fg('dim', '░'.repeat(10 - used)) + ' ';
+		const meter = info.usage === undefined || width < 48 ? '' : contextMeter(info.usage, theme) + ' ';
 		const join = (parts: string[]) => parts.filter(Boolean).join(theme.fg('dim', ' · '));
 		const status = join([
 			theme.fg('accent', theme.bold(info.status)),

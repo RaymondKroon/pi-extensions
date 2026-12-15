@@ -446,12 +446,12 @@ const fakeTheme = {
 };
 
 /** Read the current status-bar line rendered by the ralph-loop-status widget. */
-function statusLine(widgets: Map<string, unknown>): string {
+function statusLine(widgets: Map<string, unknown>, width = 400): string {
 	const widget = widgets.get('ralph-loop-status') as
 		| ((tui: unknown, theme: unknown) => { render: (width: number) => string[] })
 		| undefined;
 	expect(widget).toBeFunction();
-	const lines = (widget as (tui: unknown, theme: unknown) => { render: (width: number) => string[] })({}, fakeTheme).render(400);
+	const lines = (widget as (tui: unknown, theme: unknown) => { render: (width: number) => string[] })({}, fakeTheme).render(width);
 	return lines.join(' ').trim();
 }
 
@@ -4862,6 +4862,7 @@ describe('ralph-loop extension (/ralph home view)', () => {
 		view.handleInput('\x1b');
 		expect(text()).toContain('> General');
 		expect(text()).toContain('25% / 65.5%');
+		expect(statusLine(ui.widgets)).toContain('context: ███░░░░░░░ 25% / 65.5%');
 		expect(closed).toBe(false);
 		view.handleInput('p');
 		expect(text()).toContain('Paused · tasks');
@@ -6226,7 +6227,8 @@ describe('ralph-loop extension (auto mode)', () => {
 		expect(statusLine(fakeCtx.widgets)).toContain('(compaction)');
 		// The context percentage is shown while idle too: auto mode cycles on
 		// the context budget, so the headroom matters before a start.
-		expect(statusLine(fakeCtx.widgets)).toContain('context: 10% / 50%');
+		expect(statusLine(fakeCtx.widgets)).toContain('context: █░░░░░░░░░ 10% / 50%');
+		expect(statusLine(fakeCtx.widgets, 25)).toContain('context: █░░░░░ 10% / 50%');
 	});
 
 	test('a stopped goal loop shows the auto setting instead of the stale goal marker', async () => {
@@ -6253,7 +6255,7 @@ GB
 		const status = statusLine(fakeCtx.widgets);
 		expect(status).toContain('Ralph: auto');
 		expect(status).not.toContain('Ralph (goal)');
-		expect(status).toContain('context: 10% / 50%');
+		expect(status).toContain('context: █░░░░░░░░░ 10% / 50%');
 
 		// /ralph status says so too.
 		await fake.commands.get('ralph')!.handler('status', fakeCtx.ctx);

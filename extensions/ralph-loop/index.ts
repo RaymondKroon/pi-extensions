@@ -39,7 +39,7 @@ import { cycleAction } from './cycle-policy.ts';
 import { evidenceKey, findingKey, scoreHandoff, sourceKey, type Progress } from './progress.ts';
 import { loadChecks, parseChecks, repoRoot, reviewIssues, reviewSummary, saveChecks, verifyGoal } from './verification.ts';
 import { renderPrompt } from './prompt-template.ts';
-import { createRalphHome, type RalphDashboard, type RalphHome } from './ralph-home.ts';
+import { contextMeter, createRalphHome, type RalphDashboard, type RalphHome } from './ralph-home.ts';
 import { createRalphSettings } from './ralph-settings.ts';
 import type { RalphViewTheme } from './view-kit.ts';
 import { RALPH_COMMANDS, RALPH_COMMAND_SUMMARY } from './ralph-commands.ts';
@@ -785,10 +785,6 @@ function wrapStatusSegments(status: string, width: number): string[] {
 	}
 	if (current) lines.push(current);
 	return lines;
-}
-
-function contextUsageLabel(ctx: ExtensionContext, threshold: number): string {
-	return formatContextUsage(contextUsageFraction(ctx), threshold);
 }
 
 function formatContextUsage(fraction: number | undefined, threshold: number): string {
@@ -2338,12 +2334,11 @@ export default function (pi: ExtensionAPI) {
 		// transcript path; /ralph status does too). The marker stays after a
 		// stop — the session is still the continuation.
 		const contSuffix = state?.continuedFrom ? ` · ↩ ${state.continuedFrom.sessionId.slice(0, 8)}` : '';
-		// In the idle on/auto states the context percentage is still shown: the
-		// auto loop cycles on the context budget, so the headroom matters.
-		const idleContext = idleState !== 'off' ? ` · context: ${contextUsageLabel(ctx, contextThresholdFor(config, ctx))}` : '';
+		const usage = contextUsageFraction(ctx);
+		const context = formatContextUsage(usage, state?.enabled ? state.contextThreshold : contextThresholdFor(config, ctx));
 		const status = !state?.enabled
-			? `${label}: ${idleState}${modifierSuffix}${contSuffix}${cycleSuffix}${idleContext}`
-			: `${label}: ${mode}${modifierSuffix}${contSuffix}${cycleSuffix} · iteration ${state.iteration}/${state.maxIterations}${state.category ? ` · category: ${state.category}` : ''}${taskCount ? ` · task: ${taskCount.current}/${taskCount.total}${taskCount.done ? ' (done)' : ''} (iteration ${state.taskIteration})` : ''}${state.mode === 'goal' && goalState ? ` · goal: ${goalState}` : ''}${progressStatus(state)} · context: ${contextUsageLabel(ctx, state.contextThreshold)}`;
+			? `${label}: ${idleState}${modifierSuffix}${contSuffix}${cycleSuffix}`
+			: `${label}: ${mode}${modifierSuffix}${contSuffix}${cycleSuffix} · iteration ${state.iteration}/${state.maxIterations}${state.category ? ` · category: ${state.category}` : ''}${taskCount ? ` · task: ${taskCount.current}/${taskCount.total}${taskCount.done ? ' (done)' : ''} (iteration ${state.taskIteration})` : ''}${state.mode === 'goal' && goalState ? ` · goal: ${goalState}` : ''}${progressStatus(state)}`;
 
 		ctx.ui.setWidget('ralph-decision', state?.enabled && state.blocked ? decisionWidgetLines(state.mode === 'goal' && goalState === 'claimed') : undefined);
 		// Persistent reminder with the explicit options while paused; the status
@@ -2363,7 +2358,10 @@ export default function (pi: ExtensionAPI) {
 			(_tui, theme) => ({
 				invalidate() {},
 				render(width: number): string[] {
-					return wrapStatusSegments(status, width).map((line) => rightAlign(theme.fg('dim', line), width));
+					const cells = Math.max(3, Math.min(10, width - visibleWidth(context) - 10));
+					const meter = contextMeter(usage, theme, cells);
+					const line = `${status} · context: ${meter} ${context}`;
+					return wrapStatusSegments(line, width).map((part) => rightAlign(theme.fg('dim', part), width));
 				}
 			}),
 			{ placement: 'aboveEditor' }
