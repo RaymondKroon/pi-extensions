@@ -110,7 +110,7 @@ describe('prompt-template', () => {
 			for (const task of [true, false]) for (const dndMode of [true, false]) {
 				const isAuto = mode === 'auto';
 				const isGoal = !isAuto && mode !== 'tasks';
-				const execution = !isGoal || mode === 'execution';
+				const execution = mode !== 're-evaluation';
 				const text = renderPrompt('iteration', {
 					loopWord: 'loop', isGoal, isAuto, phase: isGoal ? mode : '', category: 'General', categoryScope: '',
 					contextNote: 'Resume.', backlogNote: 'Backlog.', goalBlock: 'Goal.', resumePacket: 'SELECTED_TASK',

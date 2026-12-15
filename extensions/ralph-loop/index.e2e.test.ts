@@ -515,7 +515,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 	);
 
 	test(
-		'goal loop: an execution iteration that does no work stops the loop instead of cycling forever',
+		'goal loop: an empty continuation after planning pauses instead of cycling forever',
 		{ timeout: 60000 },
 		async () => {
 			const todoPath = join(agentDir, 'ralph', 'e2e-session.db');
@@ -529,12 +529,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 					'call_plan'
 				),
 				textResponder('Plan recorded: two tasks added.'),
-				// Plan-updated recording turn (checkpoint-only).
-				textResponder('Task checkpointed.'),
-				// Iteration 2 (execution): the model stops without doing any work —
-				// no tool calls at all (session 01a0c340: a confused small model
-				// narrated "let me check the repository" for 20 straight iterations
-				// without ever calling a tool).
+				// The continuation stays in the same context. No tool calls at all.
 				textResponder('I will start with the first task.'),
 				// If the loop (incorrectly) cycled on iteration-ended, the spin
 				// consumes these; the fallback keeps the run deterministic either way.
@@ -546,28 +541,19 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 				maxIterations: 10
 			});
 
-			const loopDisabled = () => {
-				const states = sess.sessionManager
-					.getBranch()
+			const paused = () => {
+				const states = sess.sessionManager.getBranch()
 					.filter((entry) => entry.type === 'custom' && entry.customType === 'ralph-loop-state');
-				const last = states[states.length - 1] as { data?: { enabled?: boolean } } | undefined;
-				return last?.data?.enabled === false;
+				const last = states.at(-1) as { data?: { paused?: boolean } } | undefined;
+				return last?.data?.paused === true;
 			};
-			const spinRequestSeen = () =>
-				endpoint!.requests.some((r) => requestText(r).includes('The previous iteration ended'));
 
 			await sess.prompt('/ralph start --goal');
-
-			// The planning iteration grows the plan: plan-updated cycle, recording
-			// turn, then the fresh execution iteration.
-			await waitFor(() => endpoint!.requests.length >= 5, 30000);
-			expect(requestText(endpoint!.requests[4]!)).toContain('You are executing the goal');
-
-			// The execution turn settles with a clean stop and zero work: either
-			// the loop stops (fixed) or an iteration-ended spin request appears (bug).
-			await waitFor(() => loopDisabled() || spinRequestSeen(), 'loop stopped or spin started', 30000);
-			expect(spinRequestSeen()).toBe(false);
-			expect(loopDisabled()).toBe(true);
+			await waitFor(() => paused() || endpoint!.requests.length > 4, 'loop paused or spin started', 30000);
+			expect(paused()).toBe(true);
+			expect(endpoint!.requests).toHaveLength(4);
+			expect(requestText(endpoint!.requests[3]!)).toContain('Continue the loop');
+			expect(requestText(endpoint!.requests[3]!)).toContain('Plan recorded: two tasks added.');
 		}
 	);
 
@@ -786,20 +772,18 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 					{ action: 'add-many', category: 'Plan', tasks: [{ title: 'Task one.' }, { title: 'Task two.' }] },
 					'call_plan'
 				),
-				textResponder('Plan recorded: two tasks added.'),
-				// Plan-updated recording turn (checkpoint-only).
-				textResponder('Task checkpointed.'),
-				// Iteration 2 (execution): complete task 1 via the real tool.
+				// Still iteration 1: start work directly without a planning-only turn.
+				toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
 				toolCallResponder('ralph_todo', { action: 'complete', task: '1', note: 'Verified with bun test.' }, 'call_task1'),
 				textResponder('Task one complete.'),
 				// Completed-task recording turn.
 				textResponder('Progress recorded.'),
-				// Iteration 3 (execution): complete task 2.
+				// Iteration 2 (execution): complete task 2.
 				toolCallResponder('ralph_todo', { action: 'complete', task: '2', note: 'Verified with bun test.' }, 'call_task2'),
 				textResponder('Task two complete.'),
 				// Completed-task recording turn.
 				textResponder('Progress recorded.'),
-				// Iteration 4 (re-evaluation): every criterion verified -> claim the goal.
+				// Iteration 3 (re-evaluation): every criterion verified -> claim the goal.
 				// ralph_goal complete terminates the turn (the approval gate).
 				toolCallResponder(
 					'ralph_goal',
@@ -821,7 +805,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 
 			// Iteration 1 is a planning iteration: goal open, no tasks yet.
 			await waitFor(() => endpoint!.requests.length >= 1, 30000);
-			expect(requestText(endpoint!.requests[0]!)).toContain('This is a planning iteration');
+			expect(requestText(endpoint!.requests[0]!)).toContain('start the first task immediately');
 
 			// The planning turn creates the list and adds the plan through the REAL
 				// ralph_todo tool (the tool calls and their results are in the log).
@@ -830,42 +814,21 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			await waitFor(() => endpoint!.requests.length >= 3, 30000);
 			expect(requestText(endpoint!.requests[2]!)).toContain('add-many');
 
-			// The grown plan triggers a plan-updated cycle with a checkpoint-only
-			// recording turn (no completion log: no task was completed).
-			await waitFor(() => endpoint!.requests.length >= 4, 30000);
-			expect(requestText(endpoint!.requests[3]!)).toContain('The Ralph plan was just updated');
-
-			// Fresh execution iteration with a clean context: the old planning and
-			// recording turns are filtered out by the context boundary.
-			await waitFor(() => endpoint!.requests.length >= 5, 30000);
-			let fresh = requestText(endpoint!.requests[4]!);
-			expect(fresh).toContain('You are executing the goal');
-			expect(fresh).toContain('The plan was just updated with new tasks.');
-			expect(fresh).not.toContain('Task checkpointed.');
-
-			// Iteration 2 completes task 1 via the real tool.
+			// Task 1 shares the plan's context. The first handoff follows completion.
 			await waitFor(() => endpoint!.requests.length >= 6, 30000);
-			expect(requestText(endpoint!.requests[5]!)).toContain('"name":"ralph_todo"');
+			expect(requestText(endpoint!.requests[4]!)).toContain('add-many');
+			expect(requestText(endpoint!.requests[4]!)).toContain('call_task1');
+			expect(requestText(endpoint!.requests[5]!)).toContain('A Ralph TODO task was just completed: task 1');
 
-			// The completed-task recording turn names the completed task.
 			await waitFor(() => endpoint!.requests.length >= 7, 30000);
-			expect(requestText(endpoint!.requests[6]!)).toContain('A Ralph TODO task was just completed: task 1');
-
-			// Fresh execution iteration for task 2, again from a clean context.
-			await waitFor(() => endpoint!.requests.length >= 8, 30000);
-			fresh = requestText(endpoint!.requests[7]!);
+			const fresh = requestText(endpoint!.requests[6]!);
 			expect(fresh).toContain('You are executing the goal');
 			expect(fresh).toContain('The previous TODO item was completed.');
 			expect(fresh).not.toContain('Task one complete.');
 
-			// Iteration 3 completes task 2; its recording turn follows.
 			await waitFor(() => endpoint!.requests.length >= 10, 30000);
-			expect(requestText(endpoint!.requests[9]!)).toContain('A Ralph TODO task was just completed: task 2');
-
-			// Plan exhausted: the fresh iteration is a re-evaluation, and the model
-			// claims the goal (ralph_goal complete terminates the turn at the gate).
-			await waitFor(() => endpoint!.requests.length >= 11, 30000);
-			expect(requestText(endpoint!.requests[10]!)).toContain('This is a re-evaluation iteration');
+			expect(requestText(endpoint!.requests[8]!)).toContain('A Ralph TODO task was just completed: task 2');
+			expect(requestText(endpoint!.requests[9]!)).toContain('This is a re-evaluation iteration');
 
 			await sess.waitForIdle();
 			expect(Backlog.open(todoPath).goal()?.status).toBe('claimed');

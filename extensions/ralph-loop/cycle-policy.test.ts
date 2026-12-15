@@ -10,6 +10,7 @@ const facts: CycleFacts = {
 	overBudget: false,
 	openWork: true,
 	freshCompletion: true,
+	freshPlan: false,
 	stopping: false
 };
 
@@ -22,6 +23,15 @@ test('phase and isolation boundaries outrank context pressure and continuations'
 	expect(cycleAction({ ...facts, overBudget: true, phaseChanged: true })).toBe('phase-changed');
 	expect(cycleAction({ ...facts, overBudget: true, policy: 'task' })).toBe('completed-task');
 	expect(cycleAction({ ...facts, policy: 'task', completed: false, planGrew: true })).toBe('plan-updated');
+});
+
+test('an initial plan earns a continuation under either policy, not a context cut', () => {
+	for (const policy of ['budget', 'task'] as const) {
+		const plan = { ...facts, policy, completed: false, freshCompletion: false, freshPlan: true };
+		expect(cycleAction(plan)).toBe('continue');
+		expect(cycleAction({ ...plan, overBudget: true })).toBe('context-limit');
+		expect(cycleAction({ ...plan, stopping: true })).toBeUndefined();
+	}
 });
 
 test('only new evidence resets the streak; replaying a handoff has no effect', () => {

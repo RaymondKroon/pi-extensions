@@ -4060,12 +4060,12 @@ D 2
 		expect(prompt).toContain('The goal (status: open):');
 		expect(prompt).toContain('Port the routes.');
 		expect(prompt).toContain('Port the state.');
-		expect(prompt).toContain('This is a planning iteration: the goal is open and the backlog has no tasks yet.');
+		expect(prompt).toContain('The goal is open and the backlog has no tasks yet.');
 		expect(prompt).toContain('Decompose the goal into small, ordered tasks');
 		expect(prompt).toContain('Record the plan as a new list');
-		expect(prompt).toContain('Do not implement the goal in this iteration');
-		// Planning does not select a task.
-		expect(prompt).not.toContain('action "next"');
+		expect(prompt).toContain('start the first task immediately in this context');
+		expect(prompt).toContain('action "next"');
+		expect(prompt).toContain('complete the task with a concise note');
 	});
 
 	test('execution prompt: goal open, open tasks', async () => {
@@ -4076,7 +4076,7 @@ D 2
 		expect(prompt).toContain('You are executing the goal');
 		expect(prompt).toContain('keep the plan honest');
 		expect(prompt).toContain("add or adjust tasks to the plan's list");
-		expect(prompt).toContain('Never add a task whose only purpose is verifying work that is already complete and committed');
+		expect(prompt).toContain('Never add a task whose only purpose is verifying work that is already complete');
 		// The task workflow is the task prompt plus the goal context.
 		expect(prompt).toContain('action "next"');
 		expect(prompt).toContain('complete the task with a concise note');
@@ -4725,45 +4725,48 @@ T 2 - "Port the state."
 		expect(fakeCtx.notifications.at(-1)?.message).toContain('made no progress');
 	});
 
-	test('agent_settled cycles a planning iteration that adds tasks into an execution iteration', async () => {
+	test('the initial plan continues once in place; later plan growth still cycles under task isolation', async () => {
 		const { fake, fakeCtx } = await startGoalLoopWith(GOAL_NO_TASKS);
-
-		// The planning iteration decomposes the goal into tasks (the plan grew) and settles.
 		await writeFile(autoFile(), GOAL_EXECUTION);
 		fakeCtx.usagePercent.value = 10;
 		await fake.fire('agent_settled', fakeCtx.ctx);
-		await flush();
+		expect(fake.userMessages.at(-1)?.text).toContain('Continue the loop');
+		expect(statusLine(fakeCtx.widgets)).toContain('iteration 1/10');
 
-		// A checkpoint-only recording turn runs before the fresh iteration:
-		// the current task's progress is checkpointed, but no completion log
-		// entry is written.
-		let status = statusLine(fakeCtx.widgets);
-		expect(status).toContain('Ralph (goal): recording');
-		const recordingPrompt = fake.userMessages.at(-1)?.text ?? '';
-		expect(recordingPrompt).toContain('plan was just updated');
-		expect(recordingPrompt).toContain('action "checkpoint"');
-		expect(recordingPrompt).toContain('Do not add a completion log entry');
-		expect(recordingPrompt).toContain('Do not start work on the new tasks');
-		expect(recordingPrompt).not.toContain('action "log"');
-
-		// The recording turn settles: the fresh iteration starts in the execution phase.
+		await writeFile(autoFile(), GOAL_EXECUTION + '\nT 3 - "Third task"\n');
+		await fake.fire('agent_settled', fakeCtx.ctx);
+		const prompt = fake.userMessages.at(-1)?.text;
+		expect(prompt).toContain('plan was just updated');
+		expect(prompt).toContain('action "checkpoint"');
+		expect(prompt).toContain('Do not add a completion log entry');
 		await fake.fire('agent_settled', fakeCtx.ctx);
 		await flush();
+		expect(statusLine(fakeCtx.widgets)).toContain('iteration 2/10');
+		expect(fake.userMessages.at(-1)?.text).toContain('You are executing the goal');
+	});
 
-		status = statusLine(fakeCtx.widgets);
-		expect(status).toContain('Ralph (goal): starting');
-		expect(status).toContain('iteration 2/10');
-		expect(status).toContain('task: 1/2 (iteration 2)');
+	test('planning and completing a whole plan in one run goes directly to fresh review', async () => {
+		const { fake, call, settle, state } = await freshLoop(GOAL_NO_TASKS, true);
+		await call({ action: 'add', category: 'Plan', title: 'Port the app' });
+		await call({ action: 'next' });
+		await call({ action: 'complete', task: '1', note: 'Verified routes and state' });
+		await settle();
+		expect(fake.userMessages.at(-1)?.text).toContain('The goal phase changed');
+		await settle();
+		expect(state()).toMatchObject({ iteration: 2 });
+		expect(fake.userMessages.at(-1)?.text).toContain('This is a re-evaluation iteration');
+	});
 
-		fakeCtx.usagePercent.value = 10;
-		await fake.fire('message_update', fakeCtx.ctx);
-		status = statusLine(fakeCtx.widgets);
-		expect(status).toContain('Ralph (goal): on');
-		const iterationPrompt = fake.userMessages.at(-1)?.text ?? '';
-		expect(iterationPrompt).toContain('The plan was just updated with new tasks');
-		expect(iterationPrompt).toContain('You are executing the goal');
-		expect(iterationPrompt).toContain('action "next"');
-		expect(fakeCtx.notifications.some((n) => n.message.includes('made no progress'))).toBe(false);
+	test('a mid-run budget cut after planning checkpoints the task and resumes it', async () => {
+		const { fake, ui, call, settle } = await freshLoop(GOAL_NO_TASKS, true);
+		await call({ action: 'add', category: 'Plan', title: 'Port the routes' });
+		await call({ action: 'next' });
+		ui.usagePercent.value = 75;
+		await fake.fire('message_update', ui.ctx);
+		expect(fake.userMessages.at(-1)?.text).toContain('use ralph_todo (action "checkpoint"');
+		await call({ action: 'checkpoint', task: '1', note: 'Route repro in test.ts' });
+		await settle();
+		expect(fake.userMessages.at(-1)?.text).toContain('Route repro in test.ts');
 	});
 
 	test('agent_settled does not cycle when tasks are edited without changing the open set', async () => {
@@ -7555,7 +7558,7 @@ M list "Plan"
 		expect(fake.userMessages.at(-1)!.text).toContain('stop working when the commit is made');
 	});
 
-	test('goal loop under cycleOn "budget": phase changes cycle (planning → execution → re-evaluation), completions do not', async () => {
+	test('goal loop under cycleOn "budget": planning shares a context with execution but review starts fresh', async () => {
 		await writeConfig({ cycleOn: allCycle('budget') });
 		const fake = createFakePi();
 		extension(fake.pi as never);
@@ -7565,8 +7568,7 @@ M list "Plan"
 		await fake.commands.get('ralph')!.handler('start --goal', fakeCtx.ctx);
 		const tool = todoTool(fake);
 
-		// The planning iteration records the plan: the phase changes
-		// planning → execution, which cycles under the budget policy.
+		// The model records the plan but stops before starting the first task.
 		await tool.execute(
 			't',
 			{ action: 'add-many', category: 'Plan', tasks: [{ title: 'Port the routes.' }] },
@@ -7576,16 +7578,8 @@ M list "Plan"
 		);
 		fakeCtx.usagePercent.value = 10;
 		await fake.fire('agent_settled', fakeCtx.ctx);
-		const finishUp = fake.userMessages.at(-1)!.text;
-		expect(finishUp).toContain('The goal phase changed');
-		expect(finishUp).toContain('Finish up now');
-		// Not the task-policy plan recording turn.
-		expect(finishUp).not.toContain('The Ralph plan was just updated');
-
-		// The fresh iteration is the execution iteration.
-		await fake.fire('agent_settled', fakeCtx.ctx);
-		await flush();
-		expect(fake.userMessages.at(-1)!.text).toContain('You are executing the goal');
+		expect(fake.userMessages.at(-1)!.text).toContain('Continue the loop');
+		expect(statusLine(fakeCtx.widgets)).toContain('iteration 1/10');
 
 		// Completing the last task changes the phase execution → re-evaluation:
 		// without this cycle the finished plan with context headroom would

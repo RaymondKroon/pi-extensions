@@ -300,10 +300,13 @@ The active loop uses the configured value for its mode, and
 changing the policy in `/ralph config` updates an active loop of that mode
 immediately. Stop conditions are
 policy-independent: the task loop stops on an empty backlog, the goal loop
-when the goal is done, the auto loop never on an empty backlog. Under
-`"budget"` the goal loop additionally cycles on a **phase change**
-(planning → execution → re-evaluation) so a finished plan with context
-headroom still reaches the re-evaluation prompt instead of stalling.
+when the goal is done, the auto loop never on an empty backlog.
+
+With either policy, record the initial goal plan and start its first task in
+the **same context**. If the model stops after planning with open work and
+budget remaining, Ralph sends one continuation. An empty follow-up pauses.
+Later plan growth still cycles under `"task"`. Goal re-evaluation starts
+in a fresh context, as does execution after review finds gaps.
 
 ### Safety limits
 

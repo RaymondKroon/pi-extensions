@@ -109,10 +109,13 @@ Ralph decision workflow.
 - **Planning vs re-evaluation** (both are "goal open, no open tasks"): zero
   tasks in the backlog = planning iteration; tasks exist but none open =
   re-evaluation iteration.
-- **Cycle triggers (goal mode):** a task completed (existing
-  completed-task cycle), the plan grew (new open task ids in the
-  baseline diff, no completions → `plan-updated` cycle with a
-  commit-only recording turn), or — under `cycleOn: "task"` — the iteration
+- **Initial plan:** start execution in the same context under both policies.
+  With open work and budget left, a clean stop after planning earns one
+  continuation. An empty follow-up pauses. Keep a fresh context for review.
+- **Cycle triggers (goal mode, `cycleOn: "task"`):** a task completed
+  (existing completed-task cycle), the plan grew after initial planning
+  (new open task ids in the baseline diff, no completions → `plan-updated`
+  cycle with a checkpoint-only recording turn), or the iteration
   ended cleanly (last assistant message `stopReason: "stop"`) with the goal
   still open and open work tasks remaining → `iteration-ended` cycle with
   a finish-up recording turn. The last trigger covers deliberately
@@ -168,8 +171,8 @@ Ralph decision workflow.
 1. **New project, giant goal.** User sets the goal in the session backlog
    (e.g. `/ralph set-goal <file>` or the home view's `A`), reviews/edits it,
    runs `/ralph start --goal`.
-   Acceptance: the first iteration is a planning iteration that decomposes
-   the goal into small ordered tasks; subsequent iterations execute tasks;
+   Acceptance: the first iteration decomposes the goal into small ordered
+   tasks and begins execution without a mandatory context cut;
    when the plan is exhausted the loop re-evaluates the goal against the
    repository; the loop stops only after verified, approved completion.
 2. **Claim and approval.** All criteria pass; the model runs full
@@ -351,13 +354,13 @@ task/goal/auto code paths to one loop with two orthogonal axes.
   auto mode is "on" (cache-neutral arming). `next` skips `Findings: `
   reference entries (the session backlog is the only backlog).
 - **Cycle policy: `cycleOn`.** Per loop mode, each `"task"` | `"budget"`
-  (built in: `"task"` for task/goal loops, `"budget"` for auto), configurable
+  (new configurations default to `"budget"` in all modes), configurable
   per mode in `/ralph config`, captured into `RalphState` at loop start.
   Legacy single values migrate: `"task"`/`"budget"` → all modes, `"default"`
-  (or missing) → the built-ins. `"task"`: cycle after every completed
-  task (goal: also on plan growth). `"budget"`: work task after task; cycle
-  only at the context budget — plus, for the goal loop, on a **phase change**
-  (planning → execution → re-evaluation) so a finished plan with headroom
+  (or missing) → legacy defaults (task/goal: `"task"`, auto: `"budget"`).
+  `"task"`: cycle after every completed task (goal: also on later plan growth).
+  `"budget"`: work task after task; cycle at the context budget and, for
+  goals, when entering or leaving review so a finished plan with headroom
   reaches the re-evaluation prompt instead of stalling. **Clean iteration
   end:** a clean `stop` at the end of the iteration without a completed
   task, with open work tasks remaining, also cycles (`iteration-ended`) —

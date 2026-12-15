@@ -963,9 +963,8 @@ function goalPhaseOf(backlog: Backlog, category?: string): GoalPhase | undefined
 /**
  * Whether the goal phase changed between two backlog snapshots (both must be
  * ralph backlogs with a goal for a change to be detectable). The goal loop
- * under cycleOn "budget" cycles on this: the phase is detected at iteration
- * start, so without the cycle a finished plan with context headroom would
- * never reach the re-evaluation prompt and the loop would stall.
+ * keeps the initial plan and execution together, but crosses into and out
+ * of re-evaluation with a fresh context.
  */
 function goalPhaseChanged(baseline: BaselineSnapshot, backlog: Backlog, category?: string): boolean {
 	const current = goalPhaseOf(backlog, category);
@@ -973,7 +972,8 @@ function goalPhaseChanged(baseline: BaselineSnapshot, backlog: Backlog, category
 }
 
 /**
- * The goal phase at the iteration baseline, from the compact snapshot (no
+ * The goal phase at the current baseline (advanced in place after an initial
+ * plan-only stop), from the compact snapshot (no
  * file access — safe on hot paths like the status line). Undefined outside a
  * goal loop on a ralph backlog with a goal, so callers fall back to the
  * task-loop prompts.
@@ -1048,6 +1048,17 @@ function planGrew(baseline: BaselineSnapshot, backlog: Backlog, category?: strin
 	if (!baseline.ralph || baseline.openIds === undefined) return false;
 	const previousOpen = new Set(baseline.openIds);
 	return backlog.listTasks(category).some((task) => !task.done && !previousOpen.has(task.id));
+}
+
+/** An initial plan is durable already. Only later growth or review needs a cut. */
+function goalCycleFacts(state: RalphState, current: Backlog) {
+	const initialPlan = baselineGoalPhase(state) === 'planning' && goalPhaseOf(current, state.category) === 'execution';
+	const checkBoundary = state.mode === 'goal' && !initialPlan;
+	return {
+		initialPlan,
+		planGrew: checkBoundary && planGrew(state.baseline, current, state.category),
+		phaseChanged: checkBoundary && goalPhaseChanged(state.baseline, current, state.category)
+	};
 }
 
 /** Checkbox counts for legacy Markdown TODO text (pre-ralph state entries only). */
@@ -1196,7 +1207,7 @@ function progressStatus(state?: RalphState) {
 	const stalls = state.maxStalledIterations ? ` · stalled ${p?.streak ?? 0}/${state.maxStalledIterations}${p?.scored ? ' · ' + p.reason : ''}` : '';
 	const phase = baselineGoalPhase(state);
 	const remaining = state.maxIterations - state.iteration;
-	const review = phase === 'planning' ? 2 : phase === 'execution' ? 1 : 0;
+	const review = phase === 'planning' || phase === 'execution' ? 1 : 0;
 	const minimum = review + (state.cycleOn === 'task' ? Math.max(0, (state.baseline.openIds?.length ?? 0) - 1) : 0);
 	return stalls + (minimum > remaining ? ` · need ≥${minimum} more contexts${review ? ' including goal review' : ''}` : '');
 }
@@ -1346,37 +1357,18 @@ function resumeWithExtraInfoPrompt(extraInfo: string): string {
 	return renderPrompt('resume-extra-info', { extraInfo });
 }
 
-/**
- * The progress-recording prompt for a queued cycle: the finish-up
- * (context budget / goal phase change) or the completion record plus local
- * commit (completed-task, plan-updated). Ralph-format loops finish up with the
- * merged finish-up prompt; goal planning / re-evaluation iterations checkpoint
- * the goal instead (no task to finish up), and Markdown backlogs keep the
- * item-note checkpoint.
- */
-function recordingPromptFor(state: RalphState): string {
-	if (state.mode === 'goal' && baselineGoalPhase(state) !== 'execution' && state.cycleReason !== 'phase-changed' && state.cycleReason !== 'plan-updated') {
-		return contextCheckpointPrompt(state);
-	}
-	return state.cycleReason === 'completed-task'
-		? completionRecordingPrompt(state)
-		: state.cycleReason === 'plan-updated'
-			? planRecordingPrompt()
-		: state.cycleReason === 'model-requested'
-			? finishUpPrompt(state, 'model-requested')
-		: state.cycleReason === 'phase-changed'
-			? finishUpPrompt(state, 'phase-changed')
-		: state.cycleReason === 'loop-escape'
-			? finishUpPrompt(state, 'loop-escape')
-		: state.cycleReason === 'iteration-ended'
-			? state.mode === 'goal' && baselineGoalPhase(state) !== 'execution'
-				? contextCheckpointPrompt(state)
-				: finishUpPrompt(state, 'iteration-ended')
-		: state.mode === 'goal' && baselineGoalPhase(state) !== 'execution'
-			? contextCheckpointPrompt(state)
-			: state.baseline.ralph
-				? finishUpPrompt(state, 'context-limit')
-				: contextCheckpointPrompt(state);
+/** Planning can become execution before the initial run settles. */
+function tasklessGoal(state: RalphState, taskTotal: number): boolean {
+	const phase = baselineGoalPhase(state);
+	return phase === 're-evaluation' || (phase === 'planning' && !taskTotal && !state.activeTaskId);
+}
+
+function recordingPromptFor(state: RalphState, taskTotal: number): string {
+	const reason = state.cycleReason;
+	if (reason === 'completed-task') return completionRecordingPrompt(state);
+	if (reason === 'plan-updated') return planRecordingPrompt();
+	if (reason !== 'phase-changed' && tasklessGoal(state, taskTotal)) return contextCheckpointPrompt(state);
+	return finishUpPrompt(state, reason ?? 'context-limit');
 }
 
 function contextCheckpointPrompt(state: RalphState): string {
@@ -2293,7 +2285,7 @@ export default function (pi: ExtensionAPI) {
 		if (state?.paused) return 'paused';
 		if (state?.cycleCheckpointing) {
 			if (state.cycleReason === 'completed-task' || state.cycleReason === 'plan-updated') return 'recording';
-			return state.mode === 'goal' && baselineGoalPhase(state) !== 'execution' ? 'checkpointing' : 'finishing';
+			return tasklessGoal(state, taskCount?.total ?? 0) ? 'checkpointing' : 'finishing';
 		}
 		if (state?.stopRequested) return 'stopping';
 		if (state?.cycleQueued || freshIterationPending) return 'starting';
@@ -3818,7 +3810,7 @@ export default function (pi: ExtensionAPI) {
 		// Every cycle first records progress in a dedicated turn. That
 		// turn's settled event starts the clean context that continues from the
 		// recorded state instead of the old conversation.
-		const prompt = recordingPromptFor(state);
+		const prompt = recordingPromptFor(state, taskCount?.total ?? 0);
 		// When the budget is crossed mid-turn, steer the instruction into the
 		// running turn so the model stops at the next tool boundary instead of
 		// the turn running on until it settles on its own.
@@ -4497,7 +4489,7 @@ export default function (pi: ExtensionAPI) {
 			finishUpWorkCallsLeft = config.finishUpWorkToolLimit;
 			finishUpWorkCallsAtStart = runWorkToolCallCount;
 			finishUpReminded = false;
-			const prompt = recordingPromptFor(state);
+			const prompt = recordingPromptFor(state, taskCount?.total ?? 0);
 			return note ? `${prompt}\n\n${renderPrompt('recording-extra-info', { extraInfo: note })}` : prompt;
 		}
 		return note
@@ -4827,14 +4819,12 @@ export default function (pi: ExtensionAPI) {
 					queueCycle(ctx, 'completed-task', { currentBacklog: current });
 					return;
 				}
-				// Goal mode: a grown plan (task policy) or a phase change (budget
-				// policy) is a progress boundary too — the plan update gets its
-				// commit before the loop ends.
-				if (state.mode === 'goal' && state.cycleOn === 'task' && planGrew(state.baseline, current, state.category)) {
+				const goal = goalCycleFacts(state, current);
+				if (state.cycleOn === 'task' && goal.planGrew) {
 					queueCycle(ctx, 'plan-updated');
 					return;
 				}
-				if (state.mode === 'goal' && state.cycleOn === 'budget' && goalPhaseChanged(state.baseline, current, state.category)) {
+				if (state.cycleOn === 'budget' && goal.phaseChanged) {
 					queueCycle(ctx, 'phase-changed');
 					return;
 				}
@@ -4873,20 +4863,35 @@ export default function (pi: ExtensionAPI) {
 
 			const scope = countCategory(state);
 			const consumed = new Set([...(state.baseline.doneIds ?? []), ...(state.nudgedIds ?? [])]);
-			const fresh = current.listTasks(scope).filter(t => t.done && !consumed.has(t.id)).map(t => t.id);
+			const tasks = current.listTasks(scope);
+			const fresh = tasks.filter(t => t.done && !consumed.has(t.id)).map(t => t.id);
+			const goal = goalCycleFacts(state, current);
+			const cleanStop = !lastAssistantStopReason || lastAssistantStopReason === 'stop';
 			const action = cycleAction({
 				policy: state.cycleOn,
 				completed: hasCompletedTodoItem(state.baseline, current, scope),
-				planGrew: state.mode === 'goal' && planGrew(state.baseline, current, scope),
-				phaseChanged: state.mode === 'goal' && goalPhaseChanged(state.baseline, current, scope),
+				planGrew: goal.planGrew,
+				phaseChanged: goal.phaseChanged,
 				overBudget: (contextUsageFraction(ctx) ?? 0) >= state.contextThreshold,
 				openWork: openWorkTaskCount(current, scope) > 0,
-				freshCompletion: fresh.length > 0 && (!lastAssistantStopReason || lastAssistantStopReason === 'stop'),
+				freshCompletion: fresh.length > 0 && cleanStop,
+				freshPlan: goal.initialPlan && cleanStop,
 				stopping: state.stopRequested
 			});
 			if (action === 'continue') {
-				// Consume the credit before dispatch, including on reload or duplicate settle.
-				persistState({ ...state, nudgedIds: [...(state.nudgedIds ?? []), ...fresh], continuationPending: true });
+				// Consume the plan/completion credit before dispatch, including on reload.
+				// Advance only the phase and open set: keep same-run completions and
+				// the initial plan as evidence for the eventual handoff.
+				const plan = goal.initialPlan ? tasks.filter(t => !t.done) : undefined;
+				persistState({
+					...state,
+					baseline: plan ? { ...state.baseline, phase: 'execution', openIds: plan.map(t => t.id) } : state.baseline,
+					pendingFindings: plan && state.maxStalledIterations
+						? [...(state.pendingFindings ?? []), ...plan.map(t => evidenceKey('plan', JSON.stringify([t.title, t.body])))]
+						: state.pendingFindings,
+					nudgedIds: [...(state.nudgedIds ?? []), ...fresh],
+					continuationPending: true
+				});
 				pi.sendUserMessage(`${automatedPrefix()}${renderPrompt('continue-loop', {})}`, { deliverAs: 'followUp' });
 				return;
 			}
@@ -5258,7 +5263,7 @@ export default function (pi: ExtensionAPI) {
 				id: 'cycleOnGoal',
 				label: 'Cycle: goal loop',
 				description:
-					'When a fresh iteration starts for the goal loop: task — after every completed task (and on plan growth); budget — only at the context budget (plus goal phase changes). Applies immediately to active goal loops.',
+					'Planning and execution start together. task — cycle after each completed task or later plan growth; budget — cycle at the context budget and when entering or leaving goal review. Applies immediately to active goal loops.',
 				currentValue: config.cycleOn.goal,
 				values: ['task', 'budget']
 			},

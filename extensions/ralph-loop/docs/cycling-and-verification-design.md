@@ -6,12 +6,12 @@
 
 Keep related work in one context. Start fresh for goal review, when context gets expensive, or when recovery requires it. Preserve per-task completion records and the existing local commit policy. A task boundary, a context boundary and proof of correctness are three different things.
 
-Design for **one task spanning several contexts**. Example: planning uses context 1. Context 2 reproduces the failure and writes a regression test. Context 3 implements a partial fix and isolates a remaining edge case. Context 4 fixes the edge case, verifies and completes the task. The next task can start in context 4 only if there is headroom. There is no target number of tasks per context.
+Design for **one task spanning several contexts**. Example: context 1 records the plan, reproduces the failure and writes a regression test. Context 2 implements a partial fix and isolates a remaining edge case. Context 3 fixes the edge case, verifies and completes the task. The next task can start in context 3 only if there is headroom. There is no target number of tasks per context.
 
 ## 1. Make budget cycling the default
 
 - For new configurations use `cycleOn: { tasks: 'budget', goal: 'budget', auto: 'budget' }`. Preserve `task` for independent work and users who want per-task isolation. Do not enable auto mode by default.
-- Reuse the existing budget-mode goal phase boundaries: planning → execution, execution → re-evaluation, and re-evaluation → execution if gaps are found. Adding tasks during execution is not a phase change. Retain the fresh review even if there is context to spare. It is a second look, not independent proof.
+- Start the first task in the planning context under both policies. A clean stop after recording the initial plan earns one same-context continuation if budget remains. Keep the boundaries execution → re-evaluation and re-evaluation → execution if gaps are found. Adding tasks during execution is not a phase change. Retain the fresh review even if there is context to spare. It is a second look, not independent proof.
 - Keep task loops stopping on an empty scoped backlog, auto loops not inventing work when empty, and goal loops requiring user approval. A stop, pause, pending decision, provider error or user abort never authorizes another work turn.
 - Use the existing checkpoint field for interrupted tasks in **all new loops**. Do not rewrite acceptance criteria to reflect partial progress. Planning and review with no current task use `ralph_goal checkpoint`. `next` returns the full task checkpoint. Updating a checkpoint alone does not force a cycle.
 
