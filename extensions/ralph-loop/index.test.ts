@@ -3597,12 +3597,7 @@ GB
 T 1 - "Port the routes."
 `;
 
-	const GOAL_NO_TASKS = `# ralph v2
-
-G "Rewrite the app" open
-GB
-  - Port the routes.
-`;
+	const GOAL_READY_FOR_REVIEW = GOAL_OPEN + 'D 1\n';
 
 	const goalTool = (fake: ReturnType<typeof createFakePi>): GoalTool => {
 		const tool = fake.tools.get('ralph_goal') as GoalTool | undefined;
@@ -3674,7 +3669,7 @@ GB
 		const fake = createFakePi();
 		extension(fake.pi as never);
 		const fakeCtx = createFakeCtx(dir);
-		await writeFile(autoFile(), GOAL_NO_TASKS);
+		await writeFile(autoFile(), GOAL_READY_FOR_REVIEW);
 		await fake.fire('session_start', fakeCtx.ctx, { reason: 'startup' });
 		await fake.commands.get('ralph')!.handler('start --goal', fakeCtx.ctx);
 		const run = (params: Record<string, unknown>) =>
@@ -3698,7 +3693,7 @@ GB
 		const fake = createFakePi();
 		extension(fake.pi as never);
 		const fakeCtx = createFakeCtx(dir);
-		await writeFile(autoFile(), GOAL_NO_TASKS);
+		await writeFile(autoFile(), GOAL_READY_FOR_REVIEW);
 		await fake.fire('session_start', fakeCtx.ctx, { reason: 'startup' });
 		await fake.commands.get('ralph')!.handler('start --goal', fakeCtx.ctx);
 		const run = (params: Record<string, unknown>) =>
@@ -3714,7 +3709,7 @@ GB
 		expect(statusLine(fakeCtx.widgets)).toContain('goal: open');
 		await fake.commands.get('ralph')!.handler('status', fakeCtx.ctx);
 		const message = fakeCtx.notifications.at(-1)?.message ?? '';
-		expect(message).toContain('Ralph goal loop is active · iteration 1/10 · task: 0/0 (iteration 1) · goal: open');
+		expect(message).toContain('Ralph goal loop is active · iteration 1/10 · task: 1/1 (done) (iteration 1) · goal: open');
 		expect(message).toMatch(ROLLOVER_PROGRESS_PATTERN);
 	});
 
@@ -4865,16 +4860,38 @@ T 2 - "Port the state."
 		expect(fake.userMessages.at(-1)?.text).toContain('You are executing the goal');
 	});
 
-	test('planning and completing a whole plan in one run goes directly to fresh review', async () => {
+	test('planning cannot claim a goal before or immediately after completing the plan', async () => {
 		const { fake, call, settle, state } = await freshLoop(GOAL_NO_TASKS, true);
+		const claim = () => call({ action: 'complete', note: 'Verified routes and state' }, 'ralph_goal');
+		await expect(claim()).rejects.toThrow(/re-evaluation/);
+		expect(readBacklog().goal()?.status).toBe('open');
+
 		await call({ action: 'add', category: 'Plan', title: 'Port the app' });
 		await call({ action: 'next' });
 		await call({ action: 'complete', task: '1', note: 'Verified routes and state' });
+		await expect(claim()).rejects.toThrow(/re-evaluation/);
+		expect(readBacklog().goal()?.status).toBe('open');
 		await settle();
 		expect(fake.userMessages.at(-1)?.text).toContain('The goal phase changed');
 		await settle();
 		expect(state()).toMatchObject({ iteration: 2 });
 		expect(fake.userMessages.at(-1)?.text).toContain('This is a re-evaluation iteration');
+	});
+
+	test('without scripts, execution must still stop for fresh review after the final task', async () => {
+		const { fake, call, settle, state } = await freshLoop(GOAL_EXECUTION, true);
+		await call({ action: 'complete', task: '1', note: 'Verified routes' });
+		await call({ action: 'complete', task: '2', note: 'Verified state' });
+		const claim = () => call({ action: 'complete', note: 'Verified routes and state' }, 'ralph_goal');
+		await expect(claim()).rejects.toThrow(/re-evaluation/);
+		expect(readBacklog().goal()?.status).toBe('open');
+
+		await settle();
+		await settle();
+		expect(state()).toMatchObject({ iteration: 2 });
+		expect(fake.userMessages.at(-1)?.text).toContain('This is a re-evaluation iteration');
+		await claim();
+		expect(readBacklog().goal()?.status).toBe('claimed');
 	});
 
 	test('a mid-run budget cut after planning checkpoints the task and resumes it', async () => {
@@ -4906,7 +4923,7 @@ T 2 - "Port the state."
 		expect(fakeCtx.notifications.some((n) => n.message.includes('made no progress'))).toBe(false);
 	});
 
-	test('startFreshIteration does not start a fresh iteration once the goal is done', async () => {
+	test('finishing the plan while recording defers the claim to fresh review and user approval', async () => {
 		const { fake, fakeCtx, run, todo } = await startGoalLoopWith(GOAL_EXECUTION);
 
 		// The execution iteration settles at/above the context threshold: a
@@ -4916,18 +4933,23 @@ T 2 - "Port the state."
 		await flush();
 		expect(statusLine(fakeCtx.widgets)).toContain('finishing');
 
-		// The recording turn completes the remaining tasks and claims the goal:
-		// the loop blocks pending the user's approval.
+		// Completing the plan during recording does not turn this iteration into a review.
 		await todo({ action: 'complete', task: '1', note: 'done' });
 		await todo({ action: 'complete', task: '2', note: 'done' });
-		const result = await run({ action: 'complete', note: 'All criteria verified: bun test green.' });
-		expect(result.terminate).toBe(true);
+		const claim = () => run({ action: 'complete', note: 'All criteria verified: bun test green.' });
+		await expect(claim()).rejects.toThrow(/re-evaluation/);
+		expect(readBacklog().goal()?.status).toBe('open');
 		await fake.fire('message_end', fakeCtx.ctx, { message: { role: 'assistant', stopReason: 'stop' } });
 		await fake.fire('agent_settled', fakeCtx.ctx);
 		await flush();
 
-		// The blocked turn settles: the loop waits — it does not cycle or start
-		// a fresh iteration.
+		expect(fake.userMessages.at(-1)?.text).toContain('This is a re-evaluation iteration');
+		expect(statusLine(fakeCtx.widgets)).toContain('iteration 2/10');
+		const result = await claim();
+		expect(result.terminate).toBe(true);
+		expect(readBacklog().goal()?.status).toBe('claimed');
+		await fake.fire('agent_settled', fakeCtx.ctx);
+		await flush();
 		expect(statusLine(fakeCtx.widgets)).toContain('Ralph (goal): waiting');
 
 		// The user approves the claim.
@@ -4935,7 +4957,7 @@ T 2 - "Port the state."
 		await fake.fire('agent_settled', fakeCtx.ctx);
 		await flush();
 
-		// The fresh iteration is not started; the loop stops on the done goal.
+		expect(readBacklog().goal()?.status).toBe('done');
 		expect(statusLine(fakeCtx.widgets)).toContain('Ralph (goal): off');
 		expect(fakeCtx.notifications.at(-1)?.message).toContain('goal is complete');
 	});

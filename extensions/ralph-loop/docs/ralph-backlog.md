@@ -168,9 +168,14 @@ asks you to re-record a condensed one, and the injected copy is truncated
 with a pointer to the full note (`show`).
 
 ### complete
-Goal loop only. Requires the goal `open` and no open tasks. `note` is the
-verification evidence. Claims the goal and pauses the loop for the user's
-approval in every mode. Only the user can move `claimed` → `done` with
+Goal loop only. The iteration must have **started in re-evaluation**, even
+without configured checks. An empty plan means planning, not review. After
+completing the last task, finish recording and stop. Ralph automatically
+starts a fresh review iteration. Verify every acceptance criterion there.
+
+The goal must still be `open` with no open tasks. Supply verification evidence
+in `note`. A claim pauses the loop for the user's approval.
+Only the user can move `claimed` → `done` with
 `/ralph approve`; there is no model tool action for approval. To reject a
 claim, reply with what still needs work or use `/ralph reject <reason>`.
 

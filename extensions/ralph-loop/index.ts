@@ -3160,7 +3160,7 @@ export default function (pi: ExtensionAPI) {
 		name: 'ralph_goal',
 		label: 'Ralph goal',
 		description:
-			`Before a loop, propose a new goal only on user request (body: objective and acceptance criteria). Call alone. The user edits and confirms before Ralph starts. Show the user-owned goal, checkpoint, complete or withdraw a claim. complete submits a note and optional visual/manual observations for human review, never approval. Report known failures as open tasks. Only the user can /ralph approve. See ${REFERENCE_DOC}.`,
+			`Before a loop, propose a new goal only on user request (body: objective and acceptance criteria). Call alone. The user edits and confirms before Ralph starts. Show the user-owned goal, checkpoint, complete or withdraw a claim. Use complete only in an iteration that started in re-evaluation. After the last task, finish recording and stop for automatic review. Submit evidence in a note and optional visual/manual observations. Report known failures as open tasks. Only the user can /ralph approve. See ${REFERENCE_DOC}.`,
 		parameters: Type.Object({
 			action: Type.Union([
 				Type.Literal('propose'),
@@ -3243,8 +3243,8 @@ export default function (pi: ExtensionAPI) {
 						if (open > 0) {
 							throw new Error(`cannot complete the goal: ${open} task${open === 1 ? '' : 's'} still open`);
 						}
-						if (loadChecks(getAgentDir(), repoRoot(ctx.cwd)).length && baselineGoalPhase(state) !== 're-evaluation') {
-							throw new Error('Required checks run in goal re-evaluation. Stop after completing the plan.');
+						if (baselineGoalPhase(state) !== 're-evaluation') {
+							throw new Error('Goal completion requires an iteration that started in re-evaluation. Plan and complete the tasks first, then finish recording and stop. Ralph starts a fresh review automatically.');
 						}
 						const iteration = state.iteration;
 						const receipt = await verifyGoal(ctx.cwd, getAgentDir(), goal.body, params.observations, signal);

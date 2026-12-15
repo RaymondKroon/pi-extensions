@@ -111,6 +111,11 @@ Ralph decision workflow.
 - **Planning vs re-evaluation** (both are "goal open, no open tasks"): zero
   tasks in the backlog = planning iteration; tasks exist but none open =
   re-evaluation iteration.
+- **Fresh review:** `ralph_goal complete` requires an iteration that started
+  in re-evaluation, even without configured checks. Finishing the final task
+  during planning, execution or recording does not qualify. An early claim
+  leaves the goal open. Finish recording and stop; the normal phase change
+  starts review in a fresh context.
 - **Initial plan:** start execution in the same context under both policies.
   With open work and budget left, a clean stop after planning earns one
   continuation. An empty follow-up pauses. Keep a fresh context for review.
