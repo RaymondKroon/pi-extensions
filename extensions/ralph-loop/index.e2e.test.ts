@@ -678,7 +678,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			expect(midTurnFinishUp).toContain('"role":"tool"');
 
 			// After the turn settles, the fresh iteration runs with a clean context.
-			const freshRequest = await waitForRequestContaining('Re-establish facts from the repository');
+			const freshRequest = await waitForRequestContaining('Resume from saved progress.');
 			expect(freshRequest).not.toContain(BLOB_MARKER);
 		}
 	);
@@ -790,12 +790,12 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 				// Plan-updated recording turn (checkpoint-only).
 				textResponder('Task checkpointed.'),
 				// Iteration 2 (execution): complete task 1 via the real tool.
-				toolCallResponder('ralph_todo', { action: 'complete', task: '1' }, 'call_task1'),
+				toolCallResponder('ralph_todo', { action: 'complete', task: '1', note: 'Verified with bun test.' }, 'call_task1'),
 				textResponder('Task one complete.'),
 				// Completed-task recording turn.
 				textResponder('Progress recorded.'),
 				// Iteration 3 (execution): complete task 2.
-				toolCallResponder('ralph_todo', { action: 'complete', task: '2' }, 'call_task2'),
+				toolCallResponder('ralph_todo', { action: 'complete', task: '2', note: 'Verified with bun test.' }, 'call_task2'),
 				textResponder('Task two complete.'),
 				// Completed-task recording turn.
 				textResponder('Progress recorded.'),
@@ -855,7 +855,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			await waitFor(() => endpoint!.requests.length >= 8, 30000);
 			fresh = requestText(endpoint!.requests[7]!);
 			expect(fresh).toContain('You are executing the goal');
-			expect(fresh).toContain('A previous TODO item was completed.');
+			expect(fresh).toContain('The previous TODO item was completed.');
 			expect(fresh).not.toContain('Task one complete.');
 
 			// Iteration 3 completes task 2; its recording turn follows.
@@ -1123,7 +1123,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			// cut, named for the loop-escape reason.
 			await waitFor(() => endpoint!.requests.length >= 3, 'fresh iteration request');
 			const freshRequest = endpoint!.requests[2]!;
-			expect(requestText(freshRequest)).toContain('A reasoning loop was detected, so the previous iteration was cut');
+			expect(requestText(freshRequest)).toContain('A reasoning loop was detected. Use a different approach');
 		}
 	);
 
@@ -1205,7 +1205,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 
 			await waitFor(() => endpoint!.requests.length >= 4, 'fresh iteration request');
 			const freshRequest = endpoint!.requests[3]!;
-			expect(requestText(freshRequest)).toContain('A reasoning loop was detected, so the previous iteration was cut');
+			expect(requestText(freshRequest)).toContain('A reasoning loop was detected. Use a different approach');
 		}
 	);
 

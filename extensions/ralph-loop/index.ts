@@ -38,6 +38,7 @@ import {
 	type GoalStatus
 } from './backlog.ts';
 import { createTodosView, type TodosView } from './todos-view.ts';
+import { cycleAction } from './cycle-policy.ts';
 import { renderPrompt } from './prompt-template.ts';
 import { createRalphHome, type RalphHome } from './ralph-home.ts';
 import { RALPH_COMMANDS, RALPH_COMMAND_SUMMARY } from './ralph-commands.ts';
@@ -122,7 +123,8 @@ interface CycleOn {
 	goal: CycleOnPolicy;
 	auto: CycleOnPolicy;
 }
-const DEFAULT_CYCLE_ON: CycleOn = { tasks: 'task', goal: 'task', auto: 'budget' };
+const LEGACY_CYCLE_ON: CycleOn = { tasks: 'task', goal: 'task', auto: 'budget' };
+const DEFAULT_CYCLE_ON: CycleOn = { tasks: 'budget', goal: 'budget', auto: 'budget' };
 /** The cycle policy for a loop mode. */
 function cycleOnFor(mode: 'tasks' | 'goal' | 'auto', config: RalphConfig): CycleOnPolicy {
 	return config.cycleOn?.[mode] ?? DEFAULT_CYCLE_ON[mode];
@@ -285,7 +287,7 @@ function isLegacyCycleOn(value: unknown): value is 'default' | 'task' | 'budget'
 function migrateCycleOn(value: unknown): CycleOn {
 	if (isCycleOn(value)) return value;
 	if (value === 'task' || value === 'budget') return { tasks: value, goal: value, auto: value };
-	return { ...DEFAULT_CYCLE_ON };
+	return { ...LEGACY_CYCLE_ON };
 }
 
 /** Lineage written at a session rollover: the session the loop was handed off from. */
@@ -365,8 +367,14 @@ interface RalphState {
 	cycleNote?: string;
 	/** Queue an extension reload at the pending cycle boundary: after the recording turn and the context cut, before the fresh iteration's first request. */
 	reloadRequested?: boolean;
-	/** Auto loops started with the checkpoint handoff: the finish-up records the in-progress task's progress in its checkpoint field instead of rewriting its body. Restored loops started before the handoff keep the body-rewrite handoff for the rest of the run. */
+	/** Absent for legacy loops that rewrite task bodies. */
 	checkpointHandoff?: boolean;
+	activeTaskId?: number;
+	activeTaskTitle?: string;
+	worktreeNote?: string;
+	handoffRetried?: boolean;
+	nudgedIds?: number[];
+	continuationPending?: boolean;
 	/** The next cycle boundary rolls the loop over to a new pi session instead of a same-session context cut (set by /ralph rollover; cleared by the rollover or --cancel). */
 	rolloverRequested?: boolean;
 	/** Lineage: the session this loop was rolled over from (set by the rollover). */
@@ -653,7 +661,7 @@ function normalizeConfig(value: unknown): RalphConfig | undefined {
 			compactionMode: DEFAULT_COMPACTION_MODE,
 			finishUpWorkToolLimit: DEFAULT_FINISH_UP_WORK_TOOL_LIMIT,
 			autoMode: DEFAULT_AUTO_MODE,
-			cycleOn: { ...DEFAULT_CYCLE_ON },
+			cycleOn: { ...LEGACY_CYCLE_ON },
 			rollover: { ...DEFAULT_ROLLOVER }
 		};
 	}
@@ -972,7 +980,7 @@ function goalPhase(state: RalphState): { phase: GoalPhase; goal: Goal } | undefi
  * condensed re-recording — the note is re-injected into every later iteration.
  */
 function checkpointOverCapNote(length: number, cap: number): string {
-	return ` Your checkpoint is ${length} chars (guideline: ${cap}). Checkpoints are re-injected into every later iteration — re-record a condensed one (changed paths, one-line verification status, failed approaches, single next step). Don't move dropped detail into auto-loaded docs; non-re-derivable procedure/state goes in a project skill or on-demand file, and re-derivable evidence is dropped, not stored.`;
+	return ` Your checkpoint is ${length} chars (guideline: ${cap}). Checkpoints are re-injected into every later iteration — re-record a condensed one (changed paths, one-line verification status, failed approaches, single next step).`;
 }
 
 /** The goal contract shown to the model in every goal-loop prompt. */
@@ -1134,6 +1142,35 @@ function automatedPrefix(): string {
 	return `${renderPrompt('prefix', {})}\n\n`;
 }
 
+function activeTask(state: RalphState, backlog: Backlog) {
+	if (state.activeTaskId === undefined) return;
+	return backlog.listTasks(state.mode === 'auto' ? undefined : state.category)
+		.find(t => t.id === state.activeTaskId && !t.done && t.title === state.activeTaskTitle);
+}
+
+function worktreeNote(cwd: string): string {
+	try {
+		const git = (...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', timeout: 2000, stdio: 'pipe' }).trimEnd();
+		const head = git('rev-parse', '--short', 'HEAD');
+		const changed = git('status', '--short', '--untracked-files=normal');
+		return `At handoff: HEAD ${head}; ${changed ? 'changed paths (may include unrelated work):\n' + changed.slice(0, 800) : 'clean worktree'}`;
+	} catch { return 'Git state unavailable at handoff; check local edits.'; }
+}
+
+function resumePacket(state: RalphState): string {
+	if (!state.checkpointHandoff || !state.activeTaskId) return '';
+	const backlog = Backlog.open(state.todoPath);
+	const scope = state.mode === 'auto' ? undefined : state.category;
+	const task = activeTask(state, backlog);
+	if (!task?.checkpoint) return '';
+	const detail = formatNextTask(backlog, {
+		...task,
+		body: task.body && task.body.length > 4000 ? task.body.slice(0, 4000) + '… Read full details with ralph_todo list task before completion.' : task.body,
+		checkpoint: truncateCheckpoint(task.checkpoint, state.checkpointCapChars, 'full note via ralph_todo next')
+	}, scope);
+	return [detail, state.worktreeNote, `${openWorkTaskCount(backlog, scope)} tasks remaining including this one.`].filter(Boolean).join('\n');
+}
+
 function iterationPrompt(state: RalphState, reason?: CycleReason): string {
 	return automatedPrefix() + iterationPromptBody(state, reason);
 }
@@ -1152,13 +1189,7 @@ function iterationPromptBody(state: RalphState, reason?: CycleReason): string {
 				checkpointHandoff: state.checkpointHandoff === true
 			})
 		: renderPrompt('context-note', { reason: reason ?? 'first', cycleNoteClause });
-	// Closing step per cycle policy: under "task" the commit ends the
-	// iteration (the loop cycles and starts a fresh one); under "budget" the
-	// model keeps working task after task until the context budget.
-	// The closing step is a bullet in every iteration prompt (bullet steps);
-	// only the auto loop carries its commit line inline in the iteration
-	// template, so its close step omits the commit sentence.
-	const closeStep = renderPrompt('close-step', { commit: !isAuto, task: state.cycleOn === 'task' });
+	const closeStep = renderPrompt('close-step', { commit: true, task: state.cycleOn === 'task' });
 
 	const goalInfo = goalPhase(state);
 	const categoryScope = state.category ? ` in category "${state.category}"` : '';
@@ -1174,7 +1205,8 @@ function iterationPromptBody(state: RalphState, reason?: CycleReason): string {
 		category: String(state.category),
 		backlogNote: 'The backlog is accessible with the ralph_todo tool.',
 		goalBlock: goalInfo ? goalBlock(goalInfo.goal, state.checkpointCapChars) : '',
-		categoryScope,
+		categoryScope: isAuto ? '' : categoryScope,
+		resumePacket: resumePacket(state),
 		closeStep,
 		decisionNote
 	});
@@ -1264,6 +1296,9 @@ function resumeWithExtraInfoPrompt(extraInfo: string): string {
  * item-note checkpoint.
  */
 function recordingPromptFor(state: RalphState): string {
+	if (state.mode === 'goal' && baselineGoalPhase(state) !== 'execution' && state.cycleReason !== 'phase-changed' && state.cycleReason !== 'plan-updated') {
+		return contextCheckpointPrompt(state);
+	}
 	return state.cycleReason === 'completed-task'
 		? completionRecordingPrompt(state)
 		: state.cycleReason === 'plan-updated'
@@ -1315,18 +1350,14 @@ function finishUpPrompt(
 	reason: 'context-limit' | 'phase-changed' | 'model-requested' | 'iteration-ended' | 'loop-escape'
 ): string {
 	const isAuto = state.mode === 'auto';
-	// The checkpoint handoff (auto loops started with it): the in-progress
-	// task's progress goes to its checkpoint field, not a body rewrite.
-	const checkpointHandoff = isAuto && state.checkpointHandoff === true;
+	// Legacy sessions may still require the task-body handoff.
+	const checkpointHandoff = state.checkpointHandoff === true;
 	// The auto loop records its todos in the session category; the other loops
 	// in their scoped category (or the work's own category when unscoped).
 	const categoryClause =
 		state.category !== undefined ? ` in category "${state.category}"` : isAuto ? '' : ', and the category of the work';
 	const cycleNoteClause = state.cycleNote ? ` because: ${state.cycleNote}` : '';
 	const opening = renderPrompt('finish-up-opening', { reason, cycleNoteClause });
-	// The findings line (the auto loop's handoff memory — durable findings go
-	// to the project documentation) is inlined in the template behind isAuto;
-	// the other loops have no findings line.
 	return `${automatedPrefix()}${renderPrompt('finish-up', {
 		opening,
 		categoryClause,
@@ -2470,7 +2501,7 @@ export default function (pi: ExtensionAPI) {
 		name: CYCLE_TOOL_NAME,
 		label: 'Cycle Ralph iteration',
 		description:
-			'Force a fresh Ralph iteration now: a progress-recording turn runs next (commit finished work, record the remaining work), then the context is cut and a fresh iteration continues from the backlog. Use it (1) after changing extension or runtime code that needs a reload — pass reload: true so the extensions reload at the cycle boundary, after the context cut. This is also how you extend yourself: extension files you write this iteration (project .pi/extensions/ in a trusted project, or the global agent directory) are loaded by that reload, so their tools and commands are available in the fresh iteration; your own tool list stays stale until the context cut, so say in note what the new capability is and how to verify it there — and (2) when you notice you are looping: repeating the same failing approach without progress. Each cycle costs a recording turn and one iteration of the maxIterations budget; do not cycle to avoid work or to stage a tool you do not need yet. With no active loop it arms the auto loop first when auto mode is "on" (no open tasks required: the note carries the reason the fresh iteration moves on, and the recording turn can record tasks for it). After calling it, stop working; the recording turn follows.',
+			'Force a fresh context for a handoff, repeated failure or runtime reload (reload: true). Give the reason and next step. Costs one recording turn and one iteration. Stop after calling. Can arm auto mode if enabled.',
 		parameters: Type.Object({
 			note: Type.String({
 				description:
@@ -2572,7 +2603,7 @@ export default function (pi: ExtensionAPI) {
 		name: 'ralph_todo',
 		label: 'Ralph backlog',
 		description:
-`Create, read, and update the Ralph backlog (ralph-format TODO file). Targets the active loop's backlog, else the session's ralph file (<session-id>.db in the global agent directory); a missing file is created with action "init" (empty) or "import" (from a Markdown TODO), and lists in the session backlog are created when missing. Tasks addressed by position number as shown by list/next. Actions: next (first open task), list (open tasks + counts), search (needs query; use instead of grepping the file), complete (mark done — or re-open a completed task with kind: "reopen" — note also logs it), checkpoint (loop only; in the auto loop it records in-task progress without ending the iteration), add (list created when missing), add-many, new-list, update (title/body of an existing task; category moves it to another list), log, move, delete, import, init. add/update/complete start the auto loop first when auto mode is "on" and no loop is active yet. Never read or modify the backlog file by any other means (no file tools, no grep/cat/sed). Read ${REFERENCE_DOC} for per-action parameters and edge cases.`,
+`Create, read, and update the Ralph backlog (ralph-format TODO file). Targets the active loop's backlog, else the session's ralph file (<session-id>.db in the global agent directory); a missing file is created with action "init" (empty) or "import" (from a Markdown TODO), and lists in the session backlog are created when missing. Tasks addressed by position number as shown by list/next. Actions: next (resume the active task, else first open task), list (open tasks + counts), search (needs query; use instead of grepping the file), complete (include outcome and verification in note; kind: "reopen" reopens a task), checkpoint (loop only; save progress without ending work), add (list created when missing), add-many, new-list, update (title/body of an existing task; category moves it to another list), log, move, delete, import, init. add/update/complete start the auto loop first when auto mode is "on" and no loop is active yet. Never read or modify the backlog file by any other means (no file tools, no grep/cat/sed). Read ${REFERENCE_DOC} for per-action parameters and edge cases.`,
 		parameters: Type.Object({
 			action: Type.Union([
 				Type.Literal('next'),
@@ -2709,7 +2740,16 @@ export default function (pi: ExtensionAPI) {
 				const armedNote = armedNow ? ' The Ralph auto loop was started (iteration 1).' : '';
 				switch (params.action) {
 					case 'next': {
-						output = nextTaskPreview(backlog, isSession, scope);
+						const selected = state?.enabled && state.todoPath === todoPath ? activeTask(state, backlog) : undefined;
+						if (state?.enabled && state.cycleQueued && !selected) {
+							output = 'Handoff pending. Record progress and stop; do not start a new task.';
+							break;
+						}
+						const task = selected ?? backlog.listTasks(scope).find(t => !t.done && !(isSession && isReferenceTaskTitle(t.title)));
+						if (task && state?.enabled && state.todoPath === todoPath && !selected) {
+							persistState({ ...state, activeTaskId: task.id, activeTaskTitle: task.title });
+						}
+						output = task ? formatNextTask(backlog, task, scope) : nextTaskPreview(backlog, isSession, scope);
 						break;
 					}
 					case 'list': {
@@ -2767,6 +2807,9 @@ export default function (pi: ExtensionAPI) {
 								: `Reopened task ${openNumber} "${openTask.title}" in ${todoPath}${reopenRecorded ? ' and recorded the reopen log entry' : ''}.`;
 							break;
 						}
+						if (state?.enabled && state.todoPath === todoPath && state.checkpointHandoff && !params.note?.trim()) {
+							throw new Error('Provide a completion note with outcome and verification, or explain why verification is not applicable.');
+						}
 						const task = backlog.complete(params.task, scope);
 						mutated = true;
 						const number = backlog.taskNumbers(scope).get(task.id) ?? task.id;
@@ -2778,24 +2821,24 @@ export default function (pi: ExtensionAPI) {
 							recorded = true;
 						}
 						output = state?.enabled
-							? state.cycleOn === 'task'
-								? `Marked task ${number} "${task.title}" done${recorded ? ' and recorded the completion log entry' : ''}. Stop working now — the iteration is finished; the loop records the completion and starts a fresh iteration.`
-								: `Marked task ${number} "${task.title}" done${recorded ? ' and recorded the completion log entry' : ''}. Continue with the next open task.${armedNote}`
+							? state.cycleOn === 'task' || state.cycleQueued || state.stopRequested || !openWorkTaskCount(backlog, scope)
+								? `Marked task ${number} "${task.title}" done${recorded ? ' and recorded the completion log entry' : ''}. Commit the verified change locally if needed, then stop working.`
+								: `Marked task ${number} "${task.title}" done${recorded ? ' and recorded the completion log entry' : ''}. Commit locally if needed. Continue with the next open task.${armedNote}`
 							: `Marked task ${number} "${task.title}" done in ${todoPath}${recorded ? ' and recorded the completion log entry' : ''}.${armedNote}`;
 						break;
 					}
 					case 'checkpoint': {
 						if (!state?.enabled) throw new Error('checkpoint requires an active Ralph loop (start one with /ralph start).');
-						if (!params.task || !params.note) throw new Error('checkpoint requires the task number and a note.');
+						if (!params.task || !params.note?.trim()) throw new Error('checkpoint requires the task number and a note.');
+						const target = backlog.findTaskByNumber(params.task, scope);
+						if (state.cycleQueued && state.activeTaskId && (target?.id !== state.activeTaskId || !activeTask(state, backlog))) {
+							throw new Error('The active task changed. Check the current task before checkpointing.');
+						}
 						const task = backlog.setCheckpoint(params.task, params.note.trim(), state.iteration, scope);
 						mutated = true;
 						const number = backlog.taskNumbers(scope).get(task.id) ?? task.id;
-						// In the auto loop a checkpoint records in-task progress
-						// without ending the iteration (the loop cycles at the
-						// context budget); in the task/goal loop it ends the
-						// iteration.
 						const base =
-							state.mode === 'auto'
+							(state.mode === 'auto' || state.checkpointHandoff) && !state.cycleQueued
 								? `Checkpoint recorded for task ${number} (iteration ${state.iteration}). Continue working.`
 								: `Checkpoint recorded for task ${number} (iteration ${state.iteration}). Stop working now; a fresh iteration will continue from it.`;
 						const cap = state.checkpointCapChars;
@@ -2958,6 +3001,14 @@ export default function (pi: ExtensionAPI) {
 					// Live status: the footer's task count must not wait for the
 					// settle to reflect mutations made mid-turn.
 					await commitBacklog(todoPath, backlog, ctx, scope);
+					if (state?.enabled && state.todoPath === todoPath) {
+						const selected = params.action === 'checkpoint' && params.task
+							? backlog.findTaskByNumber(params.task, scope)
+							: params.action === 'move' ? undefined : activeTask(state, backlog);
+						if (state.activeTaskId !== selected?.id || state.activeTaskTitle !== selected?.title) {
+							persistState({ ...state, activeTaskId: selected?.id, activeTaskTitle: selected?.title });
+						}
+					}
 				}
 				return {
 					content: [{ type: 'text', text: output }],
@@ -3022,11 +3073,11 @@ export default function (pi: ExtensionAPI) {
 						if (state.mode !== 'goal') {
 							throw new Error('checkpoint requires an active goal loop (start one with /ralph start --goal).');
 						}
-						if (!params.note) throw new Error('checkpoint requires a note.');
+						if (!params.note?.trim()) throw new Error('checkpoint requires a note.');
 						if (!goal) throw new Error(`no goal in ${todoPath}`);
 						backlog.setGoalCheckpoint(params.note.trim(), state.iteration);
 						mutated = true;
-						const base = `Checkpoint recorded for the goal (iteration ${state.iteration}). Stop working now; a fresh iteration will continue from it.`;
+						const base = `Checkpoint recorded for the goal (iteration ${state.iteration}). ${state.cycleQueued ? 'Stop after recording.' : 'Continue working.'}`;
 						const cap = state.checkpointCapChars;
 						output =
 							cap > 0 && params.note.trim().length > cap
@@ -3132,6 +3183,11 @@ export default function (pi: ExtensionAPI) {
 			baseline: snapshotBaselineFrom(current, countCategory(state)),
 			baselineTime: Date.now(),
 			iteration: state.iteration + 1,
+			nudgedIds: undefined,
+			continuationPending: false,
+			handoffRetried: false,
+			activeTaskId: activeTask(state, current)?.id,
+			worktreeNote: activeTask(state, current) ? worktreeNote(ctx.cwd) : undefined,
 			taskIteration: taskChanged ? 1 : state.taskIteration + 1,
 			taskNumber: currentTaskNumber(taskCount.current),
 			cycleQueued: false,
@@ -3624,6 +3680,7 @@ export default function (pi: ExtensionAPI) {
 				blockedItem: undefined,
 				mode: goal ? 'goal' : 'tasks',
 				cycleOn: cycleOnFor(goal ? 'goal' : 'tasks', config),
+				checkpointHandoff: true,
 				category
 			};
 			persistState(next);
@@ -4583,6 +4640,27 @@ export default function (pi: ExtensionAPI) {
 					sendRecordingPrompt(ctx);
 					return;
 				}
+				if (state.checkpointHandoff && !state.stopRequested) {
+					try {
+						const saved = Backlog.open(state.todoPath);
+						const task = activeTask(state, saved);
+						const goal = state.mode === 'goal' && !goalPhaseChanged(state.baseline, saved, state.category)
+							&& baselineGoalPhase(state) !== 'execution' ? saved.goal() : undefined;
+						const target = task ?? goal;
+						if (target && (!target.checkpoint?.trim() || target.checkpointIteration !== state.iteration)) {
+							if (!state.handoffRetried) {
+								persistState({ ...state, handoffRetried: true });
+								sendRecordingPrompt(ctx);
+								return;
+							}
+							pauseLoop(ctx, 'Ralph paused: no current checkpoint saved. Resume to retry without cutting context.');
+							return;
+						}
+					} catch (error) {
+						pauseLoop(ctx, `Cannot verify Ralph checkpoint; context retained: ${error}`);
+						return;
+					}
+				}
 				if (state.stopRequested) {
 					stopLoop(ctx, 'Ralph loop stopped after recording progress');
 				} else if (state.reloadRequested) {
@@ -4674,66 +4752,35 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 
-			// Cycle per the loop's current policy (updated live from config).
-			// Under "task", completing an item is a hard context boundary: it must
-			// win over the proactive threshold check below, because each cycle
-			// inserts a marker that removes preceding turns from model context,
-		// while context-limit first records the finish-up. Under "budget",
-		// completions are progress, not a boundary (the nudge below keeps the
-		// loop moving).
-			if (state.cycleOn === 'task' && hasCompletedTodoItem(state.baseline, current, countCategory(state))) {
-				if (state.iteration >= state.maxIterations) {
-					stopLoop(ctx, `Ralph loop stopped after completing iteration ${state.iteration}/${state.maxIterations}`);
+			const scope = countCategory(state);
+			const consumed = new Set([...(state.baseline.doneIds ?? []), ...(state.nudgedIds ?? [])]);
+			const fresh = current.listTasks(scope).filter(t => t.done && !consumed.has(t.id)).map(t => t.id);
+			const action = cycleAction({
+				policy: state.cycleOn,
+				completed: hasCompletedTodoItem(state.baseline, current, scope),
+				planGrew: state.mode === 'goal' && planGrew(state.baseline, current, scope),
+				phaseChanged: state.mode === 'goal' && goalPhaseChanged(state.baseline, current, scope),
+				overBudget: (contextUsageFraction(ctx) ?? 0) >= state.contextThreshold,
+				openWork: openWorkTaskCount(current, scope) > 0,
+				freshCompletion: fresh.length > 0 && (!lastAssistantStopReason || lastAssistantStopReason === 'stop'),
+				stopping: state.stopRequested
+			});
+			if (action === 'continue') {
+				// Consume the credit before dispatch, including on reload or duplicate settle.
+				persistState({ ...state, nudgedIds: [...(state.nudgedIds ?? []), ...fresh], continuationPending: true });
+				pi.sendUserMessage(`${automatedPrefix()}${renderPrompt('continue-loop', {})}`, { deliverAs: 'followUp' });
+				return;
+			}
+			if (action) {
+				queueCycle(ctx, action, { currentBacklog: current });
+				return;
+			}
+			if (state.continuationPending) {
+				persistState({ ...state, continuationPending: false });
+				if (!runSawWorkToolCall && !hadHumanInput && lastAssistantStopReason === 'stop') {
+					pauseLoop(ctx, 'Ralph paused: continuation made no progress. ' + nextTaskPreview(current, state.mode === 'auto', scope));
 					return;
 				}
-				queueCycle(ctx, 'completed-task', { currentBacklog: current });
-				return;
-			}
-
-			// Goal mode: under "task" a grown plan (new open tasks, no
-			// completions) is a progress boundary that cycles with a checkpoint-only
-			// recording turn; under "budget" the model keeps working on the new
-			// tasks in the same iteration, and only a phase change (planning →
-			// execution → re-evaluation) cycles — without it a finished plan with
-			// context headroom would never reach the re-evaluation prompt and the
-			// loop would stall.
-			if (state.mode === 'goal' && state.cycleOn === 'task' && planGrew(state.baseline, current, state.category)) {
-				if (state.iteration >= state.maxIterations) {
-					stopLoop(ctx, `Ralph loop stopped after completing iteration ${state.iteration}/${state.maxIterations}`);
-					return;
-				}
-				queueCycle(ctx, 'plan-updated');
-				return;
-			}
-			if (state.mode === 'goal' && state.cycleOn === 'budget' && goalPhaseChanged(state.baseline, current, state.category)) {
-				if (state.iteration >= state.maxIterations) {
-					stopLoop(ctx, `Ralph loop stopped after completing iteration ${state.iteration}/${state.maxIterations}`);
-					return;
-				}
-				queueCycle(ctx, 'phase-changed');
-				return;
-			}
-
-			// Start the checkpoint only after the current run has settled. Completed
-			// items take the clean cutoff above; unfinished work gets a durable TODO
-			// checkpoint followed by a fresh model context.
-			const contextFraction = contextUsageFraction(ctx);
-			if (contextFraction !== undefined && contextFraction >= state.contextThreshold) {
-				queueCycle(ctx, 'context-limit');
-				return;
-			}
-
-			// A budget-cycling loop must not idle after a completion — start the
-			// next open work task instead of waiting for the user to type
-			// "continue" (wins over the iteration-ended cycle below: the same
-			// context continues instead of paying for a fresh one).
-			if (
-				state.cycleOn === 'budget' &&
-				hasCompletedTodoItem(state.baseline, current, countCategory(state)) &&
-				openWorkTaskCount(current, countCategory(state)) > 0
-			) {
-					pi.sendUserMessage(`${automatedPrefix()}${renderPrompt('continue-loop', {})}`, { deliverAs: 'followUp' });
-				return;
 			}
 
 			// Some models resume naturally after answering a human question;

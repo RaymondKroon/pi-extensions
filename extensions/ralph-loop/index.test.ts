@@ -495,6 +495,73 @@ async function startLoop(fake: ReturnType<typeof createFakePi>, fakeCtx: FakeCtx
 	await ralph!.handler('start', fakeCtx.ctx);
 }
 
+async function freshLoop(content = RALPH_V1, goal = false) {
+	await rm(join(dir, '.pi', 'ralph-loop.json'));
+	await writeFile(autoFile(), content);
+	const fake = createFakePi();
+	const ui = createFakeCtx(dir);
+	extension(fake.pi as never);
+	await fake.fire('session_start', ui.ctx, { reason: 'startup' });
+	await fake.commands.get('ralph')!.handler(goal ? 'start --goal' : 'start', ui.ctx);
+	const call = async (params: Record<string, unknown>, name = 'ralph_todo') => {
+		const tool = fake.tools.get(name) as { execute: (...args: unknown[]) => Promise<{content: {text: string}[]}> };
+		return (await tool.execute('id', params, undefined, undefined, ui.ctx)).content[0]!.text;
+	};
+	const settle = async () => {
+		await fake.fire('message_end', ui.ctx, { message: { role: 'assistant', stopReason: 'stop' } });
+		await fake.fire('agent_settled', ui.ctx);
+		await flush();
+	};
+	const state = () => fake.entries.filter(e => e.customType === 'ralph-loop-state').at(-1)?.data;
+	return { fake, ui, call, settle, state };
+}
+
+describe('budget cycling and handoff', () => {
+	test('a completion grants a single continuation, not a spin on the iteration baseline', async () => {
+		const { fake, call, settle, state, ui } = await freshLoop();
+		expect(state()).toMatchObject({cycleOn: 'budget'});
+		await call({ action: 'complete', task: '1', note: 'Fixed and tested.' });
+		await settle();
+		await fake.fire('agent_start', ui.ctx);
+		await settle();
+		await settle();
+		expect(fake.userMessages.filter(m => m.text.includes('Continue the loop'))).toHaveLength(1);
+		expect(state()).toMatchObject({paused: true});
+	});
+
+	test('two cuts resume the same reordered task without carrying the whole backlog', async () => {
+		const {fake, call, settle, ui, state} = await freshLoop(RALPH_V1.replace('T 2', 'B 1\n  Must preserve behavior.\n\nT 2'));
+		await call({ action: 'next' });
+		for (const note of ['Found the reproduction', 'Fixed the first case']) {
+			await call({action:'checkpoint', task:'1', note});
+			ui.usagePercent.value = 55;
+			await settle();
+			await settle();
+			const prompt = fake.userMessages.at(-1)!.text;
+			expect(prompt).toContain(note);
+			expect(prompt).toContain('Must preserve behavior.');
+			expect(prompt).not.toContain('Task two');
+			expect(prompt).not.toContain('project skill');
+		}
+		expect(state()).toMatchObject({iteration: 3});
+		const backlog = readBacklog();
+		backlog.moveTask('1', 'down', 1);
+		backlog.save(autoFile());
+		expect(await call({action:'next'})).toContain('Next task: 2 Task one');
+		await call({action:'delete', task:'2'});
+		expect(await call({action:'next'})).toContain('Next task: 1 Task two');
+	});
+
+	test('missing checkpoint gets one retry, then pauses without cutting', async () => {
+		const {fake, call, settle, ui, state} = await freshLoop();
+		await call({action:'next'});
+		ui.usagePercent.value = 55;
+		await settle(); await settle(); await settle();
+		expect(state()).toMatchObject({paused:true, iteration:1});
+		expect(fake.customMessages.some(m => m.message.customType === 'ralph-loop-context-boundary')).toBe(false);
+	});
+});
+
 describe('ralph-loop extension', () => {
 	beforeEach(async () => {
 		await writeFile(autoFile(), RALPH_V1);
@@ -992,7 +1059,7 @@ describe('ralph-loop extension', () => {
 		expect(statusLine(fakeCtx.widgets)).toContain('iteration 1/10');
 		expect(fake.userMessages.at(-1)?.text).toContain('action "add"');
 		// Stale todos are fixed in place: no duplicates accumulate.
-		expect(fake.userMessages.at(-1)?.text).toContain('instead of adding a duplicate');
+		expect(fake.userMessages.at(-1)?.text).toContain('only for genuinely new work');
 
 		// The checkpoint turn settles; the fresh iteration starts from the TODO.
 		await fake.fire('agent_settled', fakeCtx.ctx);
@@ -1077,7 +1144,7 @@ describe('ralph-loop extension', () => {
 				ctx: unknown
 			) => Promise<unknown>;
 		};
-		await tool.execute('t', { action: 'complete', task: '1' }, undefined, undefined, fakeCtx.ctx);
+		await tool.execute('t', { action: 'complete', task: '1', note: 'Verified with bun test.' }, undefined, undefined, fakeCtx.ctx);
 		fakeCtx.usagePercent.value = 10;
 		await fake.fire('agent_settled', fakeCtx.ctx);
 
@@ -1125,7 +1192,7 @@ T 3 - "Task three"
 				ctx: unknown
 			) => Promise<unknown>;
 		};
-		await tool.execute('t', { action: 'complete', task: '2' }, undefined, undefined, fakeCtx.ctx);
+		await tool.execute('t', { action: 'complete', task: '2', note: 'Verified with bun test.' }, undefined, undefined, fakeCtx.ctx);
 		const completedAt = readBacklog().listTasks().find((task) => task.title === 'Task two')!.completedAt!;
 
 		// The model rewrites the file by hand with renumbered ids: task two now
@@ -1734,9 +1801,11 @@ D 3 2026-01-01T00:00:00Z
 		fakeCtx.usagePercent.value = 10;
 		await fake.fire('agent_settled', fakeCtx.ctx);
 		await flush();
-
+		expect(fake.userMessages.at(-1)?.text).toContain('Record the progress');
+		await fake.fire('agent_settled', fakeCtx.ctx);
+		await flush();
 		expect(statusLine(fakeCtx.widgets)).toContain('Ralph: off');
-		expect(fakeCtx.notifications.some((n) => n.message.includes('completing iteration 1/1'))).toBe(true);
+		expect(fakeCtx.notifications.some(n => n.message.includes('maximum of 1'))).toBe(true);
 	});
 
 	test('status bar is populated after every transition', async () => {
@@ -2576,7 +2645,7 @@ describe('ralph-loop extension (SQLite-backed ralph format)', () => {
 			) => Promise<unknown>;
 		};
 		for (const task of ['1', '2']) {
-			await tool.execute('t', { action: 'complete', task }, undefined, undefined, fakeCtx.ctx);
+			await tool.execute('t', { action: 'complete', task, note: 'Verified with bun test.' }, undefined, undefined, fakeCtx.ctx);
 			fakeCtx.usagePercent.value = 10;
 			if (task === '2') {
 				// As soon as the last task completes the counter says done
@@ -2666,7 +2735,7 @@ describe('ralph-loop extension (SQLite-backed ralph format)', () => {
 		expect(one.content[0]!.text).not.toContain('Remove starter/demo surfaces.');
 		await expect(run({ action: 'list', task: 'NOPE' })).rejects.toThrow(/no task NOPE \(tasks: 1, 2, 3\)/);
 
-		const done = await run({ action: 'complete', task: '1' });
+		const done = await run({ action: 'complete', task: '1', note: 'Verified with bun test.' });
 		expect(done.content[0]!.text).toContain('Marked task 1 "Establish a clean local developer contract." done');
 		expect(file().listTasks()[0]?.done).toBe(true);
 
@@ -2678,7 +2747,7 @@ describe('ralph-loop extension (SQLite-backed ralph format)', () => {
 
 		const logged = await run({ action: 'log', task: '1', date: '2026-08-11', note: 'Replaced the README. Verified: bun test.' });
 		expect(logged.content[0]!.text).toContain('Completion log entry recorded');
-		expect(file().listLogEntriesForTask(1).map((e) => [e.date, e.note])).toEqual([['2026-08-11', 'Replaced the README. Verified: bun test.']]);
+		expect(file().listLogEntriesForTask(1).slice(1).map((e) => [e.date, e.note])).toEqual([['2026-08-11', 'Replaced the README. Verified: bun test.']]);
 
 		// Creating a list is explicit; add to it after.
 		await run({ action: 'new-list', name: 'auth' });
@@ -2687,7 +2756,7 @@ describe('ralph-loop extension (SQLite-backed ralph format)', () => {
 		expect(file().listTasks().find((t) => t.title === 'Add sign-out.')?.category).toBe('auth');
 
 		// Unknown numbers report the known numbers.
-		await expect(run({ action: 'complete', task: 'NOPE' })).rejects.toThrow(/no task NOPE \(tasks: 1, 2, 3, 4\)/);
+		await expect(run({ action: 'complete', task: 'NOPE', note: 'Verified with bun test.' })).rejects.toThrow(/no task NOPE \(tasks: 1, 2, 3, 4\)/);
 
 	// The file stays a valid ralph backlog after every mutation.
 	expect(file().listTasks()).toHaveLength(4);
@@ -2718,7 +2787,7 @@ describe('ralph-loop extension (SQLite-backed ralph format)', () => {
 		await expect(run({ action: 'complete', task: '2', kind: 'reopen' })).rejects.toThrow(
 			/task 2 is already open; nothing to reopen\./
 		);
-		await run({ action: 'complete', task: '1' });
+		await run({ action: 'complete', task: '1', note: 'Verified with bun test.' });
 		expect(file().listTasks()[0]?.done).toBe(true);
 
 		// ...and flips it back to open, clearing the completion timestamp and
@@ -2735,9 +2804,9 @@ describe('ralph-loop extension (SQLite-backed ralph format)', () => {
 		expect(task.done).toBe(false);
 		expect(task.completedAt).toBeNull();
 		const entries = file().listLogEntriesForTask(task.id);
-		expect(entries).toHaveLength(1);
-		expect(entries[0]!.kind).toBe('reopen');
-		expect(entries[0]!.note).toBe('Test failed on Node 22; redoing.');
+		expect(entries).toHaveLength(2);
+		expect(entries[1]!.kind).toBe('reopen');
+		expect(entries[1]!.note).toBe('Test failed on Node 22; redoing.');
 
 		// Unknown numbers report the known numbers.
 		await expect(run({ action: 'complete', task: 'NOPE', kind: 'reopen' })).rejects.toThrow(
@@ -2813,10 +2882,8 @@ describe('ralph-loop extension (SQLite-backed ralph format)', () => {
 		const detail = await run({ action: 'list', task: '1' });
 		expect(detail.content[0]!.text).toContain('Replaced the README. Verified: bun test.');
 
-		// complete without a note: no entry is recorded, and the result says nothing about one.
-		const plain = await run({ action: 'complete', task: '2' });
-		expect(plain.content[0]!.text).toContain('Marked task 2 "Remove starter/demo surfaces." done');
-		expect(plain.content[0]!.text).not.toContain('recorded the completion log entry');
+		await expect(run({ action: 'complete', task: '2' })).rejects.toThrow('completion note');
+		expect(file().listTasks()[1]?.done).toBe(false);
 	});
 
 	test('ralph_todo manages the session ralph file from chat without an active loop', async () => {
@@ -3095,7 +3162,7 @@ describe('ralph-loop extension (SQLite-backed ralph format)', () => {
 				ctx: unknown
 			) => Promise<unknown>;
 		};
-		await tool.execute('t', { action: 'complete', task: '1' }, undefined, undefined, fakeCtx.ctx);
+		await tool.execute('t', { action: 'complete', task: '1', note: 'Verified with bun test.' }, undefined, undefined, fakeCtx.ctx);
 
 		fake.userMessages.length = 0;
 		await fake.fire('agent_settled', fakeCtx.ctx, {});
@@ -3960,8 +4027,9 @@ T 1 - "Port the routes."
 		expect(fake.userMessages).toHaveLength(2);
 		expect(statusLine(fakeCtx.widgets)).toContain('checkpointing');
 		expect(fake.entries.filter((entry) => entry.customType === 'ralph-loop-state').at(-1)!.data).toMatchObject({ mode: 'goal', iteration: 1 });
-		expect(prompt).toContain('Checkpoint the current task');
-		// No tool is named: the model picks ralph_goal / ralph_todo itself.
+		expect(prompt).toContain('ralph_goal checkpoint');
+		const goal = fake.tools.get('ralph_goal') as { execute: (...args: unknown[]) => Promise<unknown> };
+		await goal.execute('g', { action: 'checkpoint', note: 'Next: finish planning.' }, undefined, undefined, fakeCtx.ctx);
 		expect(prompt).not.toContain('ralph_todo');
 
 		// Settling the checkpoint advances to a fresh goal iteration.
@@ -3980,7 +4048,7 @@ T 1 - "Port the routes."
 
 		const prompt = fake.userMessages.at(-1)!.text;
 		expect(prompt).toContain('Finish up now');
-		expect(prompt).toContain('ralph_todo (action "complete"');
+		expect(prompt).toContain('ralph_todo (action "checkpoint"');
 		expect(prompt).not.toContain('ralph_goal');
 	});
 
@@ -4357,6 +4425,7 @@ GE "All routes render."
 		expect(stateEntry()).toMatchObject({ cycleQueued: true, cycleCheckpointing: true });
 
 		// The recording turn settles into the fresh iteration from the cut.
+		await run({ action: 'checkpoint', note: 'Still need verification.' });
 		fakeCtx.usagePercent.value = 10;
 		await fake.fire('message_end', fakeCtx.ctx, { message: { role: 'assistant', stopReason: 'stop' } });
 		await fake.fire('agent_settled', fakeCtx.ctx);
@@ -6116,7 +6185,7 @@ GB
 
 		const prompt = fake.userMessages[0]!.text;
 		expect(prompt).toContain('Run the Ralph auto loop');
-		expect(prompt).toContain('Read the backlog.');
+		expect(prompt).toContain('Work across all lists.');
 		expect(prompt).toContain('General');
 		// The auto prompt instructs the model to use the decision tool.
 		expect(prompt).toContain('ralph_request_decision');
@@ -6244,23 +6313,19 @@ GB
 		fakeCtx.usagePercent.value = 55;
 		await fake.fire('agent_settled', fakeCtx.ctx);
 		let finish = fake.userMessages.at(-1)!.text;
-		expect(finish).toContain('OK to leave the code in a bad state');
-		// The handoff records durable findings in the project documentation,
-		// only when there is something durable.
-		expect(finish).toContain('record it in the project documentation');
-		expect(finish).toContain('If there is nothing durable, write nothing');
+		expect(finish).toContain('Leave unfinished tasks open');
+		expect(finish).not.toContain('project documentation');
 		// The auto loop has no goal layer.
 		expect(finish).not.toContain('ralph_goal');
 
-		// The fresh iteration 2 prompt points at the project documentation for
-		// earlier findings (the Findings-todo ritual is gone).
+		// Fresh prompts do not require project documentation for checkpoint handoffs.
 		await fake.fire('agent_settled', fakeCtx.ctx);
 		await flush();
 		fakeCtx.usagePercent.value = 10;
 		await fake.fire('message_update', fakeCtx.ctx);
 		const fresh = fake.userMessages.at(-1)!.text;
 		expect(fresh).not.toContain('ralph_goal');
-		expect(fresh).toContain('durable findings in the project documentation');
+		expect(fresh).not.toContain('project documentation');
 		expect(fresh).not.toContain('Findings: ');
 		// The auto iteration commits every completed task locally (never pushes).
 		expect(fresh).toContain('Commit the completed task locally');
@@ -6272,7 +6337,7 @@ GB
 		await fake.fire('agent_settled', fakeCtx.ctx);
 		finish = fake.userMessages.at(-1)!.text;
 		expect(finish).not.toContain('ralph_goal');
-		expect(finish).toContain('OK to leave the code in a bad state');
+		expect(finish).toContain('Leave unfinished tasks open');
 	});
 
 	test('auto mode finish-up todos are picked up by the fresh iteration', async () => {
@@ -6344,7 +6409,7 @@ GB
 		await fake.fire('agent_settled', fakeCtx.ctx);
 		const finish = fake.userMessages.at(-1)!.text;
 		expect(finish).toContain('action "checkpoint"');
-		expect(finish).toContain('the checkpoint note and each new entry include');
+		expect(finish).toContain('exact next step');
 		expect(finish).not.toContain('so its body is self-contained');
 
 		// The fresh iteration's context note points at the checkpoint.
@@ -6353,7 +6418,7 @@ GB
 		fakeCtx.usagePercent.value = 10;
 		await fake.fire('message_update', fakeCtx.ctx);
 		const fresh = fake.userMessages.at(-1)!.text;
-		expect(fresh).toContain("the in-progress task's checkpoint carries where the previous iteration left off");
+		expect(fresh).toContain("Resume from saved progress.");
 	});
 
 	test('restored auto loop without the checkpoint handoff keeps the body-rewrite finish-up', async () => {
@@ -7304,7 +7369,7 @@ M list "Plan"
 		await tool.execute('t', { action: 'add', title: 'Small step' }, undefined, undefined, fakeCtx.ctx);
 		const done = await tool.execute('t', { action: 'complete', task: '1', note: 'done' }, undefined, undefined, fakeCtx.ctx);
 		// Task policy: the completion ends the iteration.
-		expect(done.content[0]!.text).toContain('Stop working now');
+		expect(done.content[0]!.text).toContain('then stop working');
 
 		fakeCtx.usagePercent.value = 10;
 		await fake.fire('agent_settled', fakeCtx.ctx);
@@ -7688,7 +7753,7 @@ T 1 - "Roll out the flat configuration to every language"
 		// same context instead of cycling.
 		await fake.fire('tool_execution_end', fakeCtx.ctx, { toolName: 'bash', isError: false, result: { content: [{ type: 'text', text: 'ok' }] } });
 		const todo = autoTool(fake);
-		await todo.execute('t', { action: 'complete', task: '1' }, undefined, undefined, fakeCtx.ctx);
+		await todo.execute('t', { action: 'complete', task: '1', note: 'Verified with bun test.' }, undefined, undefined, fakeCtx.ctx);
 		await fake.fire('message_end', fakeCtx.ctx, { message: { role: 'assistant', stopReason: 'stop' } });
 		fakeCtx.usagePercent.value = 10;
 		await fake.fire('agent_settled', fakeCtx.ctx);
