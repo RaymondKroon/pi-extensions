@@ -4432,6 +4432,7 @@ GE "All routes render."
 		ui.customResultQueue.push('edit', 'chat');
 		await propose();
 		expect(ui.customFactories).toHaveLength(2);
+		expect(ui.customOptions[0]).toMatchObject({ overlay: true, overlayOptions: { width: '100%', maxHeight: '100%' } });
 		expect(draftPreview(ui)).toContain('Edited goal');
 		expect(readBacklog().goal()).toBeUndefined();
 		await fake.fire('agent_settled', ui.ctx);

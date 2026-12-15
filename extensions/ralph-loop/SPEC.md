@@ -88,8 +88,9 @@ Ralph decision workflow.
   session's ralph file. While idle or running auto without a saved goal,
   `draft` updates a temporary preview for chat refinement. `show` reads the
   saved goal or, absent one, the full draft. `propose` and `/ralph draft`
-  offer editing and explicit confirmation. In the terminal, a scrollable
-  Markdown review keeps actions visible at any scroll position. Y confirms,
+  offer editing and explicit confirmation. In the terminal, a full-screen
+  themed background hides the transcript behind a centered, scrollable
+  Markdown review. Actions stay visible at any scroll position. Y confirms,
   E edits and returns to review, N/Esc keeps the draft for chat. Enter
   alone never starts a goal. RPC uses the native editor and confirmation.
   Esc in the editor keeps the previous draft; declining confirmation keeps

@@ -158,7 +158,7 @@ supply the full objective and acceptance criteria:
 {"action":"propose","body":"Support mobile checkout.\n\n## Acceptance criteria\n\n- At 390px the total and Pay button are visible together."}
 ```
 
-In the terminal, the user reviews a formatted draft with pinned actions.
+In the terminal, a full-screen review hides the chat and keeps the actions visible.
 Use **↑/↓**, **PgUp/PgDn** or **Home/End** to scroll. Fullscreen terminals
 also support the mouse wheel and clickable actions.
 

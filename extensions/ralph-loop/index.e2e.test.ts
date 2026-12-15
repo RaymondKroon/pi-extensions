@@ -766,7 +766,8 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			{ render(width: number): string[]; handleInput(data: string): void }) => {
 			let answer: string | undefined;
 			const component = factory({ terminal: { rows: 24 }, requestRender() {} },
-				{ fg: (_: string, text: string) => text, bold: (text: string) => text }, undefined, value => { answer = value; });
+				{ fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, getBgAnsi: () => '', bold: (text: string) => text },
+				undefined, value => { answer = value; });
 			dialogs.push(stripVTControlCharacters(component.render(84).join('\n')));
 			component.handleInput(keys.shift() ?? '\x1b');
 			return answer;

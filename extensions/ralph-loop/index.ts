@@ -3198,9 +3198,9 @@ export default function (pi: ExtensionAPI) {
 			if (ctx.mode === 'tui') {
 				const choice = await ctx.ui.custom<ReviewChoice>((tui, theme, keybindings, done) => createGoalReview({
 					title, summary, tasks, goal: edited, theme, keybindings, done,
-					height: () => Math.min(36, Math.max(1, tui.terminal.rows - 2)),
+					height: () => tui.terminal.rows,
 					requestRender: () => tui.requestRender()
-				}), { overlay: true, overlayOptions: { width: '94%', maxHeight: '100%' } });
+				}), { overlay: true, overlayOptions: { width: '100%', maxHeight: '100%' } });
 				checkSession();
 				if (choice !== 'edit') {
 					accepted = choice === 'start';

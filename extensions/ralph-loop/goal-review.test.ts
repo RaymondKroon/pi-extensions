@@ -15,15 +15,22 @@ function review(goal = Array.from({ length: 60 }, (_, i) => `- Criterion ${i + 1
 		goal,
 		tasks: ['• [Web] Display totals', '• [API] Retain orders'],
 		height: () => rows,
-		theme: { fg: (_, value) => value, bold: value => value },
+		theme: {
+			fg: (_, value) => value,
+			bold: value => value,
+			bg: (color, value) => color === 'customMessageBg' ? `\x1b[45m${value}\x1b[49m` : value,
+			getBgAnsi: () => '\x1b[45m'
+		},
 		requestRender() {},
 		done: choice => choices.push(choice)
 	});
 	const render = (width = 80, height = rows) => {
 		rows = height;
 		const lines = view.render(width);
-		expect(lines.length).toBeLessThanOrEqual(rows);
-		expect(lines.every(line => visibleWidth(line) <= width)).toBe(true);
+		expect(lines).toHaveLength(rows);
+		expect(lines.every(line => visibleWidth(line) === width)).toBe(true);
+		expect(lines.every(line => line.startsWith('\x1b[45m') && line.endsWith('\x1b[49m'))).toBe(true);
+		expect(lines.some(line => /\x1b\[0m(?!\x1b\[45m)/.test(line))).toBe(false);
 		return lines.map(line => stripVTControlCharacters(line).trimEnd());
 	};
 	return { view, render, choices };
@@ -66,11 +73,26 @@ test('resize clamps the scroll position and retains buttons in a short, narrow t
 
 test('plain labels and Markdown render as distinct sections, not one block', () => {
 	const { render } = review('Objective: Mobile checkout\nAcceptance criteria:\n- **Total** visible\n- Payment works\nConstraints: No new packages');
-	const text = render(72, 32).map(line => line.trim()).join('\n');
+	const text = render(72, 32).map(line => line.replaceAll('│', '').trim()).join('\n');
 	expect(text).toContain('Objective\n\nMobile checkout');
 	expect(text).toContain('Acceptance criteria\n\n- Total visible\n- Payment works');
 	expect(text).toContain('Constraints\n\nNo new packages');
 	expect(text).toContain('Open tasks carried over\n• [Web] Display totals');
+});
+
+test('a short review covers the whole transcript and only the centered controls are clickable', () => {
+	const { render, view, choices } = review('Small goal.');
+	const lines = render(151, 42);
+	expect(lines[0]).toBe('');
+	expect(lines.at(-1)).toBe('');
+	expect(lines.some(line => line.trim().startsWith('╭─'))).toBe(true);
+	expect(lines.some(line => line.trim().startsWith('╰─'))).toBe(true);
+	const y = lines.findIndex(line => line.includes('[Y]'));
+	const click = (x: number) => view.handleMouse({ type: 'click', button: 'left', x, y } as TuiMouseEvent);
+	click(1);
+	expect(choices).toEqual([]);
+	click(lines[y]!.indexOf('[E]'));
+	expect(choices).toEqual(['edit']);
 });
 
 test('only explicit start activates the goal; Esc and No return to chat', () => {
