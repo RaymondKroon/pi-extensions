@@ -87,10 +87,14 @@ Ralph decision workflow.
 - **`ralph_goal` tool** targets the active loop's backlog, else the
   session's ralph file. The tool is available before startup: `show` works
   anywhere and `propose` offers a new goal for user editing and explicit
-  confirmation when there is no loop or goal. Only a confirmed draft may
-  start the goal loop, at settle after checking for aborts or intervening
-  changes. No authorization survives a reload. Other mutations require an
-  active goal loop. Both tools serialize writes per backlog.
+  confirmation when idle or running an auto loop without an existing goal.
+  A switch previews open tasks and keeps the entire session backlog and
+  Auto mode setting. Cancelling or declining leaves auto work running.
+  Only a confirmed draft may start the goal loop, at settle after checking
+  for aborts and intervening loop, backlog or commit policy changes. Never
+  switch a paused, blocked, stopping or cycling loop. No authorization
+  survives a reload. Other mutations require an active goal loop. Both
+  tools serialize writes per backlog.
 - **GUI:** the popup machinery (popup box, form, confirm, input/reason,
   body editor, footer layout) is extracted from `todos-view.ts` into a
   shared view kit. The home/list views and all popups use Pi's

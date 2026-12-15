@@ -141,18 +141,26 @@ ralph file — the active loop's backlog when a loop is running). The goal is
 the user's contract: the model cannot edit an existing goal.
 
 ### propose
-When the user asks for a new goal, call this action alone before starting a
-loop. Supply a nonempty `body` with the objective and acceptance criteria:
+When the user asks for a new goal, call this action alone while idle or
+during an auto loop. Supply a nonempty `body` with the objective and
+acceptance criteria:
 
 ```json
 {"action":"propose","body":"Support mobile checkout.\n- At 390px the total and Pay button are visible together."}
 ```
 
-The interactive editor lets the user revise the draft. A separate confirmation
-saves the edited goal and starts the goal loop after the turn ends. Cancelling,
-declining or aborting does neither. No active loop or existing goal is allowed.
-Existing session tasks are retained. For a noninteractive start use
-`--ralph-goal`. Only the user can approve completion later.
+The user can edit the draft, then confirm or decline it. Confirmation saves
+the edited goal and starts the goal loop when the turn ends. An existing goal
+cannot be replaced. For a noninteractive start use `--ralph-goal`. Only the
+user can approve completion later.
+
+**Switching from auto:** No manual stop is needed. The confirmation shows
+task counts and previews open tasks by list. All lists, completed tasks and
+checkpoints stay in the session backlog. Every open task becomes part of
+the plan. The Auto mode setting stays unchanged. Cancelling or declining
+leaves the auto loop running. An abort, loop transition or backlog change
+invalidates confirmation. Don't propose while paused, waiting for a decision,
+stopping, handing off, or running a task or goal loop.
 
 ### show
 Prints the goal's status, body, evidence, and checkpoint. Works

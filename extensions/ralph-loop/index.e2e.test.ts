@@ -785,6 +785,35 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await sess.waitForIdle();
 	});
 
+	test('an auto-armed real session switches directly to goal execution on confirmation', async () => {
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_todo', { action: 'add', title: 'Render totals' }, 'call_add'),
+			toolCallResponder('ralph_goal', { action: 'propose', body: 'Build a cart' }, 'call_switch'),
+			textResponder('Waiting for more input.')
+		]);
+		const noop = () => {};
+		const dialogs: string[] = [];
+		const sess = await createRalphSession(endpoint.port!, { contextThresholds: {}, autoMode: 'on', cycleOn: 'budget' }, {
+			mode: 'tui',
+			uiContext: {
+				notify: noop, setStatus: noop, setWidget: noop, setHeader: noop,
+				editor: async () => 'Show cart totals on mobile',
+				confirm: async (title: string, text: string) => { dialogs.push(title, text); return true; }
+			}
+		});
+		await sess.prompt('Record the totals task, then propose a goal for the cart.');
+		await waitFor(() => endpoint!.requests.length >= 3, 'goal iteration', 8000);
+		expect(dialogs[0]).toContain('Switch from the auto loop');
+		expect(dialogs[1]).toContain('Render totals');
+		const prompt = lastUserText(endpoint!.requests[2]!.body);
+		expect(prompt).toContain('You are executing the goal');
+		expect(prompt).toContain('Show cart totals on mobile');
+		const backlog = Backlog.open(join(agentDir, 'ralph', 'e2e-session.db'));
+		expect(backlog.goal()?.status).toBe('open');
+		expect(backlog.listTasks().map(task => task.title)).toEqual(['Task one', 'Task two', 'Task three', 'Render totals']);
+		await sess.waitForIdle();
+	}, 15000);
+
 	test(
 		'goal loop: planning -> execution -> re-evaluation -> approved completion stops the loop',
 		{ timeout: 90000 },

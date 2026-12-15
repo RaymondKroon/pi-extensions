@@ -1519,6 +1519,8 @@ function parseCommandArguments(args: string): string[] | undefined {
 }
 
 interface ConfirmedGoal {
+	/** State is replaced on every transition. Only this exact loop may be switched. */
+	source: RalphState | undefined;
 	body: string;
 	todoPath: string;
 	snapshot: string;
@@ -3124,15 +3126,23 @@ export default function (pi: ExtensionAPI) {
 	// across user input; revalidate the reviewed snapshot at the actual start.
 	const proposeGoal = async (ctx: ExtensionContext, body: string | undefined, signal?: AbortSignal) => {
 		if (!body?.trim()) throw new Error('propose requires a non-empty body with the objective and acceptance criteria.');
-		if (state?.enabled || confirmedGoal) throw new Error('A Ralph loop is already active or starting.');
+		const source = state;
+		if (confirmedGoal || (source?.enabled && source.mode !== 'auto')) {
+			throw new Error('A Ralph loop is already active or starting.');
+		}
+		const switching = source?.enabled;
+		if (switching && (source.paused || source.blocked || source.stopRequested || source.cycleQueued || source.rolloverRequested || loopEscapePending)) {
+			throw new Error('Propose a goal when the auto loop is running normally, not paused, blocked, stopping or handing off.');
+		}
 		if (!ctx.hasUI) throw new Error('Goal proposals require interactive review. Use --ralph-goal or /ralph set-goal instead.');
 		signal?.throwIfAborted();
 		const todoPath = autoTodoPath(ctx);
+		if (switching && source.todoPath !== todoPath) throw new Error('The active auto loop belongs to a different session backlog.');
 		let backlog: Backlog;
 		try {
 			backlog = Backlog.open(todoPath, { readOnly: true });
 		} catch (error) {
-			if (!isMissingFileError(error)) throw error;
+			if (switching || !isMissingFileError(error)) throw error;
 			backlog = Backlog.empty();
 		}
 		if (backlog.goal()) throw new Error('This session already has a goal. Only the user can edit it in /ralph.');
@@ -3141,14 +3151,31 @@ export default function (pi: ExtensionAPI) {
 		const edited = (await ctx.ui.editor('Review and edit proposed Ralph goal (Esc cancels)', body.trim()))?.trim();
 		signal?.throwIfAborted();
 		const commitPolicy = config.commitPolicy;
-		const context = counts.total ? `Uses the existing session backlog (${counts.open} open / ${counts.total} tasks). ` : '';
-		const accepted = edited && await ctx.ui.confirm('Save this goal and start Ralph?',
-			`${context}Commit policy: ${commitPolicy}. Completion still requires your approval.\n\n${edited}`);
+		const context = counts.total ? `Keeps all lists (${counts.open} open / ${counts.total} tasks). ` : '';
+		const preview: string[] = [];
+		if (switching && counts.open) {
+			const open = backlog.listTasks().filter(task => !task.done);
+			for (const task of open.slice(0, 8)) {
+				const list = task.category ? `[${task.category}] ` : '';
+				preview.push(truncateToWidth(`• ${list}${task.title}`, 80));
+			}
+			if (open.length > preview.length) preview.push(`… and ${open.length - preview.length} more open tasks`);
+		}
+		const title = switching ? 'Switch from the auto loop to this goal?' : 'Save this goal and start Ralph?';
+		const accepted = edited && await ctx.ui.confirm(title, [
+			`${context}Commit policy: ${commitPolicy}. Completion still requires your approval.`,
+			...preview, '', edited
+		].join('\n'));
 		signal?.throwIfAborted();
-		if (!accepted || !edited) return 'Goal proposal cancelled. No goal saved or loop started.';
-		if (state?.enabled || confirmedGoal || todoPath !== autoTodoPath(ctx)) throw new Error('Ralph session changed during goal review.');
-		confirmedGoal = { body: edited, todoPath, snapshot, commitPolicy };
-		return 'Goal confirmed. Stop here; Ralph will start the goal loop when this turn ends.';
+		if (!accepted || !edited) {
+			// A declined switch must not terminate the auto loop's work turn.
+			return switching
+				? { text: 'Goal proposal cancelled. Continue the auto loop without a goal.', terminate: false }
+				: { text: 'Goal proposal cancelled. No goal saved or loop started.', terminate: true };
+		}
+		if (source !== state || confirmedGoal || todoPath !== autoTodoPath(ctx)) throw new Error('Ralph session changed during goal review.');
+		confirmedGoal = { source, body: edited, todoPath, snapshot, commitPolicy };
+		return { text: 'Goal confirmed. Stop here; Ralph will start the goal loop when this turn ends.', terminate: true };
 	};
 
 	// Read/update the single goal of the ralph-format backlog. The goal is the
@@ -3160,7 +3187,7 @@ export default function (pi: ExtensionAPI) {
 		name: 'ralph_goal',
 		label: 'Ralph goal',
 		description:
-			`Before a loop, propose a new goal only on user request (body: objective and acceptance criteria). Call alone. The user edits and confirms before Ralph starts. Show the user-owned goal, checkpoint, complete or withdraw a claim. Use complete only in an iteration that started in re-evaluation. After the last task, finish recording and stop for automatic review. Submit evidence in a note and optional visual/manual observations. Report known failures as open tasks. Only the user can /ralph approve. See ${REFERENCE_DOC}.`,
+			`When idle or in an auto loop, propose a new goal only on user request (body: objective and acceptance criteria). Call alone. The user edits and confirms before Ralph starts or switches to the goal loop, keeping all lists. Show the user-owned goal, checkpoint, complete or withdraw a claim. Use complete only in an iteration that started in re-evaluation. After the last task, finish recording and stop for automatic review. Submit evidence in a note and optional visual/manual observations. Report known failures as open tasks. Only the user can /ralph approve. See ${REFERENCE_DOC}.`,
 		parameters: Type.Object({
 			action: Type.Union([
 				Type.Literal('propose'),
@@ -3190,8 +3217,8 @@ export default function (pi: ExtensionAPI) {
 		executionMode: 'sequential',
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			if (params.action === 'propose') {
-				const text = await proposeGoal(ctx, params.body, signal);
-				return { content: [{ type: 'text', text }], details: { action: params.action }, terminate: true };
+				const { text, terminate } = await proposeGoal(ctx, params.body, signal);
+				return { content: [{ type: 'text', text }], details: { action: params.action }, terminate };
 			}
 			// Target: the active loop's backlog, else the session's ralph file.
 			const todoPath = state?.enabled ? state.todoPath : autoTodoPath(ctx);
@@ -3745,7 +3772,13 @@ export default function (pi: ExtensionAPI) {
 	// Shared by /ralph start and the GUI (the backlog view's s key): the same
 	// validation (idle, known category, open tasks) and the same state setup.
 	const startLoop = async (ctx: ExtensionContext, files: RalphStartFiles, proposal?: ConfirmedGoal): Promise<void> => {
-		if (state?.enabled) {
+		// Recheck under the backlog lock. Replace the auto loop directly only
+		// after validation and save, so a failed switch never stops it.
+		if (proposal && proposal.source !== state) {
+			ctx.ui.notify('Ralph loop changed during review. Propose the goal again.', 'warning');
+			return;
+		}
+		if (state?.enabled && !(proposal && files.goal && state.mode === 'auto')) {
 			ctx.ui.notify('Ralph loop is already active — /ralph stop to end it first', 'info');
 			return;
 		}
@@ -4666,13 +4699,17 @@ export default function (pi: ExtensionAPI) {
 		// next LLM request).
 		const userAborted =
 			lastAssistantStopReason === 'aborted' || runAbortedByUser || !runSawAssistantMessage || runSignal?.aborted === true;
-		if (!state?.enabled) {
-			if (proposal) {
-				if (!('aborted' in _event && _event.aborted) && !userAborted && lastAssistantStopReason !== 'error' && lastAssistantStopReason !== 'length') {
-					await withBacklogLock(proposal.todoPath, () => startLoop(ctx, { goal: true }, proposal));
-				}
-				return;
+		// A confirmed switch takes precedence over auto continuations, but
+		// never over a stop, pause or handoff that changed the reviewed state.
+		if (proposal && state === proposal.source && !loopEscapePending && !userAborted &&
+			lastAssistantStopReason !== 'error' && lastAssistantStopReason !== 'length') {
+			if (!('aborted' in _event && _event.aborted)) {
+				await withBacklogLock(proposal.todoPath, () => startLoop(ctx, { goal: true }, proposal));
 			}
+			return;
+		}
+		if (!state?.enabled) {
+			if (proposal) return;
 			// Auto mode intercepts a plain session at its context budget: arm
 			// the auto loop and run the finish-up (todo recording) cycle.
 			// An aborted run never arms — the user just tried to end the turn.

@@ -4333,6 +4333,98 @@ GE "All routes render."
 		await expect(propose()).rejects.toThrow('already active');
 	});
 
+	async function autoProposalSession() {
+		const session = await proposalSession();
+		const { fake, ui } = session;
+		const command = (args: string) => fake.commands.get('ralph')!.handler(args, ui.ctx);
+		await command('auto on');
+		await writeFile(autoFile(), '# ralph v2\n\nM list "Web"\nM list "API"\n\nT 1 Web "Build cart"\nD 1\nT 2 API "Persist cart"\nT 3 Web "Render totals"\n');
+		await command('start');
+		expect(statusLine(ui.widgets)).toContain('Ralph (auto): on');
+		Object.assign(ui.ctx, { hasUI: true });
+		Object.assign(ui.ctx.ui, { editor: async () => 'Edited goal', confirm: async () => true });
+		return { ...session, command };
+	}
+
+	test('an approved auto switch keeps every list and starts only the edited goal at settle', async () => {
+		const { fake, ui, propose, command } = await autoProposalSession();
+		const tasks = readBacklog().listTasks();
+		Object.assign(ui.ctx.ui, {
+			confirm: async (title: string, message: string) => {
+				expect(title).toContain('Switch from the auto loop');
+				expect(message).toContain('Edited goal');
+				expect(message).toContain('2 open / 3 tasks');
+				expect(message).toContain('[API] Persist cart');
+				expect(message).toContain('[Web] Render totals');
+				expect(message).not.toContain('Build cart');
+				return true;
+			}
+		});
+		expect((await propose()).terminate).toBe(true);
+		expect(statusLine(ui.widgets)).toContain('Ralph (auto): on');
+		expect(readBacklog().goal()).toBeUndefined();
+		await fake.fire('agent_settled', ui.ctx);
+		expect(fake.userMessages).toHaveLength(2);
+		expect(fake.userMessages.at(-1)?.text).toContain('You are executing the goal');
+		expect(fake.userMessages.at(-1)?.text).toContain('Edited goal');
+		expect(statusLine(ui.widgets)).toContain('Ralph (goal): on');
+		expect(readBacklog().goal()).toMatchObject({ status: 'open', body: 'Edited goal' });
+		expect(readBacklog().listTasks()).toEqual(tasks);
+		await command('stop');
+		expect(statusLine(ui.widgets)).toContain('Ralph: auto');
+	});
+
+	test('cancelling the draft or declining the switch keeps the auto turn running', async () => {
+		const { fake, ui, propose } = await autoProposalSession();
+		const before = readBacklog().render();
+		for (const edited of [undefined, 'Edited goal']) {
+			Object.assign(ui.ctx.ui, { editor: async () => edited, confirm: async () => false });
+			const result = await propose();
+			expect(result.terminate).toBe(false);
+			expect(result.content[0].text).toContain('cancelled');
+			await fake.fire('agent_settled', ui.ctx);
+			expect(readBacklog().render()).toBe(before);
+			expect(statusLine(ui.widgets)).toContain('Ralph (auto): on');
+			expect(fake.userMessages).toHaveLength(1);
+		}
+	});
+
+	test('a stale task preview cannot authorize a switch or stop the auto loop', async () => {
+		const { fake, ui, propose } = await autoProposalSession();
+		await propose();
+		const changed = readBacklog();
+		changed.addTask({ category: 'Web', title: 'New requirement' });
+		changed.save(autoFile());
+		await fake.fire('agent_settled', ui.ctx);
+		expect(ui.notifications.at(-1)?.message).toContain('changed during review');
+		expect(readBacklog().render()).toBe(changed.render());
+		expect(statusLine(ui.widgets)).toContain('Ralph (auto): on');
+		expect(fake.userMessages).toHaveLength(1);
+	});
+
+	test('an aborted switch or a stop followed by restart consumes the confirmation', async () => {
+		const { fake, ui, propose, command } = await autoProposalSession();
+		await propose();
+		await fake.fire('agent_settled', ui.ctx, { aborted: true });
+		await fake.fire('agent_settled', ui.ctx);
+		expect(readBacklog().goal()).toBeUndefined();
+		await propose();
+		await command('stop');
+		await command('start');
+		await fake.fire('agent_settled', ui.ctx);
+		expect(readBacklog().goal()).toBeUndefined();
+		expect(statusLine(ui.widgets)).toContain('Ralph (auto): on');
+	});
+
+	test('a pending auto handoff takes precedence over a goal proposal', async () => {
+		const { fake, ui, propose } = await autoProposalSession();
+		ui.usagePercent.value = 75;
+		await fake.fire('message_update', ui.ctx);
+		await expect(propose()).rejects.toThrow('handing off');
+		expect(readBacklog().goal()).toBeUndefined();
+		expect(statusLine(ui.widgets)).toContain('finishing');
+	});
+
 	test('noninteractive, blank, cancelled and declined proposals do not write or start', async () => {
 		const { fake, ui, propose } = await proposalSession();
 		await expect(propose()).rejects.toThrow('interactive');
