@@ -3813,7 +3813,7 @@ describe('ralph-loop extension (operator commands)', () => {
 		expect(statusLine(fakeCtx.widgets)).toContain('Ralph: auto');
 		expect(fake.activeTools).toContain('ralph_todo');
 		expect(fake.activeTools).toContain('ralph_cycle');
-		expect(fake.activeTools).not.toContain('ralph_goal');
+		expect(fake.activeTools).toContain('ralph_goal');
 		expect(fake.userMessages).toHaveLength(0);
 		await run('status');
 		expect(fakeCtx.notifications.at(-1)?.message).toContain('auto mode: on');
@@ -4309,6 +4309,67 @@ GE "All routes render."
 		await fake.commands.get('ralph')!.handler(`start${mode === 'goal' ? ' --goal' : ''}`, fakeCtx.ctx);
 		return { fake, fakeCtx, run: (params: Record<string, unknown>) => goalTool(fake).execute('t', params, undefined, undefined, fakeCtx.ctx) };
 	}
+
+	async function proposalSession() {
+		const fake = createFakePi();
+		extension(fake.pi as never);
+		const ui = createFakeCtx(dir);
+		await fake.fire('session_start', ui.ctx, { reason: 'startup' });
+		const propose = (body = 'Draft') => goalTool(fake).execute('g', { action: 'propose', body }, undefined, undefined, ui.ctx);
+		return { fake, ui, propose };
+	}
+
+	test('proposal uses the edited text and starts only after confirmation and settle', async () => {
+		const { fake, ui, propose } = await proposalSession();
+		const final = 'Ship menu\n- Fits on mobile';
+		Object.assign(ui.ctx, { hasUI: true });
+		Object.assign(ui.ctx.ui, {
+			editor: async (_: string, value: string) => { expect(value).toBe('Draft'); return final; },
+			confirm: async (_: string, message: string) => { expect(message).toContain(final); return true; }
+		});
+		expect((await propose()).terminate).toBe(true);
+		expect(existsSync(autoFile())).toBe(false);
+		expect(fake.userMessages).toHaveLength(0);
+		await fake.fire('agent_settled', ui.ctx);
+		expect(readBacklog().goal()).toMatchObject({ status: 'open', body: final });
+		expect(fake.userMessages).toHaveLength(1);
+		expect(fake.userMessages[0].text).toContain('Run the Ralph goal loop');
+		expect(fake.userMessages[0].text).toContain(final);
+		await expect(propose()).rejects.toThrow('already active');
+	});
+
+	test('noninteractive, blank, cancelled and declined proposals do not write or start', async () => {
+		const { fake, ui, propose } = await proposalSession();
+		await expect(propose()).rejects.toThrow('interactive');
+		Object.assign(ui.ctx, { hasUI: true });
+		await expect(propose('  ')).rejects.toThrow('non-empty');
+		let confirms = 0;
+		Object.assign(ui.ctx.ui, { confirm: async () => { confirms++; return false; } });
+		for (const result of [undefined, '  ', 'Edited']) {
+			Object.assign(ui.ctx.ui, { editor: async () => result });
+			expect((await propose()).content[0].text).toContain('cancelled');
+			await fake.fire('agent_settled',ui.ctx);
+		}
+		expect(confirms).toBe(1);
+		expect(existsSync(autoFile())).toBe(false);
+		expect(fake.userMessages).toHaveLength(0);
+	});
+
+	test('an interrupted approval is consumed; a concurrent goal cannot be overwritten', async () => {
+		const { fake, ui, propose } = await proposalSession();
+		Object.assign(ui.ctx, { hasUI:true });
+		Object.assign(ui.ctx.ui, { editor:async () => 'Draft', confirm:async () => true });
+		await propose();
+		await fake.fire('agent_settled',ui.ctx,{aborted:true});
+		await fake.fire('agent_settled',ui.ctx);
+		expect(existsSync(autoFile())).toBe(false);
+		await propose();
+		await writeFile(autoFile(), GOAL_OPEN);
+		await fake.fire('agent_settled',ui.ctx);
+		expect(readBacklog().goal()?.body).toContain('Port the routes.');
+		await expect(propose()).rejects.toThrow('already has a goal');
+		expect(fake.userMessages).toHaveLength(0);
+	});
 
 	test('show works outside a loop on TODO.ralph', async () => {
 		const fake = createFakePi();
@@ -6185,15 +6246,14 @@ describe('ralph-loop extension (lazy tool activation)', () => {
 		await writeFile(autoFile(), RALPH_V1);
 	});
 
-	test('ralph tools are disabled when no loop is active', async () => {
+	test('only the goal tool is available for proposals before a loop starts', async () => {
 		const fake = createFakePi();
 		extension(fake.pi as never);
 		const fakeCtx = createFakeCtx(dir);
 
 		await fake.fire('session_start', fakeCtx.ctx, { reason: 'startup' });
 
-		for (const name of RALPH_TOOLS) expect(fake.activeTools).not.toContain(name);
-		expect(fake.activeTools).toEqual(['read', 'bash', 'edit', 'write']);
+		expect(fake.activeTools).toEqual(['read', 'bash', 'edit', 'write', 'ralph_goal']);
 	});
 
 	test('ralph tools are enabled while the loop runs and stay enabled after stop', async () => {
@@ -6213,7 +6273,7 @@ describe('ralph-loop extension (lazy tool activation)', () => {
 		extension(fake2.pi as never);
 		const fakeCtx2 = createFakeCtx(dir);
 		await fake2.fire('session_start', fakeCtx2.ctx, { reason: 'startup' });
-		for (const name of RALPH_TOOLS) expect(fake2.activeTools).not.toContain(name);
+		expect(fake2.activeTools).toEqual(['read', 'bash', 'edit', 'write', 'ralph_goal']);
 	});
 
 	test('ralph tools carry no prompt metadata (cache-safe deferred loading)', () => {
@@ -6338,12 +6398,12 @@ GB
 		await fake.fire('session_start', fakeCtx.ctx, { reason: 'startup' });
 
 		// The auto tool set (backlog + cycle + decision tools) is in context
-		// before the loop arms; the goal tool stays out.
+		// before the loop arms, alongside the always-available goal tool.
 		expect(fake.activeTools).toContain('ralph_todo');
 		expect(fake.activeTools).toContain('ralph_cycle');
 		expect(fake.activeTools).toContain('ralph_request_decision');
 		expect(fake.activeTools).toContain('ralph_resolve_decision');
-		expect(fake.activeTools).not.toContain('ralph_goal');
+		expect(fake.activeTools).toContain('ralph_goal');
 
 		// Arming the loop at the context budget must not change the tool set —
 		// a changed tool set changes the rendered prompt and invalidates the
@@ -6389,7 +6449,7 @@ GB
 		// additive changes recorded on a tool result).
 		expect(fake.activeTools).toContain('ralph_todo');
 		expect(fake.activeTools).toContain('ralph_cycle');
-		expect(fake.activeTools).not.toContain('ralph_goal');
+		expect(fake.activeTools).toContain('ralph_goal');
 	});
 
 	test('auto mode is off by default: a plain start is the task loop', async () => {
@@ -6427,13 +6487,12 @@ GB
 		const status = statusLine(fakeCtx.widgets);
 		expect(status).toContain('Ralph (auto): on');
 		expect(status).toContain('category: General');
-		// The auto tool set is activated — not the full ralph tool set (the goal
-		// tool stays out; the decision tools are part of the auto tool set).
+		// Goal mutations still require goal mode.
 		expect(fake.activeTools).toContain('ralph_todo');
 		expect(fake.activeTools).toContain('ralph_cycle');
 		expect(fake.activeTools).toContain('ralph_request_decision');
 		expect(fake.activeTools).toContain('ralph_resolve_decision');
-		expect(fake.activeTools).not.toContain('ralph_goal');
+		expect(fake.activeTools).toContain('ralph_goal');
 	});
 
 	test('auto mode start reuses the per-session auto file and continues the same category on restart', async () => {

@@ -36,7 +36,7 @@ repository; the pi core is untouched.
 - `/ralph set-goal <file>`: set the backlog's goal from a file (the file's
   content is the goal; a leading H1 heading marker is stripped). Targets the active loop's backlog or the session's ralph file;
   replaces an open goal, refuses claimed/done goals.
-- A `ralph_goal` tool: `show`, `checkpoint`, `complete`,
+- A `ralph_goal` tool: `propose`, `show`, `checkpoint`, `complete`,
   `withdraw` — separate from `ralph_todo`.
 - User approval gate for goal completion, reusing the existing decision
   workflow (`blockLoop` / `ralph_request_decision` pattern).
@@ -85,10 +85,12 @@ Ralph decision workflow.
   `deleteGoal()`, `claimGoal(evidence)`, `confirmGoal()`,
   `withdrawGoal(note)`, `setGoalCheckpoint(note, iteration)`.
 - **`ralph_goal` tool** targets the active loop's backlog, else the
-  session's ralph file. Mutations require an active goal loop; `show` works
-  anywhere. Both `ralph_todo` and `ralph_goal` share the
-  parse → mutate → render → write discipline; turns are serialized, so no
-  locking is needed.
+  session's ralph file. The tool is available before startup: `show` works
+  anywhere and `propose` offers a new goal for user editing and explicit
+  confirmation when there is no loop or goal. Only a confirmed draft may
+  start the goal loop, at settle after checking for aborts or intervening
+  changes. No authorization survives a reload. Other mutations require an
+  active goal loop. Both tools serialize writes per backlog.
 - **GUI:** the popup machinery (popup box, form, confirm, input/reason,
   body editor, footer layout) is extracted from `todos-view.ts` into a
   shared view kit. The home/list views and all popups use Pi's
@@ -438,7 +440,7 @@ with `reload: true` — reload the pi extensions at that boundary.
 - **Tool: `ralph_cycle { note: string, reload?: boolean }`.** `note` is
   required (why: the stuck pattern being broken, or the runtime change being
   applied); it is carried into the recording prompt and the fresh iteration's
-  prompt. Part of `RALPH_TOOL_NAMES` and of `AUTO_TOOL_NAMES` (pre-activated
+  prompt. Part of `RALPH_TOOL_NAMES` (pre-activated
   at session start in auto mode, so it is callable before a loop is armed —
   activation stays at session start, keeping arming cache-neutral).
 - **Two model-driven uses.** (1) After changing extension/runtime code:

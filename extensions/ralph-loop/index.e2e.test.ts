@@ -757,6 +757,34 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		}
 	);
 
+	test('interactive goal proposal starts from edited text in a real agent session', { timeout: 15000 }, async () => {
+		const edited = 'Render the shopping cart on mobile';
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_goal', { action: 'propose', body: 'Build a cart' }, 'call_propose'),
+			textResponder('Stopping before planning.')
+		]);
+		const noop = () => {};
+		const dialogs: string[] = [];
+		const sess = await createRalphSession(endpoint.port, { contextThresholds: {}, commitPolicy: 'manual' }, {
+			mode: 'tui',
+			uiContext: {
+				notify: noop, setStatus: noop, setWidget: noop, setHeader: noop,
+				editor: async (_title: string, value: string) => { dialogs.push(value); return edited; },
+				confirm: async (_title: string, value: string) => { dialogs.push(value); return true; }
+			}
+		});
+		await sess.prompt('Propose a Ralph goal for the cart.');
+		await waitFor(() => endpoint!.requests.length >= 2, 'goal iteration', 8000);
+		expect(dialogs[0]).toBe('Build a cart');
+		expect(dialogs[1]).toContain(edited);
+		const prompt = lastUserText(endpoint!.requests[1]!.body);
+		expect(prompt).toContain('Run the Ralph goal loop');
+		expect(prompt).toContain(edited);
+		expect(prompt).toContain('Do not stage, commit or push');
+		expect(Backlog.open(join(agentDir, 'ralph', 'e2e-session.db')).goal()?.body).toBe(edited);
+		await sess.waitForIdle();
+	});
+
 	test(
 		'goal loop: planning -> execution -> re-evaluation -> approved completion stops the loop',
 		{ timeout: 90000 },

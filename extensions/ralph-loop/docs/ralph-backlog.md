@@ -5,9 +5,8 @@ description: Full reference for the ralph_todo, ralph_goal, and ralph_cycle tool
 
 # Ralph backlog reference
 
-If the `ralph_todo`/`ralph_goal` tools are not available in this session,
-start a loop with `/ralph start` so the tools are activated, then continue
-with this reference.
+The `ralph_goal` tool is available before a loop starts. If `ralph_todo`
+is unavailable, start a loop with `/ralph start` to activate the other tools.
 
 The ralph-format backlog is a SQLite database (marker table
 `ralph_schema(name='ralph', version=1)`); the extension marks the format —
@@ -139,8 +138,21 @@ Idempotent; refuses to overwrite a non-ralph file.
 
 `ralph_goal` manages the single goal of the same backlog (the session's
 ralph file — the active loop's backlog when a loop is running). The goal is
-the user's contract: its body is
-read-only; only its state changes, via this tool.
+the user's contract: the model cannot edit an existing goal.
+
+### propose
+When the user asks for a new goal, call this action alone before starting a
+loop. Supply a nonempty `body` with the objective and acceptance criteria:
+
+```json
+{"action":"propose","body":"Support mobile checkout.\n- At 390px the total and Pay button are visible together."}
+```
+
+The interactive editor lets the user revise the draft. A separate confirmation
+saves the edited goal and starts the goal loop after the turn ends. Cancelling,
+declining or aborting does neither. No active loop or existing goal is allowed.
+Existing session tasks are retained. For a noninteractive start use
+`--ralph-goal`. Only the user can approve completion later.
 
 ### show
 Prints the goal's status, body, evidence, and checkpoint. Works
@@ -254,8 +266,8 @@ category). The loop works through **every list** in the file — `next`,
 shows its list) — while `add` records to the session's own list by default, so
 lists you add by hand are picked up automatically. It cycles on its context
 budget by default (see Cycle policy), tells the model to finish up and
-record todos for the next iteration, and activates the auto tool set
-(`ralph_todo` + `ralph_cycle`, not the full ralph tool set).
+record todos for the next iteration, and pre-activates the remaining Ralph
+tools so arming the loop does not change the prompt prefix.
 
 - `off`: nothing automatic; a plain `/ralph start` runs the regular task loop.
 - `on`: the auto loop arms itself when the context crosses the budget — at

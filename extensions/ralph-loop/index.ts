@@ -218,12 +218,10 @@ function probeSessionHealth(health: SessionHealth, rollover: RolloverConfig): { 
 }
 /** The cycle tool name. It is part of the auto tool set (pre-activated in auto mode) so the model can request a cycle — and arm the auto loop — even while no loop is active yet. */
 const CYCLE_TOOL_NAME = 'ralph_cycle';
-/** Tools activated additively (defer_loading) by /ralph start; disabled again on session start when no loop is active. Once in context they stay in context for the rest of the session. */
+/** Only ralph_goal is needed before a loop starts, for user-confirmed proposals. */
 const RALPH_TOOL_NAMES = ['ralph_todo', 'ralph_goal', 'ralph_request_decision', 'ralph_resolve_decision', CYCLE_TOOL_NAME];
-/** The backlog tool name. With auto mode "on" the auto tool set is pre-activated at session start so arming the loop at the context budget does not change the tool set (a changed tool set changes the rendered prompt and invalidates the provider's prefix cache). */
-const TODO_TOOL_NAME = 'ralph_todo';
-/** The tools an active auto loop activates (and auto mode "on" pre-activates): the backlog tool, the cycle tool, and the decision tools — so a model-requested cycle (and its boundary reload) is possible from a plain auto-mode session, and blocked work can pause the loop for a user decision. */
-const AUTO_TOOL_NAMES = [TODO_TOOL_NAME, CYCLE_TOOL_NAME, 'ralph_request_decision', 'ralph_resolve_decision'];
+
+
 /** On-demand action reference; the compact tool descriptions point here instead of always-in-context text. */
 const REFERENCE_DOC = join(import.meta.dirname, 'docs', 'ralph-backlog.md');
 
@@ -1520,6 +1518,13 @@ function parseCommandArguments(args: string): string[] | undefined {
 	return values;
 }
 
+interface ConfirmedGoal {
+	body: string;
+	todoPath: string;
+	snapshot: string;
+	commitPolicy: CommitPolicy;
+}
+
 interface RalphStartFiles {
 	category?: string;
 	/** Start the goal loop instead of the task loop. */
@@ -2063,6 +2068,8 @@ async function importRalphBacklog(
 
 export default function (pi: ExtensionAPI) {
 	let state: RalphState | undefined;
+	// Never persist an authorization to start later. Consume once at this run's settle.
+	let confirmedGoal: ConfirmedGoal | undefined;
 	let config = defaultConfig();
 	let dndOverride: boolean | undefined;
 	const effectiveDndMode = () => dndOverride ?? config.dndMode;
@@ -2279,13 +2286,12 @@ export default function (pi: ExtensionAPI) {
 		pi.appendEntry(STATE_TYPE, next);
 	};
 
-	// The ralph tools cost zero context until activated by /ralph start.
+	// Keep ralph_goal available for drafting before /ralph start.
 	// Activation is purely additive (defer_loading-friendly);
 	// deactivation only happens on session start with no active loop — once
 	// in context, the tools stay in context for the rest of the session
 	// (loop stop does not remove them, which would break the cached prefix).
-	// An active auto loop activates the auto tool set (backlog + cycle);
-	// the task/goal loops activate the full ralph tool set.
+	// All active loops expose the same tool set. Goal mutations are gated by mode.
 	// With auto mode "on", the auto tool set is pre-activated at session start —
 	// and the moment auto mode is switched on mid-session (/ralph auto or /ralph config): the
 	// tool definitions are part of every request (vLLM inlines them into the
@@ -2302,9 +2308,7 @@ export default function (pi: ExtensionAPI) {
 	// backlogs unscoped.
 	const syncToolActivation = (sessionStart = false) => {
 		const active = pi.getActiveTools();
-		const names = state?.enabled && state.mode !== 'auto'
-			? RALPH_TOOL_NAMES
-			: state?.enabled || autoModeEnabled() ? AUTO_TOOL_NAMES : [];
+		const names = state?.enabled || autoModeEnabled() ? RALPH_TOOL_NAMES : ['ralph_goal'];
 		const next = active.filter((name) => !sessionStart || !RALPH_TOOL_NAMES.includes(name) || names.includes(name));
 		for (const name of names) if (!next.includes(name)) next.push(name);
 		if (next.length !== active.length || next.some((name, index) => name !== active[index])) pi.setActiveTools(next);
@@ -3116,6 +3120,37 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
+	// A proposal never updates an existing goal. Do not hold the backlog lock
+	// across user input; revalidate the reviewed snapshot at the actual start.
+	const proposeGoal = async (ctx: ExtensionContext, body: string | undefined, signal?: AbortSignal) => {
+		if (!body?.trim()) throw new Error('propose requires a non-empty body with the objective and acceptance criteria.');
+		if (state?.enabled || confirmedGoal) throw new Error('A Ralph loop is already active or starting.');
+		if (!ctx.hasUI) throw new Error('Goal proposals require interactive review. Use --ralph-goal or /ralph set-goal instead.');
+		signal?.throwIfAborted();
+		const todoPath = autoTodoPath(ctx);
+		let backlog: Backlog;
+		try {
+			backlog = Backlog.open(todoPath, { readOnly: true });
+		} catch (error) {
+			if (!isMissingFileError(error)) throw error;
+			backlog = Backlog.empty();
+		}
+		if (backlog.goal()) throw new Error('This session already has a goal. Only the user can edit it in /ralph.');
+		const snapshot = evidenceKey('proposal', backlog.render());
+		const counts = backlog.counts();
+		const edited = (await ctx.ui.editor('Review and edit proposed Ralph goal (Esc cancels)', body.trim()))?.trim();
+		signal?.throwIfAborted();
+		const commitPolicy = config.commitPolicy;
+		const context = counts.total ? `Uses the existing session backlog (${counts.open} open / ${counts.total} tasks). ` : '';
+		const accepted = edited && await ctx.ui.confirm('Save this goal and start Ralph?',
+			`${context}Commit policy: ${commitPolicy}. Completion still requires your approval.\n\n${edited}`);
+		signal?.throwIfAborted();
+		if (!accepted || !edited) return 'Goal proposal cancelled. No goal saved or loop started.';
+		if (state?.enabled || confirmedGoal || todoPath !== autoTodoPath(ctx)) throw new Error('Ralph session changed during goal review.');
+		confirmedGoal = { body: edited, todoPath, snapshot, commitPolicy };
+		return 'Goal confirmed. Stop here; Ralph will start the goal loop when this turn ends.';
+	};
+
 	// Read/update the single goal of the ralph-format backlog. The goal is the
 	// user's contract: the model is read-only on its title and body and may
 	// only change the goal's state through this tool. With an active loop it
@@ -3125,14 +3160,16 @@ export default function (pi: ExtensionAPI) {
 		name: 'ralph_goal',
 		label: 'Ralph goal',
 		description:
-			`Show the user-owned goal, checkpoint, complete or withdraw a claim. complete submits a note and optional visual/manual observations for human review, never approval. Report known failures as open tasks. Only the user can /ralph approve. See ${REFERENCE_DOC}.`,
+			`Before a loop, propose a new goal only on user request (body: objective and acceptance criteria). Call alone. The user edits and confirms before Ralph starts. Show the user-owned goal, checkpoint, complete or withdraw a claim. complete submits a note and optional visual/manual observations for human review, never approval. Report known failures as open tasks. Only the user can /ralph approve. See ${REFERENCE_DOC}.`,
 		parameters: Type.Object({
 			action: Type.Union([
+				Type.Literal('propose'),
 				Type.Literal('show'),
 				Type.Literal('checkpoint'),
 				Type.Literal('complete'),
 				Type.Literal('withdraw')
 			]),
+			body: Type.Optional(Type.String({ description: 'Draft goal for propose only.' })),
 			finding: Finding,
 			observations: Type.Optional(Type.Array(Type.Object({
 				criterion: Type.String(),
@@ -3150,7 +3187,12 @@ export default function (pi: ExtensionAPI) {
 				})
 			)
 		}),
+		executionMode: 'sequential',
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			if (params.action === 'propose') {
+				const text = await proposeGoal(ctx, params.body, signal);
+				return { content: [{ type: 'text', text }], details: { action: params.action }, terminate: true };
+			}
 			// Target: the active loop's backlog, else the session's ralph file.
 			const todoPath = state?.enabled ? state.todoPath : autoTodoPath(ctx);
 			return withBacklogLock(todoPath, async () => {
@@ -3702,7 +3744,7 @@ export default function (pi: ExtensionAPI) {
 
 	// Shared by /ralph start and the GUI (the backlog view's s key): the same
 	// validation (idle, known category, open tasks) and the same state setup.
-	const startLoop = async (ctx: ExtensionCommandContext, files: RalphStartFiles): Promise<void> => {
+	const startLoop = async (ctx: ExtensionContext, files: RalphStartFiles, proposal?: ConfirmedGoal): Promise<void> => {
 		if (state?.enabled) {
 			ctx.ui.notify('Ralph loop is already active — /ralph stop to end it first', 'info');
 			return;
@@ -3754,6 +3796,14 @@ export default function (pi: ExtensionAPI) {
 				// list creation below mutates the same in-memory store before
 				// the loop state is set.
 				if (goal) {
+					if (proposal) {
+						if (todoPath !== proposal.todoPath || backlog.goal() || config.commitPolicy !== proposal.commitPolicy ||
+							evidenceKey('proposal', backlog.render()) !== proposal.snapshot) {
+							ctx.ui.notify('Ralph backlog or settings changed during review. Propose the goal again.', 'warning');
+							return;
+						}
+						backlog.setGoal(proposal.body);
+					}
 					const goalRecord = backlog.goal();
 					if (!goalRecord) {
 						ctx.ui.notify(`Ralph goal loop will not start because ${todoPath} has no goal`, 'warning');
@@ -3956,6 +4006,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on('session_start', async (event, ctx) => {
 		state = undefined;
+		confirmedGoal = undefined;
 		taskCount = undefined;
 		goalState = undefined;
 		freshIterationPending = false;
@@ -4205,7 +4256,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			const outcome = await setSessionGoalForFlag(autoTodoPath(ctx), goal.goal);
 			ctx.ui.notify(outcome.message, outcome.level);
-			if (outcome.ok) await startLoop(ctx as ExtensionCommandContext, { goal: true });
+			if (outcome.ok) await startLoop(ctx, { goal: true });
 		}
 	});
 
@@ -4568,6 +4619,8 @@ export default function (pi: ExtensionAPI) {
 		const hadHumanInput = humanInputSinceSettle;
 		humanInputSinceSettle = false;
 		freshIterationPending = false;
+		const proposal = confirmedGoal;
+		confirmedGoal = undefined;
 		// The context budget must be checked BEFORE the blocked/aborted/paused
 		// early returns below: those guards exist so a settle never STARTS a
 		// new turn, but queueing a cycle is durable state only — the recording
@@ -4614,6 +4667,12 @@ export default function (pi: ExtensionAPI) {
 		const userAborted =
 			lastAssistantStopReason === 'aborted' || runAbortedByUser || !runSawAssistantMessage || runSignal?.aborted === true;
 		if (!state?.enabled) {
+			if (proposal) {
+				if (!('aborted' in _event && _event.aborted) && !userAborted && lastAssistantStopReason !== 'error' && lastAssistantStopReason !== 'length') {
+					await withBacklogLock(proposal.todoPath, () => startLoop(ctx, { goal: true }, proposal));
+				}
+				return;
+			}
 			// Auto mode intercepts a plain session at its context budget: arm
 			// the auto loop and run the finish-up (todo recording) cycle.
 			// An aborted run never arms — the user just tried to end the turn.
