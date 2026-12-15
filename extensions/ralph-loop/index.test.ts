@@ -4408,7 +4408,65 @@ GE "All routes render."
 		expect(draftPreview(ui)).toBeUndefined();
 	});
 
-	test('discard and session changes clear drafts without saving or starting', async () => {
+	test('reload restores the latest edited draft and chat boundary but never an authorization', async () => {
+		const { fake, ui, propose } = await proposalSession();
+		Object.assign(ui.ctx, { hasUI: true });
+		const edited = 'Edited goal\n\n## Acceptance criteria\n\n- One\n- Two';
+		await goalTool(fake).execute('g', { action: 'draft', body: 'Earlier version' }, undefined, undefined, ui.ctx);
+		Object.assign(ui.ctx.ui, { editor: async () => edited, confirm: async () => false });
+		await propose('Later version');
+		ui.branchEntries.push(...fake.entries);
+		const count = fake.entries.length;
+		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+		expect(fake.entries).toHaveLength(count);
+		expect(draftPreview(ui)).toContain('Goal draft · 2 criteria\nEdited goal');
+		const run = (params: Record<string, unknown>) => goalTool(fake).execute('g', params, undefined, undefined, ui.ctx);
+		expect((await run({ action: 'show' })).content[0].text).toContain(edited);
+		expect((await run({ action: 'draft', body: 'Revision' })).content[0].text).toContain('do not reopen');
+		Object.assign(ui.ctx.ui, { confirm: async () => true });
+		await propose('Revision');
+		ui.branchEntries.splice(0, ui.branchEntries.length, ...fake.entries);
+		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+		await fake.fire('agent_settled', ui.ctx);
+		expect(existsSync(autoFile())).toBe(false);
+		expect(fake.userMessages).toHaveLength(0);
+		Object.assign(ui.ctx.ui, { editor: async (_: string, value: string) => value });
+		await fake.commands.get('ralph')!.handler('draft', ui.ctx);
+		expect(readBacklog().goal()?.body).toBe('Revision');
+		expect(draftPreview(ui)).toBeUndefined();
+		expect(fake.entries.filter(entry => entry.customType === 'ralph-goal-draft').at(-1)?.data).toBeNull();
+	});
+
+	test('/ralph draft recovers the last successful pre-upgrade review text; discard prevents resurrection', async () => {
+		const { fake, ui } = await proposalSession();
+		Object.assign(ui.ctx, { hasUI: true });
+		const reply = (text: string, isError = false) => ({
+			type: 'message', message: { role: 'toolResult', toolName: 'ralph_goal', isError,
+				details: { action: 'draft' }, content: [{ type: 'text', text }] }
+		});
+		const body = 'Latest objective\n\n## Acceptance criteria\n\n- **Complete**';
+		ui.branchEntries.push(reply('Goal draft only — no goal saved. Refine in chat.\n\nEarlier'),
+			reply(`Goal draft (not started). The user returned to chat. Refine using draft.\n\n${body}`),
+			reply('Failed', true));
+		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+		expect(draftPreview(ui)).toBeUndefined();
+		const command = fake.commands.get('ralph')!.handler;
+		const reviews: string[] = [];
+		Object.assign(ui.ctx.ui, { editor: async (_: string, value: string) => { reviews.push(value); } });
+		await command('draft', ui.ctx);
+		expect(reviews).toEqual([body]);
+		expect(draftPreview(ui)).toContain('Latest objective');
+		await command('draft discard', ui.ctx);
+		ui.branchEntries.push(...fake.entries);
+		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+		await command('draft', ui.ctx);
+		expect(reviews).toEqual([body]);
+		expect(ui.notifications.at(-1)?.message).toContain('No goal draft');
+		expect(existsSync(autoFile())).toBe(false);
+		expect(fake.userMessages).toHaveLength(0);
+	});
+
+	test('discard and switching to a different branch clear the preview without saving or starting', async () => {
 		const { fake, ui, propose } = await proposalSession();
 		Object.assign(ui.ctx, { hasUI: true });
 		Object.assign(ui.ctx.ui, { editor: async () => undefined });
@@ -4418,7 +4476,7 @@ GE "All routes render."
 		await fake.commands.get('ralph')!.handler('draft', ui.ctx);
 		expect(ui.notifications.at(-1)?.message).toContain('No goal draft');
 		await propose();
-		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+		await fake.fire('session_start', ui.ctx, { reason: 'switch' });
 		expect(draftPreview(ui)).toBeUndefined();
 		expect(existsSync(autoFile())).toBe(false);
 		expect(fake.userMessages).toHaveLength(0);

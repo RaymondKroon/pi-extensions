@@ -53,6 +53,7 @@ const Finding = Type.Optional(Type.Object({
 
 const STATE_TYPE = 'ralph-loop-state';
 const CONFIG_TYPE = 'ralph-loop-config';
+const DRAFT_TYPE = 'ralph-goal-draft';
 const DND_OVERRIDE_TYPE = 'ralph-dnd-override';
 const AUTO_OVERRIDE_TYPE = 'ralph-auto-override';
 const CONFIG_FILE_NAME = 'ralph-loop.json';
@@ -1517,6 +1518,30 @@ function parseCommandArguments(args: string): string[] | undefined {
 	return values;
 }
 
+interface GoalDraft {
+	body: string;
+	returnedToChat: boolean;
+}
+
+// Before draft entries existed, only the tool's reply retained the reviewed
+// text. Recover it on an explicit /ralph draft, never as permission to start.
+function legacyDraft(ctx: ExtensionContext): string | undefined {
+	const branch = ctx.sessionManager.getBranch();
+	if (branch.some(entry => entry.type === 'custom' && entry.customType === DRAFT_TYPE)) return;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i]!;
+		if (entry.type !== 'message') continue;
+		const message = entry.message;
+		if (message.role !== 'toolResult' || message.toolName !== 'ralph_goal' || message.isError) continue;
+		const action = (message.details as { action?: unknown } | undefined)?.action;
+		if (action !== 'draft' && action !== 'propose') continue;
+		const result = message.content.find(part => part.type === 'text')?.text;
+		if (!result || !/^(?:Start cancelled\. )?Goal draft (?:\(not started\)\.|only — no goal saved\.)/.test(result)) return;
+		const separator = result.indexOf('\n\n');
+		return separator < 0 ? undefined : result.slice(separator + 2).trim();
+	}
+}
+
 interface ConfirmedGoal {
 	/** State is replaced on every transition. Only this exact loop may be switched. */
 	source: RalphState | undefined;
@@ -2073,11 +2098,17 @@ export default function (pi: ExtensionAPI) {
 	// Never persist an authorization to start later. Consume once at this run's settle.
 	let confirmedGoal: ConfirmedGoal | undefined;
 	// Unconfirmed text belongs to this conversation, not the backlog or an authorization.
-	let goalDraft: { body: string; returnedToChat: boolean } | undefined;
+	let goalDraft: GoalDraft | undefined;
+	const displayGoalDraft = (ctx: ExtensionContext, draft?: GoalDraft) => {
+		goalDraft = draft;
+		if (draft) ctx.ui.setWidget(DRAFT_TYPE, (_tui, theme) => createDraftPreview(draft.body, theme));
+		else ctx.ui.setWidget(DRAFT_TYPE, undefined);
+	};
 	const setGoalDraft = (ctx: ExtensionContext, body?: string, returnedToChat = false) => {
-		goalDraft = body ? { body, returnedToChat } : undefined;
-		if (body) ctx.ui.setWidget('ralph-goal-draft', (_tui, theme) => createDraftPreview(body, theme));
-		else ctx.ui.setWidget('ralph-goal-draft', undefined);
+		const draft = body ? { body, returnedToChat } : undefined;
+		// A clear marker prevents recovery of older drafts after discard or save.
+		pi.appendEntry(DRAFT_TYPE, draft ?? null);
+		displayGoalDraft(ctx, draft);
 	};
 	const draftMessage = () => {
 		if (!goalDraft) throw new Error('No current goal draft.');
@@ -3928,7 +3959,7 @@ export default function (pi: ExtensionAPI) {
 				backlog.save(todoPath);
 			}
 			const counts = refreshCounts(backlog, category);
-			if (goalDraft && goalState) setGoalDraft(ctx);
+			if ((goalDraft || proposal) && goalState) setGoalDraft(ctx);
 			const next: RalphState = {
 				enabled: true,
 				todoPath,
@@ -4093,7 +4124,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on('session_start', async (event, ctx) => {
 		state = undefined;
 		confirmedGoal = undefined;
-		setGoalDraft(ctx);
+		displayGoalDraft(ctx);
 		taskCount = undefined;
 		goalState = undefined;
 		freshIterationPending = false;
@@ -4120,8 +4151,14 @@ export default function (pi: ExtensionAPI) {
 		// normalization rebuilds into the compact form — normalizing every entry
 		// would re-parse the whole backlog history for nothing.
 		let lastStateData: unknown;
+		let savedDraft: GoalDraft | undefined;
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type !== 'custom') continue;
+			if (entry.customType === DRAFT_TYPE) {
+				const draft = entry.data as Partial<GoalDraft> | null;
+				savedDraft = typeof draft?.body === 'string' && draft.body.trim() && typeof draft.returnedToChat === 'boolean'
+					? { body: draft.body, returnedToChat: draft.returnedToChat } : undefined;
+			}
 			if (entry.customType === CONFIG_TYPE) {
 				const savedConfig = normalizeConfig(entry.data);
 				if (savedConfig) {
@@ -4146,6 +4183,13 @@ export default function (pi: ExtensionAPI) {
 			const sibling = Backlog.formatSibling(state.todoPath);
 			if (sibling !== state.todoPath && (await pathExists(sibling))) {
 				state = { ...state, todoPath: sibling };
+			}
+		}
+		if (savedDraft) {
+			try {
+				if (!draftBacklog(autoTodoPath(ctx)).goal()) displayGoalDraft(ctx, savedDraft);
+			} catch {
+				ctx.ui.notify('Could not check the session backlog to restore the Ralph draft.', 'warning');
 			}
 		}
 		// A rollover continuation restores the old session's model and
@@ -5853,7 +5897,10 @@ export default function (pi: ExtensionAPI) {
 			if (command === 'draft') {
 				if (commandArgs.length > 2 || (commandArgs.length === 2 && commandArgs[1] !== 'discard')) {
 					ctx.ui.notify('Usage: /ralph draft [discard]', 'warning');
-				} else if (!goalDraft) {
+					return;
+				}
+				const body = goalDraft?.body ?? legacyDraft(ctx);
+				if (!body) {
 					ctx.ui.notify('No goal draft. Ask the assistant to draft a goal with you.', 'info');
 				} else if (!ctx.isIdle() || confirmedGoal) {
 					ctx.ui.notify('Wait for the current turn to finish before changing the draft.', 'warning');
@@ -5862,7 +5909,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify('Goal draft discarded.', 'info');
 				} else {
 					try {
-						const proposal = await reviewGoal(ctx, goalDraft.body, 'propose');
+						const proposal = await reviewGoal(ctx, body, 'propose');
 						if (proposal) await withBacklogLock(proposal.todoPath, () => startLoop(ctx, { goal: true }, proposal));
 					} catch (error) {
 						ctx.ui.notify(error instanceof Error ? error.message : String(error), 'warning');

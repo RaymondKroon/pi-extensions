@@ -103,8 +103,12 @@ Ralph decision workflow.
   editor and confirmation with the configured policy.
   Esc in the editor keeps the previous draft; declining confirmation keeps
   submitted edits. Display formatting never changes the goal text.
-  `/ralph draft discard`, reload and session changes clear the preview.
-  Drafts are never written to the backlog.
+  Keep the draft text and chat-refinement flag in a Pi session entry,
+  not the backlog. Reload and resume restore the current branch's preview
+  without restoring confirmation. `/ralph draft discard` and saving a goal
+  clear it durably. On branches without draft entries, an explicit
+  `/ralph draft` may recover draft text from the last successful draft or
+  proposal tool result. Never infer consent from historical messages.
   A switch previews open tasks and keeps the entire session backlog and
   Auto mode setting. Cancelling or declining leaves auto work running.
   Only a confirmed proposal can start the goal loop, at settle for a tool

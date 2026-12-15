@@ -180,8 +180,10 @@ also support the mouse wheel and clickable actions.
   dialogs instead and use the configured commit policy.
 - **`/ralph draft`** lets the user reopen the full draft and confirm a
   start directly. **`/ralph draft discard`** clears the preview and draft.
-  This temporary draft is cleared on reload or session change; discarding
-  it does not erase the conversation.
+  Drafts are stored on the current Pi session branch and survive reload
+  and resume. Discarding a draft does not erase conversation history.
+  For older sessions, `/ralph draft` can recover the last draft from a
+  successful Ralph tool reply. Recovery never starts a loop by itself.
 
 **Switching from auto:** No manual stop is needed. The confirmation shows
 task counts and previews open tasks by list. All lists, completed tasks and
