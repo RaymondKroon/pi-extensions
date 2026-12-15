@@ -1171,10 +1171,10 @@ describe('formatBacklog', () => {
 		expect(text).not.toContain('Replaced the starter README');
 	});
 
-	test('compact view keeps completed tasks that lack a completion log entry', () => {
+	test('compact view also hides completed tasks that lack a completion log entry', () => {
 		const unrecorded = SAMPLE.replace('L 1 1 2026-08-10\n  Replaced the starter README. Verified: bun test.\n', '');
 		const text = formatBacklog(Backlog.parse(unrecorded));
-		expect(text).toContain('- [x] 1 Establish a clean local developer contract. [dossier]');
+		expect(text).not.toContain('- [x] 1 Establish a clean local developer contract. [dossier]');
 	});
 
 	test('verbose view renders markers, numbers, categories, and checkpoints without log entries', () => {

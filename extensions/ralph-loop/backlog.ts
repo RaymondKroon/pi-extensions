@@ -1548,8 +1548,7 @@ export interface BacklogViewOptions {
 	 * Full view: every open task with checkpoints, plus the most recently
 	 * completed tasks (see RECENT_COMPLETED_WINDOW); older completed tasks
 	 * collapse into a counter line with their number ranges. The default
-	 * compact view shows only open tasks plus completed tasks that still lack
-	 * a completion log entry, so a routine list call stays small. Completion
+	 * compact view shows only open tasks. Completion
 	 * log entries are never part of the list view (they grow unbounded in
 	 * long sessions); use the single-task detail view or search to read them.
 	 */
@@ -1562,6 +1561,14 @@ export interface BacklogViewOptions {
  * completions are one `task: <n>` lookup or `search` away.
  */
 export const RECENT_COMPLETED_WINDOW = 10;
+
+/** Newest completions first, with undated legacy tasks last. */
+export function newestCompletionFirst(a: Task, b: Task): number {
+	if (a.completedAt === b.completedAt) return b.position - a.position;
+	if (a.completedAt === null) return 1;
+	if (b.completedAt === null) return -1;
+	return a.completedAt < b.completedAt ? 1 : -1;
+}
 
 /** "1-18, 21-57": collapse sorted position numbers into ranges. */
 function numberRanges(values: number[]): string {
@@ -1583,7 +1590,7 @@ function numberRanges(values: number[]): string {
 
 /**
  * Render the backlog as readable text for the ralph_todo tool. Compact by
- * default (counts, per-list counts, open tasks, unrecorded completions) so
+ * default (counts, per-list counts and open tasks) so
  * the model does not load the whole history into context; pass verbose for
  * open tasks with checkpoints plus the most recent completions. Completion
  * log entries stay out of the list view: read them with the single-task
@@ -1623,22 +1630,13 @@ export function formatBacklog(backlog: Backlog, category?: string, options: Back
 		const done = tasks.filter((task) => task.done);
 		const recent = done
 			.slice()
-			.sort((a, b) => {
-				if (a.completedAt !== b.completedAt) {
-					if (a.completedAt === null) return 1;
-					if (b.completedAt === null) return -1;
-					return a.completedAt < b.completedAt ? 1 : -1;
-				}
-				return b.position - a.position;
-			})
+			.sort(newestCompletionFirst)
 			.slice(0, RECENT_COMPLETED_WINDOW);
 		for (const task of recent) recentDoneIds.add(task.id);
 		olderDone = done.filter((task) => !recentDoneIds.has(task.id));
 	}
 	for (const task of tasks) {
-		const entries = backlog.listLogEntriesForTask(task.id);
-		if (!verbose && task.done && entries.length > 0) continue;
-		if (verbose && task.done && !recentDoneIds.has(task.id)) continue;
+		if (task.done && !recentDoneIds.has(task.id)) continue;
 		const marker = task.done ? '[x]' : '[ ]';
 		const number = `${numbers.get(task.id) ?? '?'} `;
 		const cat = task.category ? ` [${task.category}]` : '';
@@ -1655,11 +1653,7 @@ export function formatBacklog(backlog: Backlog, category?: string, options: Back
 				: `+ ${olderDone.length} older completed tasks (numbers ${range})`
 		);
 	}
-	if (!verbose) {
-		lines.push('');
-		lines.push('Compact view: open tasks plus completed tasks without a completion log entry. Pass verbose: true for checkpoints and the most recent completions.');
-	}
-	return lines.join('\n');
+	return lines.join('\n').trimEnd();
 }
 
 /**

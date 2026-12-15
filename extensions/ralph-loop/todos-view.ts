@@ -2,8 +2,8 @@
 //
 // Rendered through ExtensionUIContext.custom() as a fullscreen component with
 // a fixed-height, scrollable body. It shows the Ralph backlog (a single flat
-// list of tasks) with a highlighted cursor. Tasks can be expanded (o) to
-// show their body and the completion log entries linked to them, and space
+// list of open tasks, H for completion history) with a highlighted cursor.
+// Tasks can be expanded (o) to show their body and linked log entries; space
 // toggles a task done/reopen after prompting for a reason (recorded as a
 // completion log entry).
 //
@@ -21,7 +21,7 @@
 // task mutations the popups trigger.
 
 import { getKeybindings, truncateToWidth, visibleWidth, wrapTextWithAnsi, type TUI } from '@earendil-works/pi-tui';
-import { Backlog, type Task } from './backlog.ts';
+import { Backlog, newestCompletionFirst, type Task } from './backlog.ts';
 import {
 	createModeController,
 	dimmedTheme,
@@ -51,7 +51,7 @@ interface DetailRow {
 	text: string;
 }
 
-type Row = TaskRow | DetailRow;
+type Row = TaskRow | DetailRow | { kind: 'history'; count: number };
 
 export interface TodosViewOptions {
 	backlog: Backlog;
@@ -122,6 +122,8 @@ export function createTodosView(options: TodosViewOptions): TodosView {
 	let backlog = options.backlog;
 	let cursor = 0;
 	let scrollTop = 0;
+	let showHistory = false;
+	let previousOpenId: number | undefined;
 	// Mutable: R renames the scoped list in place.
 	let category: string | undefined = options.category;
 	// Transient feedback for the last mutation, cleared on the next key.
@@ -148,11 +150,14 @@ export function createTodosView(options: TodosViewOptions): TodosView {
 		taskRowIndex: Map<number, number>;
 	} => {
 		layout = undefined; // rows changed: the width-dependent layout is stale
-		const tasks = backlog.listTasks(category);
+		const all = backlog.listTasks(category);
+		// Use the full list for task addresses, never the filtered display order.
 		const numbers = backlog.taskNumbers(category);
+		const tasks = all.filter(task => !task.done);
+		const completed = all.length - tasks.length;
 		const rows: Row[] = [];
 		const taskRowIndex = new Map<number, number>();
-		for (const task of tasks) {
+		const addRows = (task: Task) => {
 			taskRowIndex.set(task.id, rows.length);
 			rows.push({ kind: 'task', task });
 			if (expanded.has(task.id)) {
@@ -166,8 +171,17 @@ export function createTodosView(options: TodosViewOptions): TodosView {
 					rows.push({ kind: 'detail', flavor: 'log', logKind: entry.kind, text: `${date}${entry.note}` });
 				}
 			}
+		};
+		tasks.forEach(addRows);
+		if (completed) rows.push({ kind: 'history', count: completed });
+		else showHistory = false;
+		if (showHistory) {
+			for (const task of all.filter(task => task.done).sort(newestCompletionFirst)) {
+				tasks.push(task);
+				addRows(task);
+			}
 		}
-		// Drop expansions for tasks that no longer exist (e.g. after reload).
+		// Drop expansions for tasks no longer visible (e.g. after reload).
 		for (const id of [...expanded]) {
 			if (!taskRowIndex.has(id)) expanded.delete(id);
 		}
@@ -237,8 +251,9 @@ export function createTodosView(options: TodosViewOptions): TodosView {
 	 * refresh the rows on success. On failure the view re-reads from disk so
 	 * in-memory and on-disk state cannot drift.
 	 */
-	const applyMutation = async (fn: (b: Backlog) => void): Promise<boolean> => {
-		if (!options.mutate) return false;
+	const applyMutation = async (fn: (b: Backlog) => void) => {
+		if (!options.mutate) return;
+		const selected = state.tasks[cursor]?.id;
 		let ok = false;
 		try {
 			ok = await options.mutate(backlog, fn);
@@ -258,8 +273,9 @@ export function createTodosView(options: TodosViewOptions): TodosView {
 		}
 		clampCursor();
 		clampScroll();
+		if (selected !== undefined) focusTaskId(selected);
+		keepCursorVisible();
 		options.requestRender();
-		return ok;
 	};
 
 	/** Move the cursor to the task with the given id (after a mutation). */
@@ -340,7 +356,7 @@ export function createTodosView(options: TodosViewOptions): TodosView {
 	};
 
 	const footerSegments = (): string[] => {
-		const segments = ['jk: move', 'pgup/dn: page', 'u: next open', 'g/G: ends', 'o: expand', 'r: reload'];
+		const segments = ['jk: move', 'H: history', 'pgup/dn: page', 'u: next open', 'g/G: ends', 'o: expand', 'r: reload'];
 		if (options.mutate) {
 			segments.push('space: toggle done', 'a: add', 'e: edit', 'x: delete', 'J/K: move task');
 			if (category !== undefined) segments.push('R: rename');
@@ -400,6 +416,10 @@ export function createTodosView(options: TodosViewOptions): TodosView {
 				return wrapTextWithAnsi(row.text, Math.max(1, width - visibleWidth(indent))).map(
 					(line, index) => theme.fg('dim', (index === 0 ? indent : continuation) + line)
 				);
+			}
+			case 'history': {
+				const label = `  ${showHistory ? '▾' : '▸'} ${row.count} completed ${row.count === 1 ? 'task' : 'tasks'}  [H]`;
+				return [theme.fg('dim', truncateToWidth(label, width))];
 			}
 			case 'task':
 				return renderTaskRow(row, row.task.id === state.tasks[cursor]?.id, width);
@@ -528,9 +548,19 @@ export function createTodosView(options: TodosViewOptions): TodosView {
 				return;
 			}
 			let movedCursor = false;
-			if (data === 'j' || keybindings.matches(data, 'tui.select.down')) {
+			if (data === 'H') {
+				const current = state.tasks[cursor];
+				if (!showHistory) previousOpenId = current?.id;
+				showHistory = !showHistory;
+				state = rebuild();
+				if (showHistory) cursor = state.tasks.findIndex(task => task.done);
+				else if (current?.done) cursor = state.tasks.findIndex(task => task.id === previousOpenId);
+				clampCursor();
+				clampScroll();
+				movedCursor = true;
+			} else if (data === 'j' || keybindings.matches(data, 'tui.select.down')) {
 				const before = cursor;
-				cursor = Math.min(state.tasks.length - 1, cursor + 1);
+				cursor = Math.max(0, Math.min(state.tasks.length - 1, cursor + 1));
 				if (cursor === before) {
 					// The cursor is on the last task: scroll the window down so
 					// content below it (an expanded body/log) stays reachable.
@@ -663,19 +693,15 @@ export function createTodosView(options: TodosViewOptions): TodosView {
 				if (!task) return;
 				const number = state.numbers.get(task.id) ?? String(task.id);
 				const direction: 'up' | 'down' = data === 'K' ? 'up' : 'down';
-				// Dry-run on a copy: moving past the edge of the task's group is
-				// refused with a notice instead of a failed save.
-				try {
-					Backlog.parse(backlog.render()).moveTask(number, direction, 1, category);
-				} catch (error) {
-					notice = error instanceof Error ? error.message : String(error);
+				// Step over hidden completions. History itself is ordered by time.
+				const neighbor = state.tasks[cursor + (direction === 'up' ? -1 : 1)];
+				if (task.done || !neighbor || neighbor.done) {
+					notice = task.done ? 'History is sorted by completion time' : `task ${number} is already ${direction === 'up' ? 'first' : 'last'} in the list`;
 					options.requestRender();
 					return;
 				}
-				void (async () => {
-					const ok = await applyMutation((b) => b.moveTask(number, direction, 1, category));
-					if (ok) focusTaskId(task.id);
-				})();
+				const by = Math.abs(Number(state.numbers.get(neighbor.id)) - Number(number));
+				void applyMutation((b) => b.moveTask(number, direction, by, category));
 			} else if (data === 'R') {
 				if (!options.mutate || category === undefined) return;
 				const oldName = category;

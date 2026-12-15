@@ -33,7 +33,10 @@ go to the project documentation) — but the skip stays for backlogs that still
 contain them.
 
 ### list
-Compact by default: counts, per-list counts, and open tasks.
+Compact by default: counts, per-list counts, and open tasks only. In chat,
+a collapsed list result shows the counts and current or next task. Expand
+the tool result to see the full response. This doesn't change which tasks
+the model receives.
 - `category` — filter to one list (must exist).
 - `task` — show a single task's detail (completion time, body, checkpoint,
   completion log) instead of the whole backlog.
@@ -268,6 +271,11 @@ becomes the goal checkpoint.
 
 Open Ralph Home with bare `/ralph` and press `?` for the full, read-only
 command list. Press `Esc` to return to Home.
+
+Open a list to see open tasks. Press **H** to show completed tasks, newest
+first, or hide them again. **o** shows a task's details and log; **Space**
+completes or reopens it with a reason. Hiding history doesn't renumber tasks.
+**J/K** move between open positions, skipping completed tasks.
 
 - `/ralph dnd [on | off]` toggles Do Not Disturb with no argument, or sets it
   explicitly for this session. It survives reload and Ralph rollover but

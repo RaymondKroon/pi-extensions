@@ -16,6 +16,7 @@ import {
 	visibleWidth
 } from '@earendil-works/pi-tui';
 import { execFileSync } from 'node:child_process';
+import { stripVTControlCharacters } from 'node:util';
 import { copyFileSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -2780,7 +2781,7 @@ export default function (pi: ExtensionAPI) {
 			)
 			),
 			query: Type.Optional(Type.String()),
-			verbose: Type.Optional(Type.Boolean()),
+			verbose: Type.Optional(Type.Boolean({ description: 'With list: include checkpoints and the 10 most recent completions.' })),
 			date: Type.Optional(Type.String()),
 			kind: Type.Optional(
 				Type.Union([Type.Literal('done'), Type.Literal('reopen')], {
@@ -2863,6 +2864,7 @@ export default function (pi: ExtensionAPI) {
 
 				let mutated = false;
 				let output: string;
+				let preview: string[] | undefined;
 				let finding: string | undefined;
 				// Scope: the active loop's category when its backlog is the
 				// target — except the auto loop, which works through all lists
@@ -2902,6 +2904,13 @@ export default function (pi: ExtensionAPI) {
 							break;
 						}
 						output = formatBacklog(backlog, listScope, { verbose: params.verbose === true });
+						const counts = backlog.counts(listScope);
+						preview = [`Ralph · ${counts.open} open · ${counts.completed} completed${listScope ? ' · ' + listScope : ''}`];
+						const tasks = backlog.listTasks(listScope);
+						const selected = state?.enabled && state.todoPath === todoPath ? activeTask(state, backlog) : undefined;
+						let index = selected ? tasks.findIndex(t => t.id === selected.id) : -1;
+						if (index < 0) index = tasks.findIndex(t => !t.done && !(isSession && isReferenceTaskTitle(t.title)));
+						if (index >= 0) preview.push(`→ #${index + 1} ${tasks[index]!.title}`);
 						break;
 					}
 					case 'search': {
@@ -3154,7 +3163,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				return {
 					content: [{ type: 'text', text: output }],
-					details: { action: params.action, task: params.task ?? null }
+					details: { action: params.action, task: params.task ?? null, preview }
 				};
 			});
 		},
@@ -3164,6 +3173,15 @@ export default function (pi: ExtensionAPI) {
 					.filter((part): part is { type: 'text'; text: string } => part.type === 'text')
 					.map((part) => part.text)
 					.join('\n') || 'Ralph backlog updated.';
+			if (!options.isPartial && !options.expanded && result.details) {
+				const { action, preview } = result.details as { action?: string; preview?: string[] };
+				// Keep mutations and handoff instructions visible. A read's full
+				// result remains available to the model and in the expanded view.
+				if (action === 'next' || action === 'search' || action === 'list') {
+					const lines = (preview ?? [text.split('\n', 1)[0]!]).map(line => stripVTControlCharacters(line).replace(/\s+/g, ' '));
+					return { invalidate() {}, render: (width: number) => lines.map(line => truncateToWidth(line, width)) };
+				}
+			}
 			return new Markdown(options.isPartial ? '> Ralph backlog…' : text, 0, 0, getMarkdownTheme());
 		}
 	});

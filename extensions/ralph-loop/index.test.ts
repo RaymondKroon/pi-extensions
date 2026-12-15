@@ -2869,6 +2869,31 @@ describe('ralph-loop extension (SQLite-backed ralph format)', () => {
 		expect(statusLine(fakeCtx.widgets)).toContain('task: 1/2 (iteration 1)');
 	});
 
+	test('ralph_todo previews a scoped list without changing the model or expanded results', async () => {
+		initTheme();
+		const fake = createFakePi();
+		extension(fake.pi as never);
+		const ui = createFakeCtx(dir);
+		await fake.fire('session_start', ui.ctx, { reason: 'startup' });
+		await writeFile(autoFile(), '# ralph v2\n\nT 1 Other "Outside"\nT 2 Web "Finished"\nD 2\nT 3 Web "Checkout"\nT 4 Web "Receipt"\n');
+		const tool = fake.tools.get('ralph_todo') as {
+			execute: (...args: unknown[]) => Promise<{ content: { text: string }[] }>;
+			renderResult: (result: unknown, options: { expanded: boolean }) => { render(width: number): string[] };
+		};
+		const read = (params: Record<string, unknown>) => tool.execute('t', { action: 'list', category: 'Web', ...params }, undefined, undefined, ui.ctx);
+		const render = (result: unknown, expanded = false) => tool.renderResult(result, { expanded }).render(90).join('\n');
+		const list = await read({});
+		expect(render(list)).toBe('Ralph · 2 open · 1 completed · Web\n→ #2 Checkout');
+		expect(list.content[0]!.text).toContain('3 Receipt');
+		expect(list.content[0]!.text).not.toContain('Finished');
+		expect(render(list, true)).toContain('Receipt');
+		const verbose = await read({ verbose: true });
+		expect(render(verbose)).toBe(render(list));
+		expect(render(verbose, true)).toContain('Finished');
+		expect(render(await read({ task: '1' }))).toBe('Task 1: Finished [x]');
+		expect(render(await read({ action: 'search', query: 'Finished' }))).not.toContain('[x]');
+	});
+
 	test('ralph_todo tool completes, checkpoints, logs, and adds tasks in the file', async () => {
 		const fake = createFakePi();
 		extension(fake.pi as never);

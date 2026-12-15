@@ -96,8 +96,9 @@ describe('todos view rendering', () => {
 		const text = rendered.join('\n');
 		expect(rendered[0]).toContain('Ralph backlog — TODO.ralph');
 		expect(rendered[0]).toContain('3 of 4 open (1 done)');
-		expect(text).toContain('  > [x] + 1 Establish a clean local developer contract. [dossier]');
-		expect(text).toContain('    [ ] + 2 Remove starter/demo surfaces. [dossier]');
+		expect(text).not.toContain('Establish a clean local developer contract.');
+		expect(text).toContain('▸ 1 completed task  [H]');
+		expect(text).toContain('  > [ ] + 2 Remove starter/demo surfaces. [dossier]');
 		expect(text).toContain('⚑ checkpoint (iteration 3): Removed routes; next step is the shell.');
 		// There is no separate completion log section: entries show only under
 		// their task when it is expanded.
@@ -111,10 +112,43 @@ describe('todos view rendering', () => {
 		const text = rendered.join('\n');
 		expect(rendered[0]).toContain('category "dossier"');
 		expect(rendered[0]).toContain('1 of 2 open');
-		expect(text).toContain('Establish a clean local developer contract.');
+		expect(text).not.toContain('Establish a clean local developer contract.');
 		expect(text).toContain('Remove starter/demo surfaces.');
 		expect(text).not.toContain('Add sign-in.');
 		expect(text).not.toContain('Decide migration strategy.');
+	});
+
+	test('H shows newest completions first, keeping task numbers and returning to the open selection', () => {
+		const history = Backlog.parse(SAMPLE + '\nD 4 2026-08-11T00:00:00Z\n');
+		const { view, lines } = createView({ reload: () => history });
+		view.handleInput('r');
+		view.handleInput('j');
+		expect(lines().join('\n')).toContain('> [ ] + 3 Add sign-in.');
+		expect(lines().join('\n')).toContain('▸ 2 completed tasks');
+		view.handleInput('H');
+		const text = lines().join('\n');
+		expect(text).toContain('▾ 2 completed tasks');
+		expect(text).toContain('> [x] + 4 Decide migration strategy.');
+		expect(text.indexOf('Decide migration strategy.')).toBeLessThan(text.indexOf('Establish a clean'));
+		view.handleInput('H');
+		expect(lines().join('\n')).toContain('> [ ] + 3 Add sign-in.');
+		expect(lines().join('\n')).not.toContain('Decide migration strategy.');
+	});
+
+	test('all-completed lists keep history reachable and reopening restores the open row', async () => {
+		const { view, lines, type } = createEditableView({ category: 'auth' });
+		type(' done\r');
+		await flush();
+		expect(lines().join('\n')).toContain('▸ 1 completed task');
+		expect(lines().join('\n')).not.toContain('Add sign-in.');
+		type('j ');
+		expect(view.mode()).toBe('browse');
+		type('H');
+		expect(lines().join('\n')).toContain('> [x] + 1 Add sign-in.');
+		type(' reopen\r');
+		await flush();
+		expect(lines().join('\n')).toContain('> [ ] + 1 Add sign-in.');
+		expect(lines().join('\n')).not.toContain('completed task');
 	});
 
 	test('truncates long lines to the width', () => {
@@ -139,41 +173,39 @@ describe('todos view navigation', () => {
 		view.handleInput('\x1b[A');
 		expect(view.cursor()).toBe(1);
 		for (let i = 0; i < 10; i += 1) view.handleInput('j');
-		expect(view.cursor()).toBe(3);
+		expect(view.cursor()).toBe(2);
 		expect(renderRequests()).toBeGreaterThanOrEqual(6);
 	});
 
 	test('g/G jump to first and last task', () => {
 		const { view } = createView();
 		view.handleInput('G');
-		expect(view.cursor()).toBe(3);
+		expect(view.cursor()).toBe(2);
 		view.handleInput('g');
 		expect(view.cursor()).toBe(0);
 	});
 
 	test('u jumps to the next open task, wrapping around', () => {
 		const { view } = createView();
-		// Cursor on P0.1 (done) → next open is P0.2.
-		view.handleInput('u');
+		view.handleInput('u'); // task 2 → task 3
 		expect(view.cursor()).toBe(1);
-		// P0.2 → P0.3.
-		view.handleInput('u');
+		view.handleInput('u'); // task 3 → task 4
 		expect(view.cursor()).toBe(2);
-		// Task 3 → wraps to task 2 (task 4 is in another list but still a task;
-		// it is open, so the wrap lands on it first).
 		view.handleInput('u');
+		expect(view.cursor()).toBe(0);
+		view.handleInput('H'); // jump to history
 		expect(view.cursor()).toBe(3);
 		view.handleInput('u');
-		expect(view.cursor()).toBe(1);
+		expect(view.cursor()).toBe(0);
 	});
 
 	test('the highlighted marker moves with the cursor', () => {
 		const { view, lines } = createView();
-		expect(lines().join('\n')).toContain('> [x] + 1 Establish');
+		expect(lines().join('\n')).toContain('> [ ] + 2 Remove');
 		view.handleInput('j');
 		const text = lines().join('\n');
-		expect(text).toContain('> [ ] + 2 Remove');
-		expect(text).toContain('    [x] + 1 Establish');
+		expect(text).toContain('> [ ] + 3 Add');
+		expect(text).toContain('    [ ] + 2 Remove');
 	});
 
 
@@ -183,6 +215,8 @@ describe('todos view navigation', () => {
 		const { view, lines } = createView({ reload: () => backlog2 });
 		expect(lines().join('\n')).toContain('[ ] + 2 Remove');
 		view.handleInput('r');
+		expect(lines().join('\n')).not.toContain('Remove starter');
+		view.handleInput('H');
 		expect(lines().join('\n')).toContain('[x] + 2 Remove');
 	});
 
@@ -205,7 +239,7 @@ describe('todos view navigation', () => {
 describe('todos view task expansion', () => {
 	test('o expands the highlighted task to show its body and linked log entries', () => {
 		const { view, lines } = createView();
-		// Cursor starts on task 1, which has a linked completion log entry.
+		view.handleInput('H'); // task 1 has a linked completion log entry
 		view.handleInput('o');
 		expect(view.expandedIds()).toHaveLength(1);
 		let text = lines().join('\n');
@@ -213,7 +247,7 @@ describe('todos view task expansion', () => {
 		expect(text).toContain('✓ 2026-08-10 Replaced the README. Verified: bun test.');
 
 		// Task 2 has a body block but no log entries.
-		view.handleInput('j');
+		view.handleInput('g');
 		view.handleInput('o');
 		expect(view.expandedIds()).toHaveLength(2);
 		text = lines().join('\n');
@@ -230,7 +264,6 @@ describe('todos view task expansion', () => {
 
 	test('expanding a task with no body or log entries only flips the marker', () => {
 		const { view, lines } = createView();
-		view.handleInput('j');
 		view.handleInput('j'); // task 3: no body, no log entries
 		view.handleInput('o');
 		expect(lines().join('\n')).toContain('− 3 Add sign-in.');
@@ -329,7 +362,7 @@ describe('todos view list management', () => {
 		rendered = view.render(100);
 		top = rendered.findIndex((l) => l.includes('┌'));
 		expect(rendered[top]).toContain('⟨b:Confirm⟩');
-		expect(rendered[top + 1]).toContain('Delete task 1');
+		expect(rendered[top + 1]).toContain('Delete task 2');
 		bottom = rendered.findIndex((l) => l.includes('└'));
 		expect(rendered[bottom + 1]).toContain('y: yes · n/esc: no');
 	});
@@ -349,18 +382,17 @@ describe('todos view list management', () => {
 		view.handleInput('e');
 		expect(view.mode()).toBe('form');
 		const form = lines().join('\n');
-		expect(form).toContain('Edit 1 Establish a clean local developer contract.');
-		expect(form).toContain('Establish a clean local developer contract.');
+		expect(form).toContain('Edit 2 Remove starter/demo surfaces.');
+		expect(form).toContain('Remove starter/demo surfaces.');
 		view.handleInput('\r'); // enter starts editing
 		for (const ch of ' (edited)') view.handleInput(ch);
 		view.handleInput('\x13'); // Ctrl+S
 		await flush();
-		expect(lines().join('\n')).toContain('Establish a clean local developer contract. (edited)');
+		expect(lines().join('\n')).toContain('Remove starter/demo surfaces. (edited)');
 	});
 
 	test('e then tab to Body opens the body editor (ctrl+s saves, esc cancels)', async () => {
 		const { view, lines, lastBacklog } = createEditableView();
-		view.handleInput('j'); // task 2 has a one-line body
 		view.handleInput('e');
 		// Tab from Title to Body (read-only), then enter opens the editor.
 		view.handleInput('\t');
@@ -393,7 +425,6 @@ describe('todos view list management', () => {
 
 	test('body editor shows a movable cursor', () => {
 		const { view, lines } = createEditableView();
-		view.handleInput('j'); // task 2 has a one-line body
 		view.handleInput('e');
 		view.handleInput('\t');
 		view.handleInput('\r');
@@ -415,6 +446,7 @@ describe('todos view list management', () => {
 
 	test('e: the form has no Done field; editing a done task keeps it done', async () => {
 		const { view, lines, lastBacklog } = createEditableView();
+		view.handleInput('H');
 		view.handleInput('e'); // task 1 is done
 		expect(lines().join('\n')).not.toContain('Done:');
 		view.handleInput('\r'); // edit Title
@@ -453,7 +485,6 @@ describe('todos view list management', () => {
 
 	test('x deletes the highlighted task after confirmation', async () => {
 		const { view, lines } = createEditableView();
-		view.handleInput('j'); // task 2
 		view.handleInput('x');
 		expect(view.mode()).toBe('confirm');
 		expect(lines().join('\n')).toContain('Delete task 2 "Remove starter/demo surfaces."?');
@@ -476,6 +507,7 @@ describe('todos view list management', () => {
 		await flush();
 		expect(lines()[0]).toContain('category "dossierx"');
 		// The renamed tasks are still shown (the scope tracks the rename).
+		view.handleInput('H');
 		expect(lines().join('\n')).toContain('Establish a clean local developer contract.');
 		expect(lines().join('\n')).toContain('Remove starter/demo surfaces.');
 	});
@@ -532,22 +564,22 @@ describe('todos view list management', () => {
 describe('todos view task move', () => {
 	test('J moves the highlighted task down and keeps it focused', async () => {
 		const { view, lines } = createEditableView();
-		view.handleInput('J'); // task 1
+		view.handleInput('J'); // task 2
 		await flush();
 		const text = lines().join('\n');
 		expect(text).toContain('saved');
-		// Task 1 now sits below task 2 and the cursor follows it.
-		expect(text.indexOf('Remove starter/demo surfaces.')).toBeLessThan(text.indexOf('Establish a clean local developer contract.'));
+		// Task 2 now sits below task 3 and the cursor follows it.
+		expect(text.indexOf('Add sign-in.')).toBeLessThan(text.indexOf('Remove starter/demo surfaces.'));
 		expect(view.cursor()).toBe(1);
 	});
 
 	test('K moves the highlighted task up', async () => {
 		const { view, lines } = createEditableView();
-		view.handleInput('j'); // task 2
+		view.handleInput('j'); // task 3
 		view.handleInput('K');
 		await flush();
 		const text = lines().join('\n');
-		expect(text.indexOf('Remove starter/demo surfaces.')).toBeLessThan(text.indexOf('Establish a clean local developer contract.'));
+		expect(text.indexOf('Add sign-in.')).toBeLessThan(text.indexOf('Remove starter/demo surfaces.'));
 		expect(view.cursor()).toBe(0);
 	});
 
@@ -557,19 +589,21 @@ describe('todos view task move', () => {
 		view.handleInput('J');
 		let text = lines().join('\n');
 		expect(text).toContain('task 4 is already last in the list');
-		expect(view.cursor()).toBe(3);
+		expect(view.cursor()).toBe(2);
 		view.handleInput('g');
 		view.handleInput('K');
 		text = lines().join('\n');
-		expect(text).toContain('task 1 is already first in the list');
+		expect(text).toContain('task 2 is already first in the list');
 		// The order is untouched.
-		expect(text.indexOf('Establish a clean local developer contract.')).toBeLessThan(text.indexOf('Decide migration strategy.'));
+		expect(text.indexOf('Remove starter/demo surfaces.')).toBeLessThan(text.indexOf('Decide migration strategy.'));
 	});
 
 	test('J/K move tasks within the flat list', async () => {
 		const sample = `# ralph v2
 
 T 1 - "Parent."
+T 5 - "Hidden completion."
+D 5
 T 2 - "Child one."
 T 3 - "Child two."
 T 4 - "Other."
@@ -586,7 +620,7 @@ T 4 - "Other."
 				return Promise.resolve(true);
 			}
 		});
-		// Move "Parent." down: it swaps with the next task.
+		// Move past a hidden completion to the next visible task.
 		view.handleInput('J');
 		await flush();
 		let text = view.render(100).join('\n');
@@ -626,7 +660,6 @@ describe('todos view done toggle', () => {
 
 	test('space on an open task prompts for a reason and completes it', async () => {
 		const { view, lines, lastBacklog } = createEditableView();
-		view.handleInput('j'); // task 2 (open)
 		view.handleInput(' ');
 		expect(view.mode()).toBe('reason');
 		let text = lines().join('\n');
@@ -653,6 +686,9 @@ describe('todos view done toggle', () => {
 		view.handleInput('\r');
 		await flush();
 		expect(view.mode()).toBe('browse');
+		expect(lines().join('\n')).not.toContain('Remove starter');
+		expect(lines().join('\n')).toContain('> [ ] + 3 Add');
+		view.handleInput('H');
 		expect(lines().join('\n')).toContain('> [x] + 2 Remove');
 		const entries = lastBacklog()?.listLogEntriesForTask(2) ?? [];
 		expect(entries).toHaveLength(1);
@@ -681,6 +717,7 @@ describe('todos view done toggle', () => {
 		});
 		// Browse: the header title is bold (full opacity).
 		expect(view.render(100)[0]).toContain('⟨b:Ralph backlog');
+		view.handleInput('H');
 		view.handleInput(' '); // task 1 (done) → reopen prompt
 		const rendered = view.render(100);
 		// The header is rendered through the dimmed theme: dim, not bold.
@@ -696,6 +733,7 @@ describe('todos view done toggle', () => {
 
 	test('space on a done task prompts for a reason and reopens it', async () => {
 		const { view, lines, lastBacklog } = createEditableView();
+		view.handleInput('H');
 		view.handleInput(' '); // task 1 (done)
 		expect(lines().join('\n')).toContain('✗ Reopen task 1 — reason:');
 		for (const ch of 'blocked on API access') view.handleInput(ch);
@@ -714,7 +752,6 @@ describe('todos view done toggle', () => {
 
 	test('space with an empty reason refuses to toggle and shows a notice', async () => {
 		const { view, lines } = createEditableView();
-		view.handleInput('j'); // task 2 (open)
 		view.handleInput(' ');
 		view.handleInput('\r');
 		expect(view.mode()).toBe('browse');
@@ -724,7 +761,6 @@ describe('todos view done toggle', () => {
 
 	test('Esc cancels the reason prompt without changing the task', () => {
 		const { view, lines } = createEditableView();
-		view.handleInput('j');
 		view.handleInput(' ');
 		for (const ch of 'nope') view.handleInput(ch);
 		view.handleInput('\x1b');
@@ -806,7 +842,7 @@ describe('todos view popup scrolling', () => {
 	test('page down and page up scroll the window', () => {
 		const { view, lines } = createPopupView(6);
 		expect(view.scrollTop()).toBe(0);
-		expect(lines().join('\n')).toContain('Establish a clean local developer contract.');
+		expect(lines().join('\n')).toContain('Remove starter/demo surfaces.');
 		view.handleInput('\x1b[6~'); // PageDown
 		expect(view.scrollTop()).toBeGreaterThan(0);
 		view.handleInput('\x1b[6~');
@@ -823,14 +859,14 @@ describe('todos view popup scrolling', () => {
 	});
 
 	test('cursor movement scrolls the window to keep the cursor visible', () => {
-		const { view, lines } = createPopupView(6); // body window: 4 rows
+		const { view, lines } = createPopupView(6); // body window: 3 rows
 		for (let i = 0; i < 5; i += 1) view.handleInput('j');
-		expect(view.cursor()).toBe(3); // task 4, the last task
+		expect(view.cursor()).toBe(2); // task 4, the last task
 		expect(view.scrollTop()).toBeGreaterThan(0);
 		expect(lines().join('\n')).toContain('Decide migration strategy.');
 		view.handleInput('g');
 		expect(view.scrollTop()).toBe(0);
-		expect(lines().join('\n')).toContain('Establish a clean local developer contract.');
+		expect(lines().join('\n')).toContain('Remove starter/demo surfaces.');
 	});
 
 	test('page keys scroll away from the cursor without snapping back', () => {

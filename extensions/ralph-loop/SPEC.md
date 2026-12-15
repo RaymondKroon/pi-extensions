@@ -216,8 +216,10 @@ Ralph decision workflow.
 3. **GUI.** User runs bare `/ralph`. Acceptance: the home view shows the
    goal (status-colored, expandable) and the lists with counts; `A`
    add/edits the goal, `D` deletes it, `S` starts the goal loop, enter on a
-   list opens the unchanged task view; `/ralph <file>` opens the same view
-   on that file; the `todos` subcommand no longer exists.
+   list opens the task view; `/ralph <file>` opens the same view on that file.
+   Show open tasks and one completed count by default. H toggles history
+   newest first. Keep original task numbers, expansion and reopening;
+   J/K move open tasks past hidden completions.
 4. **Existing task workflow.** Acceptance: `/ralph start` (task mode),
    categories, imports, pause/stop/resume, decisions, and the task prompts
    behave exactly as before; backlogs without a goal parse and render
@@ -375,7 +377,10 @@ is `docs/ralph-backlog.md`. The consolidation collapsed the parallel
 task/goal/auto code paths to one loop with two orthogonal axes.
 
 - **One backlog tool: `ralph_todo`.** `ralph_auto` is deleted; the auto loop
-  uses `ralph_todo` (the per-session auto backlog). The project's `TODO.ralph`
+  uses `ralph_todo` (the per-session auto backlog). Default lists return
+  counts and open tasks only, including when completions lack notes. The
+  collapsed chat preview shows counts and the selected or next task;
+  expanding shows the full result. The project's `TODO.ralph`
   is gone: every loop and idle read targets the session's ralph file
   (`<session-id>.db` in the global agent directory) — the active loop's
   backlog when a loop is running. Scope for
