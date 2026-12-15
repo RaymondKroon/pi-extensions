@@ -446,12 +446,12 @@ const fakeTheme = {
 };
 
 /** Read the current status-bar line rendered by the ralph-loop-status widget. */
-function statusLine(widgets: Map<string, unknown>, width = 400): string {
+function statusLine(widgets: Map<string, unknown>, width = 400, theme = fakeTheme): string {
 	const widget = widgets.get('ralph-loop-status') as
 		| ((tui: unknown, theme: unknown) => { render: (width: number) => string[] })
 		| undefined;
 	expect(widget).toBeFunction();
-	const lines = (widget as (tui: unknown, theme: unknown) => { render: (width: number) => string[] })({}, fakeTheme).render(width);
+	const lines = (widget as (tui: unknown, theme: unknown) => { render: (width: number) => string[] })({}, theme).render(width);
 	return lines.join(' ').trim();
 }
 
@@ -6229,6 +6229,11 @@ describe('ralph-loop extension (auto mode)', () => {
 		// the context budget, so the headroom matters before a start.
 		expect(statusLine(fakeCtx.widgets)).toContain('context: █░░░░░░░░░ 10% / 50%');
 		expect(statusLine(fakeCtx.widgets, 25)).toContain('context: █░░░░░ 10% / 50%');
+		const colored = statusLine(fakeCtx.widgets, 80, {
+			...fakeTheme,
+			fg: (color, text) => `\x1b[${color === 'dim' ? 90 : 36}m${text}\x1b[39m`
+		});
+		expect(colored).toContain('░\x1b[39m \x1b[90m10% / 50%\x1b[39m');
 	});
 
 	test('a stopped goal loop shows the auto setting instead of the stale goal marker', async () => {

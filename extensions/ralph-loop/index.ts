@@ -2360,7 +2360,8 @@ export default function (pi: ExtensionAPI) {
 				render(width: number): string[] {
 					const cells = Math.max(3, Math.min(10, width - visibleWidth(context) - 10));
 					const meter = contextMeter(usage, theme, cells);
-					const line = `${status} · context: ${meter} ${context}`;
+					// The meter resets the foreground, so explicitly restore the status color.
+					const line = `${status} · context: ${meter} ${theme.fg('dim', context)}`;
 					return wrapStatusSegments(line, width).map((part) => rightAlign(theme.fg('dim', part), width));
 				}
 			}),
