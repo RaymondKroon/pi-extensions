@@ -36,7 +36,7 @@ repository; the pi core is untouched.
 - `/ralph set-goal <file>`: set the backlog's goal from a file (the file's
   content is the goal; a leading H1 heading marker is stripped). Targets the active loop's backlog or the session's ralph file;
   replaces an open goal, refuses claimed/done goals.
-- A `ralph_goal` tool: `propose`, `show`, `checkpoint`, `complete`,
+- A `ralph_goal` tool: `draft`, `propose`, `show`, `checkpoint`, `complete`,
   `withdraw` — separate from `ralph_todo`.
 - User approval gate for goal completion, reusing the existing decision
   workflow (`blockLoop` / `ralph_request_decision` pattern).
@@ -85,13 +85,22 @@ Ralph decision workflow.
   `deleteGoal()`, `claimGoal(evidence)`, `confirmGoal()`,
   `withdrawGoal(note)`, `setGoalCheckpoint(note, iteration)`.
 - **`ralph_goal` tool** targets the active loop's backlog, else the
-  session's ralph file. The tool is available before startup: `show` works
-  anywhere and `propose` offers a new goal for user editing and explicit
-  confirmation when idle or running an auto loop without an existing goal.
+  session's ralph file. While idle or running auto without a saved goal,
+  `draft` updates a temporary preview for chat refinement. `show` reads the
+  saved goal or, absent one, the full draft. `propose` and `/ralph draft`
+  offer editing and explicit confirmation. In the terminal, a scrollable
+  Markdown review keeps actions visible at any scroll position. Y confirms,
+  E edits and returns to review, N/Esc keeps the draft for chat. Enter
+  alone never starts a goal. RPC uses the native editor and confirmation.
+  Esc in the editor keeps the previous draft; declining confirmation keeps
+  submitted edits. Display formatting never changes the goal text.
+  `/ralph draft discard`, reload and session changes clear the preview.
+  Drafts are never written to the backlog.
   A switch previews open tasks and keeps the entire session backlog and
   Auto mode setting. Cancelling or declining leaves auto work running.
-  Only a confirmed draft may start the goal loop, at settle after checking
-  for aborts and intervening loop, backlog or commit policy changes. Never
+  Only a confirmed proposal can start the goal loop, at settle for a tool
+  call or directly for the idle user command. Check for aborts and
+  intervening loop, backlog or commit policy changes. Never
   switch a paused, blocked, stopping or cycling loop. No authorization
   survives a reload. Other mutations require an active goal loop. Both
   tools serialize writes per backlog.

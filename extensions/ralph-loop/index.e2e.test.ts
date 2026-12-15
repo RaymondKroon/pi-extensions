@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
 	createAgentSession,
 	DefaultResourceLoader,
+	initTheme,
 	ModelRuntime,
 	SessionManager,
 	type AgentSession
 } from '@earendil-works/pi-coding-agent';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { Backlog } from './backlog.ts';
+import { stripVTControlCharacters } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -757,6 +759,20 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		}
 	);
 
+	// Drive the actual overlay with scripted keystrokes instead of mocking confirmation.
+	function reviewDialogs(dialogs: string[], ...keys: string[]) {
+		initTheme();
+		return async (factory: (tui: unknown, theme: unknown, bindings: unknown, done: (value: string) => void) =>
+			{ render(width: number): string[]; handleInput(data: string): void }) => {
+			let answer: string | undefined;
+			const component = factory({ terminal: { rows: 24 }, requestRender() {} },
+				{ fg: (_: string, text: string) => text, bold: (text: string) => text }, undefined, value => { answer = value; });
+			dialogs.push(stripVTControlCharacters(component.render(84).join('\n')));
+			component.handleInput(keys.shift() ?? '\x1b');
+			return answer;
+		};
+	}
+
 	test('interactive goal proposal starts from edited text in a real agent session', { timeout: 15000 }, async () => {
 		const edited = 'Render the shopping cart on mobile';
 		endpoint = startMockEndpoint([
@@ -769,13 +785,13 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			mode: 'tui',
 			uiContext: {
 				notify: noop, setStatus: noop, setWidget: noop, setHeader: noop,
-				editor: async (_title: string, value: string) => { dialogs.push(value); return edited; },
-				confirm: async (_title: string, value: string) => { dialogs.push(value); return true; }
+				editor: async () => edited,
+				custom: reviewDialogs(dialogs, 'e', 'y')
 			}
 		});
 		await sess.prompt('Propose a Ralph goal for the cart.');
 		await waitFor(() => endpoint!.requests.length >= 2, 'goal iteration', 8000);
-		expect(dialogs[0]).toBe('Build a cart');
+		expect(dialogs[0]).toContain('Build a cart');
 		expect(dialogs[1]).toContain(edited);
 		const prompt = lastUserText(endpoint!.requests[1]!.body);
 		expect(prompt).toContain('Run the Ralph goal loop');
@@ -798,7 +814,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			uiContext: {
 				notify: noop, setStatus: noop, setWidget: noop, setHeader: noop,
 				editor: async () => 'Show cart totals on mobile',
-				confirm: async (title: string, text: string) => { dialogs.push(title, text); return true; }
+				custom: reviewDialogs(dialogs, 'e', 'y')
 			}
 		});
 		await sess.prompt('Record the totals task, then propose a goal for the cart.');

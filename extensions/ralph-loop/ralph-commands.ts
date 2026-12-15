@@ -5,6 +5,7 @@ export const RALPH_COMMANDS = [
 	{ value: 'rollover', usage: 'rollover [--now | --cancel]', description: 'Schedule a new session for the active loop, move now, or cancel.' },
 	{ value: 'import', usage: 'import <file | session-id> [--category <name>] [--all | --goal] [--force]', description: 'Import Markdown TODOs or a Ralph backlog into the session backlog.' },
 	{ value: 'set-goal', usage: 'set-goal <file.md>', description: 'Set the goal from a Markdown file.' },
+	{ value: 'draft', usage: 'draft [discard]', description: 'Edit and review the current goal draft, or discard it without starting.' },
 	{ value: 'approve', usage: 'approve', description: 'Accept the claimed goal and finish the goal loop.' },
 	{ value: 'reject', usage: 'reject <reason>', description: 'Reopen the claimed goal with your feedback and continue working.' },
 	{ value: 'review', usage: 'review', description: 'Show the pending decision or the claimed goal and its evidence.' },

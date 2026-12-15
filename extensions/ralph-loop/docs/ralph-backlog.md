@@ -140,19 +140,40 @@ Idempotent; refuses to overwrite a non-ralph file.
 ralph file — the active loop's backlog when a loop is running). The goal is
 the user's contract: the model cannot edit an existing goal.
 
+### draft
+When the user wants to develop a goal together, use `draft` with the full
+objective and acceptance criteria in `body`. This updates a short preview
+above the chat input without opening a dialog, writing the backlog or
+starting a loop. While idle or in an auto loop, take feedback in chat and
+revise the draft as often as needed. Use `show` to recover the full text.
+Keep the objective short. Separate sections with blank lines and give
+each acceptance criterion its own bullet.
+
 ### propose
-When the user asks for a new goal, call this action alone while idle or
-during an auto loop. Supply a nonempty `body` with the objective and
-acceptance criteria:
+When the user is ready to review a new goal, call this action alone while
+idle or during an auto loop. Omit `body` to review the current draft, or
+supply the full objective and acceptance criteria:
 
 ```json
-{"action":"propose","body":"Support mobile checkout.\n- At 390px the total and Pay button are visible together."}
+{"action":"propose","body":"Support mobile checkout.\n\n## Acceptance criteria\n\n- At 390px the total and Pay button are visible together."}
 ```
 
-The user can edit the draft, then confirm or decline it. Confirmation saves
-the edited goal and starts the goal loop when the turn ends. An existing goal
-cannot be replaced. For a noninteractive start use `--ralph-goal`. Only the
-user can approve completion later.
+In the terminal, the user reviews a formatted draft with pinned actions.
+Use **↑/↓**, **PgUp/PgDn** or **Home/End** to scroll. Fullscreen terminals
+also support the mouse wheel and clickable actions.
+
+- **Y** saves the reviewed text and starts the goal loop when the turn ends.
+  Only the user can approve completion later. A proposal cannot replace an
+  existing goal. For a noninteractive start use `--ralph-goal`.
+- **E** edits the original Markdown. Submitting edits returns to review;
+  it does not start the goal. Esc in the editor keeps the previous draft.
+- **N or Esc** returns the draft to chat for refinement. Don't reopen
+  review until the user asks. RPC clients use their editor and confirmation
+  dialogs instead.
+- **`/ralph draft`** lets the user reopen the full draft and confirm a
+  start directly. **`/ralph draft discard`** clears the preview and draft.
+  This temporary draft is cleared on reload or session change; discarding
+  it does not erase the conversation.
 
 **Switching from auto:** No manual stop is needed. The confirmation shows
 task counts and previews open tasks by list. All lists, completed tasks and
@@ -163,8 +184,8 @@ invalidates confirmation. Don't propose while paused, waiting for a decision,
 stopping, handing off, or running a task or goal loop.
 
 ### show
-Prints the goal's status, body, evidence, and checkpoint. Works
-anywhere (no active loop needed).
+Prints the goal's status, body, evidence, and checkpoint. If there is no
+saved goal, shows any current draft instead. No active loop needed.
 
 ### checkpoint
 Goal loop only. Replaces the single goal checkpoint — the durable state of

@@ -4310,9 +4310,89 @@ GE "All routes render."
 		extension(fake.pi as never);
 		const ui = createFakeCtx(dir);
 		await fake.fire('session_start', ui.ctx, { reason: 'startup' });
+		// Exercise the standard editor/confirm fallback as well as the terminal overlay.
+		ui.ctx.mode = 'rpc';
 		const propose = (body = 'Draft') => goalTool(fake).execute('g', { action: 'propose', body }, undefined, undefined, ui.ctx);
 		return { fake, ui, propose };
 	}
+
+	function draftPreview(ui: FakeCtx, width = 80) {
+		const widget = ui.widgets.get('ralph-goal-draft') as
+			((tui: unknown, theme: unknown) => { render(width: number): string[] }) | undefined;
+		return widget?.({}, fakeTheme).render(width).join('\n');
+	}
+
+	test('Esc keeps the draft visible and chat can refine it without reopening review', async () => {
+		const { fake, ui, propose } = await proposalSession();
+		const run = (params: Record<string, unknown>) => goalTool(fake).execute('g', params, undefined, undefined, ui.ctx);
+		Object.assign(ui.ctx, { hasUI: true });
+		const editors: string[] = [];
+		Object.assign(ui.ctx.ui, {
+			editor: async (_title: string, value: string) => {
+				editors.push(value);
+				return editors.length === 1 ? undefined : value;
+			},
+			confirm: async () => true
+		});
+		const original = 'Checkout\n- Pay by card';
+		expect((await propose(original)).content[0].text).toContain(original);
+		await fake.fire('agent_settled', ui.ctx);
+		expect(draftPreview(ui)).toContain('Goal draft: Checkout');
+		expect(draftPreview(ui)).toContain('Type changes in chat');
+		expect(draftPreview(ui)).toContain('/ralph draft');
+		expect((await run({ action: 'show' })).content[0].text).toContain(original);
+
+		const revised = original + '\n- Pay by bank\n- Show a receipt\n- Test mobile';
+		await run({ action: 'draft', body: revised });
+		expect(editors).toEqual([original]);
+		expect(draftPreview(ui)).toContain('Pay by bank');
+		expect(draftPreview(ui)).toContain('+2 more lines');
+		expect((await run({ action: 'show' })).content[0].text).toContain(revised);
+		expect(fake.userMessages).toHaveLength(0);
+		expect(existsSync(autoFile())).toBe(false);
+
+		await run({ action: 'propose' });
+		expect(editors).toEqual([original, revised]);
+		expect(existsSync(autoFile())).toBe(false);
+		await fake.fire('agent_settled', ui.ctx);
+		expect(readBacklog().goal()?.body).toBe(revised);
+		expect(draftPreview(ui)).toBeUndefined();
+		expect(fake.userMessages).toHaveLength(1);
+	});
+
+	test('declining confirmation keeps submitted edits; /ralph draft reviews them again before starting', async () => {
+		const { fake, ui, propose } = await proposalSession();
+		Object.assign(ui.ctx, { hasUI: true });
+		Object.assign(ui.ctx.ui, { editor: async () => 'My edited goal', confirm: async () => false });
+		await propose();
+		await fake.fire('agent_settled', ui.ctx);
+		expect(draftPreview(ui)).toContain('My edited goal');
+		expect(existsSync(autoFile())).toBe(false);
+		Object.assign(ui.ctx.ui, {
+			editor: async (_title: string, value: string) => { expect(value).toBe('My edited goal'); return value; },
+			confirm: async () => true
+		});
+		await fake.commands.get('ralph')!.handler('draft', ui.ctx);
+		expect(readBacklog().goal()?.body).toBe('My edited goal');
+		expect(fake.userMessages).toHaveLength(1);
+		expect(draftPreview(ui)).toBeUndefined();
+	});
+
+	test('discard and session changes clear drafts without saving or starting', async () => {
+		const { fake, ui, propose } = await proposalSession();
+		Object.assign(ui.ctx, { hasUI: true });
+		Object.assign(ui.ctx.ui, { editor: async () => undefined });
+		await propose();
+		await fake.commands.get('ralph')!.handler('draft discard', ui.ctx);
+		expect(draftPreview(ui)).toBeUndefined();
+		await fake.commands.get('ralph')!.handler('draft', ui.ctx);
+		expect(ui.notifications.at(-1)?.message).toContain('No goal draft');
+		await propose();
+		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+		expect(draftPreview(ui)).toBeUndefined();
+		expect(existsSync(autoFile())).toBe(false);
+		expect(fake.userMessages).toHaveLength(0);
+	});
 
 	test('proposal uses the edited text and starts only after confirmation and settle', async () => {
 		const { fake, ui, propose } = await proposalSession();
@@ -4345,6 +4425,23 @@ GE "All routes render."
 		Object.assign(ui.ctx.ui, { editor: async () => 'Edited goal', confirm: async () => true });
 		return { ...session, command };
 	}
+
+	test('terminal review can edit, return to chat, and reopen without retyping the goal', async () => {
+		const { fake, ui, propose, command } = await autoProposalSession();
+		ui.ctx.mode = 'tui';
+		ui.customResultQueue.push('edit', 'chat');
+		await propose();
+		expect(ui.customFactories).toHaveLength(2);
+		expect(draftPreview(ui)).toContain('Edited goal');
+		expect(readBacklog().goal()).toBeUndefined();
+		await fake.fire('agent_settled', ui.ctx);
+		expect(statusLine(ui.widgets)).toContain('Ralph (auto): on');
+		ui.customResultQueue.push('start');
+		await command('draft');
+		expect(statusLine(ui.widgets)).toContain('Ralph (goal): on');
+		expect(readBacklog().goal()?.body).toBe('Edited goal');
+		expect(draftPreview(ui)).toBeUndefined();
+	});
 
 	test('an approved auto switch keeps every list and starts only the edited goal at settle', async () => {
 		const { fake, ui, propose, command } = await autoProposalSession();
@@ -4382,6 +4479,7 @@ GE "All routes render."
 			const result = await propose();
 			expect(result.terminate).toBe(false);
 			expect(result.content[0].text).toContain('cancelled');
+			expect(draftPreview(ui)).toContain(edited ?? 'Draft');
 			await fake.fire('agent_settled', ui.ctx);
 			expect(readBacklog().render()).toBe(before);
 			expect(statusLine(ui.widgets)).toContain('Ralph (auto): on');
@@ -5601,6 +5699,7 @@ describe('ralph-loop extension (/ralph home view)', () => {
 			'rollover',
 			'import',
 			'set-goal',
+			'draft',
 			'approve',
 			'reject',
 			'review',
