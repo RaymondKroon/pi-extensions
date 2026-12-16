@@ -209,9 +209,15 @@ Saving a draft or returning to chat from review **pauses auto work**.
 Messages refine the draft without resuming the backlog, even after reload.
 Use `/ralph draft` to review and confirm the goal, or `/ralph resume`
 to continue auto work instead. Discarding the draft leaves an active loop
-paused; the next message resumes it as usual. An abort, loop transition
-or backlog change invalidates confirmation. Other pauses, pending decisions,
-stops, handoffs, task loops and goal loops still prevent a switch.
+paused; the next message resumes it as usual. The user can also run
+`/ralph draft` directly from an ordinary auto pause (including after
+Escape or reload). No need to resume the old work first. Returning to
+chat from review keeps auto paused for refinement.
+
+An abort, loop transition or backlog change invalidates confirmation.
+Pending decisions, stops, handoffs, task loops and goal loops still prevent
+a switch. If a paused auto loop has a queued handoff, finish it or run
+`/ralph stop` while idle, then `/ralph draft`. Stopping keeps the draft.
 
 ### show
 Shows the current draft, including a follow-up to an approved goal. Otherwise

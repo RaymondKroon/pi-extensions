@@ -3212,7 +3212,7 @@ export default function (pi: ExtensionAPI) {
 	// A draft is a conversation, not extra input for the current auto task.
 	const keepDraftInChat = (ctx: ExtensionContext, body: string, returnedToChat = false) => {
 		setGoalDraft(ctx, body, returnedToChat);
-		if (state?.enabled && !state.paused) {
+		if (state?.enabled && !pausedForDraft()) {
 			pauseLoop(ctx, 'Ralph auto paused for goal drafting. Use /ralph draft to review or /ralph resume to continue auto.', 'draft');
 		} else {
 			updateStatus(ctx);
@@ -3221,15 +3221,24 @@ export default function (pi: ExtensionAPI) {
 
 	// Only a confirmed follow-up can archive an approved goal. Do not hold the
 	// backlog lock across user input; revalidate at the actual start.
-	const reviewGoal = async (ctx: ExtensionContext, body: string | undefined, action: 'draft' | 'propose', signal?: AbortSignal): Promise<ConfirmedGoal | undefined> => {
+	const reviewGoal = async (ctx: ExtensionContext, body: string | undefined, action: 'draft' | 'propose' | 'review-draft', signal?: AbortSignal): Promise<ConfirmedGoal | undefined> => {
 		if (!body?.trim()) throw new Error(`${action} requires a non-empty body with the objective and acceptance criteria.`);
 		const source = state;
 		if (confirmedGoal || (source?.enabled && source.mode !== 'auto')) {
 			throw new Error('A Ralph loop is already active or starting.');
 		}
 		const switching = source?.enabled;
-		if (switching && ((source.paused && !pausedForDraft()) || source.blocked || source.stopRequested || source.cycleQueued || source.rolloverRequested || loopEscapePending)) {
-			throw new Error('Propose a goal when the auto loop is running normally, not paused, blocked, stopping or handing off.');
+		if (switching) {
+			if (source.blocked) throw new Error('Ralph is waiting for a decision. See /ralph review before switching goals.');
+			if (source.stopRequested) throw new Error('Ralph is stopping. Retry /ralph draft once it stops.');
+			if (source.cycleQueued || source.rolloverRequested || loopEscapePending || deferredFreshIteration || pendingRalphCompaction) {
+				throw new Error('Ralph is handing off auto work. Finish the handoff or use /ralph stop before /ralph draft.');
+			}
+			// Only the idle user command can reopen an existing draft from
+			// an ordinary pause (including pauses saved before draftPaused).
+			if (source.paused && !pausedForDraft() && action !== 'review-draft') {
+				throw new Error('Propose when auto is running, not paused. The user can reopen a saved draft with /ralph draft.');
+			}
 		}
 		if (!ctx.hasUI) throw new Error('Goal proposals require interactive review. Use --ralph-goal or /ralph set-goal instead.');
 		signal?.throwIfAborted();
@@ -5964,7 +5973,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify('Goal draft discarded.', 'info');
 				} else {
 					try {
-						const proposal = await reviewGoal(ctx, body, 'propose');
+						const proposal = await reviewGoal(ctx, body, 'review-draft');
 						if (proposal) await withBacklogLock(proposal.todoPath, () => startLoop(ctx, { goal: true }, proposal));
 					} catch (error) {
 						ctx.ui.notify(error instanceof Error ? error.message : String(error), 'warning');

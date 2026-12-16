@@ -4688,6 +4688,48 @@ GE "All routes render."
 		expect(await fake.fire('input', ui.ctx, { source: 'interactive', text: 'Continue' })).toMatchObject({ action: 'transform' });
 	});
 
+	test('/ralph draft reviews a saved draft from an ordinary auto pause without resuming work', async () => {
+		const { fake, ui, command, propose } = await autoProposalSession();
+		await goalTool(fake).execute('g', { action: 'draft', body: 'Saved draft' }, undefined, undefined, ui.ctx);
+		await command('resume');
+		await command('pause');
+		ui.branchEntries.push(...fake.entries);
+		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+		const turns = fake.userMessages.length;
+		const before = readBacklog().render();
+		await expect(propose()).rejects.toThrow('not paused');
+		ui.ctx.mode = 'tui';
+		ui.customResultQueue.push({ action: 'chat', commitPolicy: 'task' });
+		await command('draft');
+		expect(ui.customFactories).toHaveLength(1);
+		expect(readBacklog().render()).toBe(before);
+		expect(await fake.fire('input', ui.ctx, { source: 'interactive', text: 'Clarify the scope' })).toBeUndefined();
+		expect(lastState(fake)).toMatchObject({ paused: true, draftPaused: true });
+		expect(fake.userMessages).toHaveLength(turns);
+		ui.customResultQueue.push({ action: 'start', commitPolicy: 'task' });
+		await command('draft');
+		expect(readBacklog().goal()?.body).toBe('Saved draft');
+		expect(fake.userMessages).toHaveLength(turns + 1);
+		expect(statusLine(ui.widgets)).toContain('Ralph (goal): on');
+	});
+
+	test('/ralph draft cannot bypass an outstanding handoff while paused', async () => {
+		const { fake, ui, command } = await autoProposalSession();
+		await goalTool(fake).execute('g', { action: 'draft', body: 'Saved draft' }, undefined, undefined, ui.ctx);
+		await command('resume');
+		await command('pause');
+		ui.usagePercent.value = 75;
+		await fake.fire('agent_settled', ui.ctx);
+		expect(lastState(fake)).toMatchObject({ paused: true, cycleQueued: true });
+		await command('draft');
+		expect(ui.notifications.at(-1)?.message).toContain('/ralph stop before /ralph draft');
+		expect(readBacklog().goal()).toBeUndefined();
+		expect(draftPreview(ui)).toContain('Saved draft');
+		await command('stop');
+		await command('draft');
+		expect(readBacklog().goal()?.body).toBe('Edited goal');
+	});
+
 	test('cancelling the draft or declining the switch ends the turn and pauses auto', async () => {
 		const { fake, ui, propose } = await autoProposalSession();
 		const before = readBacklog().render();

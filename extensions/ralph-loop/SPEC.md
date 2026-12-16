@@ -124,8 +124,10 @@ Ralph decision workflow.
   Only a confirmed proposal can start the goal loop, at settle for a tool
   call or directly for the idle user command. Check for aborts and
   intervening loop, backlog or commit policy changes. Never
-  switch a blocked, stopping or cycling loop. Only a pause for the
-  current draft permits review and switching. No authorization
+  switch a blocked, stopping or cycling loop. Model proposals during a
+  pause require the current draft pause. The idle user can also reopen a
+  saved draft from an ordinary auto pause with `/ralph draft`, without
+  resuming work. Returning to chat makes it a draft pause. No authorization
   survives a reload. Other mutations require an active goal loop. Both
   tools serialize writes per backlog.
 - **GUI:** the popup machinery (popup box, form, confirm, input/reason,
