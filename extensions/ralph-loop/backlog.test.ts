@@ -1369,6 +1369,42 @@ describe('file persistence (open/save)', () => {
 		rmSync(dir, { recursive: true, force: true });
 	});
 
+	test('a v3 backlog archives approval and completed work on follow-up, not open work', () => {
+		beforeEach();
+		const path = join(dir, 'session.db');
+		const original = populated();
+		original.setGoalCheckpoint('Ready for review', 4);
+		const receipt = { goal: 'hash', revision: 'abc', observations: [], checks: [] };
+		expect(() => original.startFollowUp('Next')).toThrow('approved');
+		original.claimGoal('Tests green', receipt);
+		expect(() => original.startFollowUp('Next')).toThrow('approved');
+		original.confirmGoal();
+		original.save(path);
+		const { Database } = require('bun:sqlite');
+		const db = new Database(path);
+		db.exec('DROP TABLE goal_history; UPDATE ralph_schema SET version = 3');
+		db.close();
+		const backlog = Backlog.open(path);
+		expect(backlog.goalHistoryCount()).toBe(0);
+		expect(backlog.goal()?.receipt).toEqual(receipt);
+		expect(() => backlog.startFollowUp(' ')).toThrow('body');
+		backlog.startFollowUp('Next');
+		backlog.save(path);
+		const reopened = Backlog.open(path);
+		expect(reopened.goal()).toEqual({ status: 'open', body: 'Next', evidence: null, checkpoint: null, checkpointIteration: null });
+		expect(reopened.listTasks()).toEqual(original.listTasks().filter(task => !task.done));
+		expect(reopened.listLogEntries()).toEqual(original.listLogEntries().filter(entry => entry.taskId !== 1));
+		expect(reopened.sources()).toEqual(['TODO.md']);
+		expect(reopened.goalHistoryCount()).toBe(1);
+		expect(reopened.archivedGoal(0)).toMatchObject({
+			goal: original.goal(), tasks: original.listTasks().filter(task => task.done), entries: original.listLogEntriesForTask(1)
+		});
+		expect(reopened.archivedGoal(1)).toBeUndefined();
+		expect(reopened.findTaskByNumber('1')?.id).toBe(2);
+		expect(reopened.searchTasks('Replaced the starter README')).toEqual([]);
+		afterEach();
+	});
+
 	test('open throws ENOENT for a missing file', () => {
 		beforeEach();
 		expect(() => Backlog.open(join(dir, 'missing.ralph'))).toThrow(/ENOENT/);
@@ -1585,7 +1621,7 @@ describe('file persistence (open/save)', () => {
 		const marker = check.prepare("SELECT version FROM ralph_schema WHERE name = 'ralph'").get() as { version: number };
 		const columns = (check.prepare('PRAGMA table_info(goal)').all() as Array<{ name: string }>).map((c) => c.name);
 		check.close();
-		expect(marker.version).toBe(3);
+		expect(marker.version).toBe(4);
 		expect(columns).toContain('receipt');
 		expect(columns).not.toContain('title');
 		rmSync(dir, { recursive: true, force: true });

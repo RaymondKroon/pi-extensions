@@ -1543,6 +1543,15 @@ function legacyDraft(ctx: ExtensionContext): string | undefined {
 	}
 }
 
+function blocksGoalDraft(status: GoalStatus | undefined): boolean {
+	return status === 'open' || status === 'claimed';
+}
+
+function proposalSnapshot(backlog: Backlog): string {
+	// The text representation omits SQLite-only verification receipts.
+	return evidenceKey('proposal', JSON.stringify([backlog.render(), backlog.goal(), backlog.goalHistoryCount()]));
+}
+
 interface ConfirmedGoal {
 	/** State is replaced on every transition. Only this exact loop may be switched. */
 	source: RalphState | undefined;
@@ -2457,7 +2466,7 @@ export default function (pi: ExtensionAPI) {
 			throw new Error(`could not write ${todoPath}: ${error instanceof Error ? error.message : String(error)}`);
 		}
 		refreshCounts(backlog, category);
-		if (goalDraft && goalState && todoPath === autoTodoPath(ctx)) setGoalDraft(ctx);
+		if (goalDraft && blocksGoalDraft(goalState) && todoPath === autoTodoPath(ctx)) setGoalDraft(ctx);
 		updateStatus(ctx);
 	};
 
@@ -3195,8 +3204,8 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	// A proposal never updates an existing goal. Do not hold the backlog lock
-	// across user input; revalidate the reviewed snapshot at the actual start.
+	// Only a confirmed follow-up can archive an approved goal. Do not hold the
+	// backlog lock across user input; revalidate at the actual start.
 	const reviewGoal = async (ctx: ExtensionContext, body: string | undefined, action: 'draft' | 'propose', signal?: AbortSignal): Promise<ConfirmedGoal | undefined> => {
 		if (!body?.trim()) throw new Error(`${action} requires a non-empty body with the objective and acceptance criteria.`);
 		const source = state;
@@ -3212,7 +3221,8 @@ export default function (pi: ExtensionAPI) {
 		const todoPath = autoTodoPath(ctx);
 		if (switching && source.todoPath !== todoPath) throw new Error('The active auto loop belongs to a different session backlog.');
 		const backlog = draftBacklog(todoPath);
-		if (backlog.goal()) {
+		const previous = backlog.goal();
+		if (blocksGoalDraft(previous?.status)) {
 			if (goalDraft) setGoalDraft(ctx);
 			throw new Error('This session already has a goal. Only the user can edit it in /ralph.');
 		}
@@ -3220,15 +3230,18 @@ export default function (pi: ExtensionAPI) {
 			setGoalDraft(ctx, body.trim(), goalDraft?.returnedToChat);
 			return;
 		}
-		const snapshot = evidenceKey('proposal', backlog.render());
+		const snapshot = proposalSnapshot(backlog);
 		const counts = backlog.counts();
 		const configuredCommitPolicy = config.commitPolicy;
 		let commitPolicy = configuredCommitPolicy;
-		const context = counts.total ? `Keeps all lists (${counts.open} open / ${counts.total} tasks). ` : '';
+		const context = previous
+			? `Archives the approved goal, its evidence and ${counts.completed} completed task${counts.completed === 1 ? '' : 's'} in Goal history. ` +
+				(counts.open ? `Carries over ${counts.open} open task${counts.open === 1 ? '' : 's'}. ` : 'Starts a fresh plan. ')
+			: counts.total ? `Keeps all lists (${counts.open} open / ${counts.total} tasks). ` : '';
 		const summary = `${context}Completion still requires your approval.`;
-		const tasks = switching ? backlog.listTasks().filter(task => !task.done).map(task =>
+		const tasks = switching || previous ? backlog.listTasks().filter(task => !task.done).map(task =>
 			`• ${task.category ? `[${task.category}] ` : ''}${task.title}`) : [];
-		const title = switching ? 'Switch from the auto loop to this goal?' : 'Save this goal and start Ralph?';
+		const title = switching ? 'Switch from the auto loop to this goal?' : previous ? 'Archive the approved goal and start this one?' : 'Save this goal and start Ralph?';
 		let edited = body.trim();
 		let accepted = false;
 		const checkSession = () => {
@@ -3278,7 +3291,7 @@ export default function (pi: ExtensionAPI) {
 		name: 'ralph_goal',
 		label: 'Ralph goal',
 		description:
-			`When the user asks to create a goal while idle or in auto, call propose alone to open review as soon as the goal is clear, including after clarifications. No separate permission to show review is needed. Use draft for unresolved questions or chat-only refinement. After cancellation wait for the user to request review again. Use a short objective, blank line, then ## Acceptance criteria with one bullet per criterion. Show reads the goal or draft. Omit body on propose to review the current draft. Only user confirmation starts or switches to the goal loop, keeping all lists. Use complete only in an iteration that started in re-evaluation. After the last task, finish recording and stop for automatic review. Submit evidence in a note and optional visual/manual observations. Report known failures as open tasks. Only the user can /ralph approve. See ${REFERENCE_DOC}.`,
+			`When the user asks to create a goal while idle or in auto, call propose alone to open review as soon as the goal is clear, including after clarifications. No separate permission to show review is needed. Use draft for unresolved questions or chat-only refinement. After cancellation wait for the user to request review again. Use a short objective, blank line, then ## Acceptance criteria with one bullet per criterion. Show reads the goal or draft. Omit body on propose to review the current draft. Only user confirmation starts or switches to the goal loop. After approval, draft the next goal in the same session; confirming it archives the approved goal and completed tasks, keeping open work. Use complete only in an iteration that started in re-evaluation. After the last task, finish recording and stop for automatic review. Submit evidence in a note and optional visual/manual observations. Report known failures as open tasks. Only the user can /ralph approve. See ${REFERENCE_DOC}.`,
 		parameters: Type.Object({
 			action: Type.Union([
 				Type.Literal('draft'),
@@ -3324,14 +3337,14 @@ export default function (pi: ExtensionAPI) {
 			return withBacklogLock(todoPath, async () => {
 				let backlog = params.action === 'show' && goalDraft ? draftBacklog(todoPath) : await loadTargetBacklog(todoPath, 'ralph_goal');
 				const goal = backlog.goal();
-				if (goal && goalDraft) setGoalDraft(ctx);
+				if (blocksGoalDraft(goal?.status) && goalDraft) setGoalDraft(ctx);
 
 				let mutated = false;
 				let output: string;
 				let finding: string | undefined;
 				switch (params.action) {
 					case 'show': {
-						if (!goal) {
+						if (goalDraft || !goal) {
 							output = goalDraft ? `Goal draft (not started):\n${goalDraft.body}` : `No goal in ${todoPath}.`;
 							break;
 						}
@@ -3930,12 +3943,13 @@ export default function (pi: ExtensionAPI) {
 				// the loop state is set.
 				if (goal) {
 					if (proposal) {
-						if (todoPath !== proposal.todoPath || backlog.goal() || config.commitPolicy !== proposal.configuredCommitPolicy ||
-							evidenceKey('proposal', backlog.render()) !== proposal.snapshot) {
+						if (todoPath !== proposal.todoPath || blocksGoalDraft(goalStatus(backlog)) || config.commitPolicy !== proposal.configuredCommitPolicy ||
+							proposalSnapshot(backlog) !== proposal.snapshot) {
 							ctx.ui.notify('Ralph backlog or settings changed during review. Propose the goal again.', 'warning');
 							return;
 						}
-						backlog.setGoal(proposal.body);
+						if (backlog.goal()) backlog.startFollowUp(proposal.body);
+						else backlog.setGoal(proposal.body);
 					}
 					const goalRecord = backlog.goal();
 					if (!goalRecord) {
@@ -3977,7 +3991,7 @@ export default function (pi: ExtensionAPI) {
 				backlog.save(todoPath);
 			}
 			const counts = refreshCounts(backlog, category);
-			if ((goalDraft || proposal) && goalState) setGoalDraft(ctx);
+			if ((goalDraft || proposal) && blocksGoalDraft(goalState)) setGoalDraft(ctx);
 			const next: RalphState = {
 				enabled: true,
 				todoPath,
@@ -4205,7 +4219,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (savedDraft) {
 			try {
-				if (!draftBacklog(autoTodoPath(ctx)).goal()) displayGoalDraft(ctx, savedDraft);
+				if (!blocksGoalDraft(goalStatus(draftBacklog(autoTodoPath(ctx))))) displayGoalDraft(ctx, savedDraft);
 			} catch {
 				ctx.ui.notify('Could not check the session backlog to restore the Ralph draft.', 'warning');
 			}

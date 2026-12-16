@@ -90,8 +90,8 @@ export const LEGACY_RALPH_HEADER = '# ralph v1';
 
 /** The ralph_schema marker row: identifies a SQLite file as a ralph backlog. */
 const RALPH_SCHEMA_NAME = 'ralph';
-/** v1 databases carry a legacy goal title column; open() migrates them (the title becomes the body when the goal has none). */
-const RALPH_SCHEMA_VERSION = 3;
+/** v2 removed goal titles, v3 added receipts, v4 adds approved goal history. */
+const RALPH_SCHEMA_VERSION = 4;
 
 /** The SQLite file header (magic) every .db file starts with. */
 const SQLITE_MAGIC = Buffer.from('SQLite format 3\0');
@@ -167,6 +167,14 @@ export interface Goal {
 	checkpointIteration: number | null;
 }
 
+/** SQLite-only history, separate from the active plan and its numbering. */
+export interface ArchivedGoal {
+	archivedAt: string;
+	goal: Goal;
+	tasks: Task[];
+	entries: CompletionEntry[];
+}
+
 export interface BacklogCounts {
 	open: number;
 	total: number;
@@ -211,6 +219,10 @@ CREATE TABLE meta (
 	value TEXT NOT NULL,
 	position INTEGER NOT NULL
 );
+CREATE TABLE goal_history (
+	id INTEGER PRIMARY KEY,
+	snapshot TEXT NOT NULL
+);
 CREATE TABLE goal (
 	id INTEGER PRIMARY KEY CHECK (id = 1),
 	status TEXT NOT NULL DEFAULT 'open',
@@ -252,6 +264,7 @@ function writeSqliteFile(source: SqliteDb, path: string): void {
 		copyTable('completion_entries', ['id', 'task_id', 'date', 'note', 'kind', 'position']);
 		copyTable('meta', ['id', 'key', 'value', 'position']);
 		copyTable('goal', ['id', 'status', 'body', 'evidence', 'receipt', 'checkpoint', 'checkpoint_iteration']);
+		copyTable('goal_history', ['id', 'snapshot']);
 	} finally {
 		target.close();
 	}
@@ -319,6 +332,7 @@ export class Backlog {
 		copyTable('meta', ['id', 'key', 'value', 'position']);
 		const version = fileDb.prepare('SELECT version FROM ralph_schema').get() as { version: number };
 		copyTable('goal', ['id', 'status', 'body', 'evidence', ...(version.version >= 3 ? ['receipt'] : []), 'checkpoint', 'checkpoint_iteration']);
+		if (version.version >= 4) copyTable('goal_history', ['id', 'snapshot']);
 		// v1 → v2: the goal's title column is dropped; a title-only goal
 		// keeps its text as the body.
 		try {
@@ -857,6 +871,16 @@ export class Backlog {
 		};
 	}
 
+	goalHistoryCount(): number {
+		return (this.db.prepare('SELECT COUNT(*) AS n FROM goal_history').get() as { n: number }).n;
+	}
+
+	/** Zero-based, newest first. Only decode the selected history page. */
+	archivedGoal(index: number): ArchivedGoal | undefined {
+		const row = this.db.prepare('SELECT snapshot FROM goal_history ORDER BY id DESC LIMIT 1 OFFSET ?').get(index) as { snapshot: string } | undefined;
+		return row ? JSON.parse(row.snapshot) : undefined;
+	}
+
 	/** Source files that were imported into this backlog (M source records). */
 	sources(): string[] {
 		return this.listMeta()
@@ -905,6 +929,32 @@ export class Backlog {
 			this.db.prepare('INSERT INTO goal (id, status, body) VALUES (1, ?, ?)').run('open', text);
 		}
 		return this.goal()!;
+	}
+
+	/** Replace an approved goal only after review. One save publishes both the
+	 * archive and the new plan. Open work keeps its IDs, checkpoints and logs. */
+	startFollowUp(body: string): void {
+		const goal = this.requireGoal();
+		if (goal.status !== 'done') throw new Error('Only an approved goal can be archived.');
+		if (!body.trim()) throw new Error('a goal body is required');
+		const tasks = this.listTasks().filter(task => task.done);
+		const completed = new Set(tasks.map(task => task.id));
+		const snapshot: ArchivedGoal = {
+			archivedAt: nowCompletedAt(), goal, tasks,
+			entries: this.listLogEntries().filter(entry => completed.has(entry.taskId))
+		};
+		this.db.exec('BEGIN');
+		try {
+			this.db.prepare('INSERT INTO goal_history (snapshot) VALUES (?)').run(JSON.stringify(snapshot));
+			this.db.exec('DELETE FROM completion_entries WHERE task_id IN (SELECT id FROM tasks WHERE done = 1)');
+			this.db.exec('DELETE FROM tasks WHERE done = 1');
+			this.deleteGoal();
+			this.setGoal(body);
+			this.db.exec('COMMIT');
+		} catch (error) {
+			this.db.exec('ROLLBACK');
+			throw error;
+		}
 	}
 
 	/** Delete the goal (with its evidence and checkpoint). */

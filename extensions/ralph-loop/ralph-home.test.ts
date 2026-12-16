@@ -104,6 +104,51 @@ function createHomeWith(options: Partial<RalphHomeOptions>) {
 // Mutations go through an async mutate callback; let the rebuild land.
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
+describe('goal history', () => {
+	test('H browses read-only archived goals newest first, including notes, then returns to Home', () => {
+		const backlog = Backlog.parse(SAMPLE);
+		backlog.complete('1');
+		backlog.addLogEntry({ task: '1', note: 'Verified routes.', kind: 'done', date: '2026-09-10' });
+		backlog.claimGoal('First approval');
+		backlog.confirmGoal();
+		backlog.startFollowUp('Second goal');
+		backlog.claimGoal('Second approval');
+		backlog.confirmGoal();
+		backlog.startFollowUp('Current goal');
+		const { view, lines, started, closed } = createHome({ backlog });
+		const home = lines(140).join('\n');
+		expect(home).toContain('H: Goal history');
+		view.handleInput('H');
+		expect(view.mode()).toBe('history');
+		expect(lines().join('\n')).toContain('Goal history · 1/2');
+		expect(lines().join('\n')).toContain('Second approval');
+		view.handleInput('\x1b[C');
+		const old = lines().join('\n');
+		expect(old).toContain('Goal history · 2/2');
+		expect(old).toContain('First approval');
+		expect(old).toContain('[dossier] First task.');
+		expect(old).toContain('Verified routes.');
+		expect(old).not.toContain('Second task.');
+		for (const key of ['A', 'D', 'S', 'y']) view.handleInput(key);
+		expect(started).toEqual([]);
+		expect(backlog.goal()?.body).toBe('Current goal');
+		view.handleInput('\x1b[D');
+		expect(lines().join('\n')).toContain('Second approval');
+		view.handleInput('\x1b');
+		expect(lines(140).join('\n')).toBe(home);
+		expect(closed()).toBe(false);
+
+		const small = createHomeWith({ backlog, height: () => 8 });
+		small.view.handleInput('H');
+		small.view.handleInput('\x1b[C');
+		expect(small.lines(36)).toHaveLength(8);
+		for (let i = 0; i < 10; i++) small.view.handleInput('\x1b[6~');
+		const end = small.lines(36);
+		expect(end.join('\n')).toContain('Verified routes.');
+		expect(end.every(line => visibleWidth(line) <= 36)).toBe(true);
+	});
+});
+
 describe('home command help', () => {
 	test('lists all commands without executing them and returns to the same Home selection', () => {
 		const { view, lines, opened, closed } = createHome();

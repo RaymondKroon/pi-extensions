@@ -9,7 +9,7 @@ The `ralph_goal` tool is available before a loop starts. If `ralph_todo`
 is unavailable, start a loop with `/ralph start` to activate the other tools.
 
 The ralph-format backlog is a SQLite database (marker table
-`ralph_schema(name='ralph', version=1)`); the extension marks the format —
+`ralph_schema(name='ralph', version=4)`); the extension marks the format —
 `.db` is the database, the legacy `.ralph` name is the line-oriented text
 format, auto-migrated to a `.db` file when opened. `ralph_todo` is its only
 interface: never read or modify the file by any other means (no file tools, no
@@ -175,7 +175,7 @@ also support the mouse wheel and clickable actions.
   the draft. To change the default, use `/ralph config`.
 - **Y** saves the reviewed text and starts the goal loop when the turn ends.
   Only the user can approve completion later. A proposal cannot replace an
-  existing goal. For a noninteractive start use `--ralph-goal`.
+  open goal or one awaiting approval. For a noninteractive start use `--ralph-goal`.
 - **E** edits the original Markdown. Submitting edits returns to review;
   it does not start the goal. Esc in the editor keeps the previous draft.
 - **N or Esc** returns the draft to chat for refinement. Don't reopen
@@ -188,17 +188,29 @@ also support the mouse wheel and clickable actions.
   For older sessions, `/ralph draft` can recover the last draft from a
   successful Ralph tool reply. Recovery never starts a loop by itself.
 
+**After approval:** Draft the next goal in the same Pi session. Drafting,
+editing or cancelling leaves the approved goal and task list untouched.
+Confirming the follow-up archives the approved goal, evidence, verification
+receipt, completed tasks and their logs together. The new goal starts at
+**0/0** with a fresh plan unless there is open work added since approval.
+Review shows those open tasks; they carry over with their notes and checkpoints.
+Archived tasks don't count toward the new plan or its task numbers.
+
+In `/ralph` Home, press **H** for read-only **Goal history**. Use **←/→**
+for newer/older goals, **j/k** or **PgUp/PgDn** to scroll, and **Esc** to
+return. Inside a task list, **H** still toggles completed tasks in that list.
+
 **Switching from auto:** No manual stop is needed. The confirmation shows
-task counts and previews open tasks by list. All lists, completed tasks and
-checkpoints stay in the session backlog. Every open task becomes part of
+task counts and previews open tasks by list. Except for the archive on a
+follow-up, the entire backlog stays active. Every open task becomes part of
 the plan. The Auto mode setting stays unchanged. Cancelling or declining
 leaves the auto loop running. An abort, loop transition or backlog change
 invalidates confirmation. Don't propose while paused, waiting for a decision,
 stopping, handing off, or running a task or goal loop.
 
 ### show
-Prints the goal's status, body, evidence, and checkpoint. If there is no
-saved goal, shows any current draft instead. No active loop needed.
+Shows the current draft, including a follow-up to an approved goal. Otherwise
+prints the saved goal's status, body, evidence, and checkpoint. No active loop needed.
 
 ### checkpoint
 Goal loop only. Replaces the single goal checkpoint — the durable state of

@@ -4701,6 +4701,97 @@ GE "All routes render."
 		expect(fake.userMessages).toHaveLength(0);
 	});
 
+	test('approval allows a new draft; only confirmed start archives the old plan and resets planning', async () => {
+		const { fake, ui } = await proposalSession();
+		const command = (args: string) => fake.commands.get('ralph')!.handler(args, ui.ctx);
+		const run = (params: Record<string, unknown>) => goalTool(fake).execute('g', params, undefined, undefined, ui.ctx);
+		await writeFile(autoFile(), GOAL_OPEN_TASKS_DONE);
+		await command('start --goal');
+		await run({ action: 'complete', note: 'Verified all routes.' });
+		await command('approve');
+		const approved = readBacklog().goal();
+		expect(approved?.status).toBe('done');
+		const before = await readFile(autoFile());
+		Object.assign(ui.ctx, { hasUI: true });
+		const body = 'Make the pipeline easier to change';
+		await run({ action: 'draft', body });
+		expect((await run({ action: 'show' })).content[0].text).toContain(body);
+		Object.assign(ui.ctx.ui, {
+			editor: async (_: string, value: string) => value,
+			confirm: async (title: string, message: string) => {
+				expect(title).toContain('Archive the approved goal');
+				expect(message).toContain('1 completed task in Goal history');
+				expect(message).toContain('Starts a fresh plan');
+				return false;
+			}
+		});
+		await run({ action: 'propose' });
+		await fake.fire('agent_settled', ui.ctx);
+		expect(await readFile(autoFile())).toEqual(before);
+		ui.branchEntries.push(...fake.entries);
+		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+		expect(draftPreview(ui)).toContain(body);
+		Object.assign(ui.ctx.ui, { confirm: async () => true });
+		await command('draft');
+		const fresh = readBacklog();
+		expect(fresh.goal()).toMatchObject({ status: 'open', body, evidence: null });
+		expect(fresh.goalHistoryCount()).toBe(1);
+		expect(fresh.archivedGoal(0)?.goal).toEqual(approved);
+		expect(fresh.archivedGoal(0)?.tasks[0]?.title).toBe('Port the routes.');
+		expect(fresh.counts().total).toBe(0);
+		expect(statusLine(ui.widgets)).toContain('task: 0/0');
+		expect(draftPreview(ui)).toBeUndefined();
+		expect(fake.userMessages.at(-1)?.text).toContain('Decompose the goal into small, ordered tasks');
+		expect(fake.userMessages.at(-1)?.text).not.toContain('Port the routes.');
+		await expect(run({ action: 'complete', note: 'Too early' })).rejects.toThrow('re-evaluation');
+		const todo = fake.tools.get('ralph_todo') as { execute: (...args: unknown[]) => Promise<unknown> };
+		await todo.execute('t', { action: 'add', title: 'Simplify pipeline' }, undefined, undefined, ui.ctx);
+		expect(statusLine(ui.widgets)).toContain('task: 1/1');
+		expect(readBacklog().findTaskByNumber('1')?.title).toBe('Simplify pipeline');
+		expect(readBacklog().archivedGoal(0)?.goal).toEqual(approved);
+	});
+
+	test('a confirmed follow-up rechecks the approved backlog at settle, then carries only reviewed open work', async () => {
+		const { fake, ui, propose } = await proposalSession();
+		const previous = Backlog.parse(GOAL_DONE + '\nT 1 Web "Finished"\nD 1\n');
+		previous.save(autoFile());
+		Object.assign(ui.ctx, { hasUI: true });
+		const messages: string[] = [];
+		Object.assign(ui.ctx.ui, {
+			editor: async () => 'Follow-up',
+			confirm: async (_: string, message: string) => { messages.push(message); return true; }
+		});
+		await propose();
+		previous.addTask({ category: 'API', title: 'Keep this open' });
+		previous.setCheckpoint('2', 'Already started', 1);
+		previous.save(autoFile());
+		await fake.fire('agent_settled', ui.ctx);
+		expect(ui.notifications.at(-1)?.message).toContain('changed during review');
+		expect(readBacklog().goalHistoryCount()).toBe(0);
+		expect(readBacklog().render()).toBe(previous.render());
+		await propose();
+		expect(messages[1]).toContain('[API] Keep this open');
+		expect(messages[1]).not.toContain('Finished');
+		expect(readBacklog().goal()?.status).toBe('done');
+		await fake.fire('agent_settled', ui.ctx);
+		expect(readBacklog().goalHistoryCount()).toBe(1);
+		expect(readBacklog().listTasks()).toEqual([previous.findTaskByNumber('2')!]);
+		expect(fake.userMessages.at(-1)?.text).toContain('You are executing the goal');
+	});
+
+	test('open and claimed goals cannot be displaced by a draft or proposal', async () => {
+		const { fake, ui, propose } = await proposalSession();
+		Object.assign(ui.ctx, { hasUI: true });
+		for (const content of [GOAL_OPEN_TASKS_DONE, GOAL_CLAIMED]) {
+			const existing = Backlog.parse(content);
+			existing.save(autoFile());
+			await expect(goalTool(fake).execute('g', { action: 'draft', body: 'New goal' }, undefined, undefined, ui.ctx)).rejects.toThrow('already has a goal');
+			await expect(propose()).rejects.toThrow('already has a goal');
+			expect(readBacklog().goalHistoryCount()).toBe(0);
+			expect(readBacklog().goal()).toEqual(existing.goal());
+		}
+	});
+
 	test('an interrupted approval is consumed; a concurrent goal cannot be overwritten', async () => {
 		const { fake, ui, propose } = await proposalSession();
 		Object.assign(ui.ctx, { hasUI:true });

@@ -71,7 +71,7 @@ Ralph decision workflow.
   start validation, the done check, cycle triggers, and prompts branch on
   mode.
 - **The goal lives in the backlog file.** The on-disk format is a SQLite
-  database (marker table `ralph_schema(name='ralph', version=1)`); the
+  database (marker table `ralph_schema(name='ralph', version=4)`); the
   extension marks the format — `.db` is the SQLite database, the legacy
   `.ralph` name is the line-oriented text format (v1/v2, M/G/T/B/D/C/L
   records), parsed only for auto-migration of old files (opening one writes
@@ -85,12 +85,12 @@ Ralph decision workflow.
   `deleteGoal()`, `claimGoal(evidence)`, `confirmGoal()`,
   `withdrawGoal(note)`, `setGoalCheckpoint(note, iteration)`.
 - **`ralph_goal` tool** targets the active loop's backlog, else the
-  session's ralph file. While idle or running auto without a saved goal,
+  session's ralph file. While idle or running auto without an open or claimed goal,
   `draft` previews the objective, criteria count and review command for chat
   refinement. For goal creation, guide the model to propose once questions
   are resolved. Draft-only requests and dismissed reviews stay in chat
-  until the user asks for review. `show` reads the
-  saved goal or, absent one, the full draft. `propose` and `/ralph draft`
+  until the user asks for review. `show` reads the full draft if present,
+  otherwise the saved goal. `propose` and `/ralph draft`
   offer editing and explicit confirmation. In the terminal, a full-screen
   themed background hides the transcript behind a centered, scrollable
   Markdown review. Actions stay visible at any scroll position. Y confirms,
@@ -109,8 +109,15 @@ Ralph decision workflow.
   clear it durably. On branches without draft entries, an explicit
   `/ralph draft` may recover draft text from the last successful draft or
   proposal tool result. Never infer consent from historical messages.
-  A switch previews open tasks and keeps the entire session backlog and
-  Auto mode setting. Cancelling or declining leaves auto work running.
+  A switch previews open tasks and keeps the Auto mode setting. Cancelling
+  or declining leaves auto work running and the backlog unchanged.
+- **Follow-up after approval.** Only a confirmed follow-up replaces a `done`
+  goal. In the same atomic save, archive the approved goal, receipt, evidence,
+  completed tasks and their logs in SQLite `goal_history`, and create the new
+  `open` goal. Archive rows are read-only (Home **H**, newest first) and excluded
+  from the active plan, numbering and counts. Keep any open tasks, checkpoints
+  and linked logs; preview them before confirmation. With none, start in
+  planning at 0/0. A first proposal without a prior goal keeps all tasks.
   Only a confirmed proposal can start the goal loop, at settle for a tool
   call or directly for the idle user command. Check for aborts and
   intervening loop, backlog or commit policy changes. Never

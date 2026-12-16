@@ -16,8 +16,10 @@
 // trigger. Goal mutations flow through the host's mutate callback, the
 // same parse → mutate → render → write discipline as the todos view.
 
-import { getKeybindings, truncateToWidth, visibleWidth, wrapTextWithAnsi, type TUI } from '@earendil-works/pi-tui';
-import { Backlog, type Goal } from './backlog.ts';
+import { stripVTControlCharacters } from 'node:util';
+import { getKeybindings, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type TUI } from '@earendil-works/pi-tui';
+import { Backlog, type ArchivedGoal, type Goal } from './backlog.ts';
+import { reviewSummary } from './verification.ts';
 import { RALPH_COMMANDS } from './ralph-commands.ts';
 import {
 	createModeController,
@@ -28,6 +30,26 @@ import {
 	type RalphViewKeybindings,
 	type RalphViewTheme
 } from './view-kit.ts';
+
+/** Plain text only: historical evidence must not control the terminal. */
+function historyText({ archivedAt, goal, tasks, entries }: ArchivedGoal): string {
+	const lines = [`Archived ${archivedAt}`, '', goal.body ?? '', '', 'Approval evidence', goal.evidence ?? 'No note.'];
+	if (goal.receipt) lines.push(reviewSummary(goal.receipt));
+	if (goal.checkpoint) lines.push(`Checkpoint: ${goal.checkpoint}`);
+	lines.push('', `Completed tasks (${tasks.length})`);
+	const notes = new Map<number, string[]>();
+	for (const entry of entries) {
+		const log = notes.get(entry.taskId) ?? [];
+		log.push(`  ${entry.kind === 'done' ? '✓' : '✗'} ${entry.date ? entry.date + ' ' : ''}${entry.note}`);
+		notes.set(entry.taskId, log);
+	}
+	for (const task of tasks) {
+		lines.push(`✓ ${task.category ? '[' + task.category + '] ' : ''}${task.title}`);
+		if (task.body) lines.push(task.body);
+		for (const note of notes.get(task.id) ?? []) lines.push(note);
+	}
+	return stripVTControlCharacters(lines.join('\n'));
+}
 
 /** Filled cells show the share of the model window used, not the cycle threshold. */
 export function contextMeter(usage: number | undefined, theme: RalphViewTheme, cells = 10): string {
@@ -95,7 +117,7 @@ export interface RalphHome {
 	cursor(): number;
 	/** Whether the goal row is expanded (test hook). */
 	expanded(): boolean;
-	/** Current input mode: browse | help | input | reason | form | confirm | editor (test hook). */
+	/** Current input mode: browse | help | history | input | reason | form | confirm | editor (test hook). */
 	mode(): string;
 }
 
@@ -140,9 +162,19 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 	let cursor = 0;
 	let scrollTop = 0;
 	let expanded = false;
-	let helpScroll: number | undefined;
-	let helpMaxScroll = 0;
-	let helpPageSize = 1;
+	// Help and goal history share the same read-only scroll controls.
+	let reader: { scroll: number; index?: number; text?: string } | undefined;
+	let maxScrollLine = 0;
+	let pageSize = 1;
+	const openHistory = (index: number) => {
+		if (index < 0 || index >= backlog.goalHistoryCount()) return;
+		try {
+			const archived = backlog.archivedGoal(index);
+			if (archived) reader = { scroll: 0, index, text: historyText(archived) };
+		} catch {
+			reader = { scroll: 0, index, text: 'Could not read this archived goal.' };
+		}
+	};
 	// Transient feedback for the last mutation, cleared on the next key.
 	let notice: string | undefined;
 	// The host theme, swapped for a dimmed variant while a popup is open so
@@ -347,6 +379,7 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 
 	const footerSegments = (action?: RalphDashboard['action']): string[] => {
 		const segments = ['jk: move', 'enter: open list', '?: Help'];
+		if (backlog.goalHistoryCount()) segments.push('H: Goal history');
 		if (options.onConfig) segments.push('c: config');
 		if (action && options.onLoopAction) segments.push(`p: ${action}`);
 		const hasGoal = state.selectable.some((row) => row.kind === 'goal');
@@ -364,7 +397,7 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 	const footerLines = (width: number, action?: RalphDashboard['action']): string[] => {
 		const segments = footerSegments(action);
 		if (width < 96 && options.onConfig) {
-			return ['Enter: open · ?: Help · q: quit', `c: config${action ? ` · p: ${action}` : ''} · r: reload`]
+			return [backlog.goalHistoryCount() ? 'Enter: open · H: Goal history · ?: Help · q: quit' : 'Enter: open · ?: Help · q: quit', `c: config${action ? ` · p: ${action}` : ''} · r: reload`]
 				.map(line => truncateToWidth(theme.fg('dim', line), width));
 		}
 		return layoutFooter(segments, width, (text) => theme.fg('dim', text));
@@ -520,46 +553,52 @@ export function createRalphHome(options: RalphHomeOptions): RalphHome {
 		return lines;
 	};
 
-	const renderHelp = (width: number): string[] => {
-		const header = truncateToWidth(theme.bold('Ralph commands'), width);
-		const footer = layoutFooter(['j/k: scroll', 'PgUp/PgDn: page', 'Esc: back'], width, (text) => theme.fg('dim', text));
-		const commands = [
+	const renderReader = (width: number, page: NonNullable<typeof reader>): string[] => {
+		const title = page.index === undefined ? 'Ralph commands' : `Goal history · ${page.index + 1}/${backlog.goalHistoryCount()}`;
+		const header = truncateToWidth(theme.bold(title), width);
+		const hints = ['j/k: scroll', 'PgUp/PgDn: page', 'Esc: back'];
+		if (page.index !== undefined) hints.unshift('←/→: newer/older');
+		const footer = layoutFooter(hints, width, text => theme.fg('dim', text));
+		const lines = page.text !== undefined ? wrapTextWithAnsi(page.text, width) : [
 			...wrapTextWithAnsi('/ralph [file] — Open Ralph Home for the session or a backlog file.', width),
 			...wrapTextWithAnsi(footerSegments(options.dashboard?.().action).join(' · '), width),
 			...RALPH_COMMANDS.flatMap(({ usage, description }) => wrapTextWithAnsi(`/ralph ${usage} — ${description}`, width))
 		];
 		const height = options.height?.();
-		helpPageSize = height === undefined ? commands.length : Math.max(1, height - 1 - footer.length);
-		helpMaxScroll = Math.max(0, commands.length - helpPageSize);
-		helpScroll = Math.min(helpScroll ?? 0, helpMaxScroll);
-		const body = commands.slice(helpScroll, helpScroll + helpPageSize);
-		while (body.length < helpPageSize) body.push('');
+		pageSize = height === undefined ? lines.length : Math.max(1, height - 1 - footer.length);
+		maxScrollLine = Math.max(0, lines.length - pageSize);
+		page.scroll = Math.min(page.scroll, maxScrollLine);
+		const body = lines.slice(page.scroll, page.scroll + pageSize);
+		while (body.length < pageSize) body.push('');
 		return [header, ...body, ...footer];
 	};
 
 	const view: RalphHome = {
 		cursor: () => cursor,
 		expanded: () => expanded,
-		mode: () => helpScroll === undefined ? modes.mode().kind : 'help',
+		mode: () => !reader ? modes.mode().kind : reader.index === undefined ? 'help' : 'history',
 		render(width: number): string[] {
-			if (helpScroll !== undefined) return renderHelp(width);
+			if (reader) return renderReader(width, reader);
 			if (modes.mode().kind === 'browse') return browseLines(width);
 			return compositePopup(width, (maxHeight) => renderModeBody(width, modes.mode(), options.theme, maxHeight));
 		},
 		handleInput(data: string): void {
-			if (helpScroll !== undefined) {
-				if (data === 'q' || data === '?' || keybindings.matches(data, 'tui.select.cancel')) helpScroll = undefined;
-				else if (data === 'j' || keybindings.matches(data, 'tui.select.down')) helpScroll = Math.min(helpMaxScroll, helpScroll + 1);
-				else if (data === 'k' || keybindings.matches(data, 'tui.select.up')) helpScroll = Math.max(0, helpScroll - 1);
-				else if (keybindings.matches(data, 'tui.select.pageDown')) helpScroll = Math.min(helpMaxScroll, helpScroll + helpPageSize);
-				else if (keybindings.matches(data, 'tui.select.pageUp')) helpScroll = Math.max(0, helpScroll - helpPageSize);
+			if (reader) {
+				if (data === 'q' || data === (reader.index === undefined ? '?' : 'H') || keybindings.matches(data, 'tui.select.cancel')) reader = undefined;
+				else if (reader.index !== undefined && matchesKey(data, Key.right)) openHistory(reader.index + 1);
+				else if (reader.index !== undefined && matchesKey(data, Key.left)) openHistory(reader.index - 1);
+				else if (data === 'j' || keybindings.matches(data, 'tui.select.down')) reader.scroll = Math.min(maxScrollLine, reader.scroll + 1);
+				else if (data === 'k' || keybindings.matches(data, 'tui.select.up')) reader.scroll = Math.max(0, reader.scroll - 1);
+				else if (keybindings.matches(data, 'tui.select.pageDown')) reader.scroll = Math.min(maxScrollLine, reader.scroll + pageSize);
+				else if (keybindings.matches(data, 'tui.select.pageUp')) reader.scroll = Math.max(0, reader.scroll - pageSize);
 				else return;
 				options.requestRender();
 				return;
 			}
 			if (modes.handleInput(data)) return;
-			if (data === '?') {
-				helpScroll = 0;
+			if (data === '?' || data === 'H') {
+				if (data === '?') reader = { scroll: 0 };
+				else openHistory(0);
 				options.requestRender();
 				return;
 			}
