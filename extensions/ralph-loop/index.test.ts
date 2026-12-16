@@ -3706,6 +3706,7 @@ T 1 - "Port the routes."
 		const run = (params: Record<string, unknown>) =>
 			goalTool(fake).execute('t', params, undefined, undefined, fakeCtx.ctx);
 
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph (goal): reviewing goal');
 		// Claim: the loop blocks on the approval gate and the status shows claimed.
 		const result = await run({ action: 'complete', note: 'All criteria verified: bun test green.' });
 		expect(result.terminate).toBe(true);
@@ -3736,11 +3737,11 @@ T 1 - "Port the routes."
 		expect(reply).toMatchObject({ action: 'transform', text: expect.stringContaining('action "withdraw"') });
 		await run({ action: 'withdraw', note: 'The new framework migration is missing.' });
 
-		expect(statusLine(fakeCtx.widgets)).toContain('Ralph (goal): on');
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph (goal): reviewing goal');
 		expect(statusLine(fakeCtx.widgets)).toContain('goal: open');
 		await fake.commands.get('ralph')!.handler('status', fakeCtx.ctx);
 		const message = fakeCtx.notifications.at(-1)?.message ?? '';
-		expect(message).toContain('Ralph goal loop is active · iteration 1/10 · task: 1/1 (done) (iteration 1) · goal: open');
+		expect(message).toContain('Ralph goal loop is active · reviewing goal · iteration 1/10 · task: 1/1 (done) (iteration 1) · goal: open');
 		expect(message).toMatch(ROLLOVER_PROGRESS_PATTERN);
 	});
 
@@ -5324,6 +5325,17 @@ T 2 - "Port the state."
 			todo: (params: Record<string, unknown>) => todo.execute('t', params, undefined, undefined, fakeCtx.ctx)
 		};
 	}
+
+	test('goal review status gives way to a pause or newly discovered work', async () => {
+		const { fake, fakeCtx, todo } = await startGoalLoopWith(GOAL_OPEN_TASKS_DONE);
+		const command = fake.commands.get('ralph')!.handler;
+		await command('pause', fakeCtx.ctx);
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph (goal): paused');
+		await command('resume', fakeCtx.ctx);
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph (goal): reviewing goal');
+		await todo({ action: 'complete', task: '1', kind: 'reopen', note: 'Missing route' });
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph (goal): on');
+	});
 
 	test('the goal loop waits after settling and stops on user approval', async () => {
 		const { fake, fakeCtx, run } = await startGoalLoopWith(GOAL_OPEN_TASKS_DONE);
@@ -8275,13 +8287,18 @@ M list "Plan"
 		// without this cycle the finished plan with context headroom would
 		// never reach the re-evaluation prompt (the stall the policy fixes).
 		await tool.execute('t', { action: 'complete', task: '1', note: 'done' }, undefined, undefined, fakeCtx.ctx);
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph (goal): goal review pending');
 		fakeCtx.usagePercent.value = 10;
 		await fake.fire('agent_settled', fakeCtx.ctx);
 		expect(fake.userMessages.at(-1)!.text).toContain('Finish up now');
+		expect(statusLine(fakeCtx.widgets)).not.toContain('reviewing goal');
 
 		await fake.fire('agent_settled', fakeCtx.ctx);
 		await flush();
 		expect(fake.userMessages.at(-1)!.text).toContain('This is a re-evaluation iteration');
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph (goal): reviewing goal');
+		await fake.fire('message_update', fakeCtx.ctx);
+		expect(statusLine(fakeCtx.widgets)).toContain('Ralph (goal): reviewing goal');
 	});
 
 	const GOAL_PERMANENT_TASK = `# ralph v2

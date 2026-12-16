@@ -237,6 +237,9 @@ Goal loop only. The iteration must have **started in re-evaluation**, even
 without configured checks. An empty plan means planning, not review. After
 completing the last task, finish recording and stop. Ralph automatically
 starts a fresh review iteration. Verify every acceptance criterion there.
+The status bar shows **goal review pending** after the last task, then
+**reviewing goal** while the agent checks the criteria in the fresh iteration.
+**Waiting** with `goal: claimed` means it's your turn to review the evidence.
 
 The goal must still be `open` with no open tasks. Supply verification evidence
 in `note`. A claim pauses the loop for the user's approval.

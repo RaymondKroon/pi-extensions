@@ -2374,6 +2374,13 @@ export default function (pi: ExtensionAPI) {
 		if (next.length !== active.length || next.some((name, index) => name !== active[index])) pi.setActiveTools(next);
 	};
 
+	// The last task can finish before the fresh review iteration begins.
+	// Use live counts as well as the baseline: review may uncover more work.
+	const goalReviewStatus = () => {
+		if (state?.mode !== 'goal' || goalState !== 'open' || !taskCount?.done) return;
+		return baselineGoalPhase(state) === 're-evaluation' ? 'reviewing goal' : 'goal review pending';
+	};
+
 	const loopStatusWord = () => {
 		if (state?.blocked) return 'waiting';
 		if (state?.paused) return 'paused';
@@ -2382,8 +2389,11 @@ export default function (pi: ExtensionAPI) {
 			return tasklessGoal(state, taskCount?.total ?? 0) ? 'checkpointing' : 'finishing';
 		}
 		if (state?.stopRequested) return 'stopping';
-		if (state?.cycleQueued || freshIterationPending) return 'starting';
-		return state?.rolloverRequested ? 'on (rollover: next cycle)' : 'on';
+		if (state?.cycleQueued) return 'starting';
+		const review = goalReviewStatus();
+		if (freshIterationPending && !review) return 'starting';
+		const activity = review ?? 'on';
+		return state?.rolloverRequested ? `${activity} (rollover: next cycle)` : activity;
 	};
 
 	const updateStatus = (ctx: ExtensionContext) => {
@@ -5306,8 +5316,9 @@ export default function (pi: ExtensionAPI) {
 		const auto = autoModeEnabled();
 		const usage = contextUsageFraction(ctx);
 		const word = loopStatusWord();
+		const title = word === 'on' ? 'Running' : word[0]!.toUpperCase() + word.slice(1);
 		const status = active
-			? `${word === 'on' ? 'Running' : word[0]!.toUpperCase() + word.slice(1)} · ${active.mode}`
+			? (word.includes('goal') ? title : `${title} · ${active.mode}`)
 			: auto ? (goalDraft ? 'Idle · auto paused for draft' : 'Idle · auto armed') : 'Idle · auto off';
 		return {
 			status,
@@ -6188,6 +6199,7 @@ export default function (pi: ExtensionAPI) {
 			if (command === 'status') {
 				const loopName =
 					state?.mode === 'goal' ? 'Ralph goal loop' : state?.mode === 'auto' ? 'Ralph auto loop' : 'Ralph loop';
+			const review = goalReviewStatus();
 			// The session's rollover-limit progress: the current measurements
 			// (`measureSessionHealth`). The "auto rollover disabled" note makes
 			// explicit that the limits only trip the automatic trigger — a manual
@@ -6217,7 +6229,7 @@ export default function (pi: ExtensionAPI) {
 									? `${loopName} will stop after the current iteration`
 									: state.cycleQueued
 										? `${loopName} is starting a fresh iteration`
-										: `${loopName} is active · iteration ${state.iteration}/${state.maxIterations}${taskCount ? ` · task: ${taskCount.current}/${taskCount.total}${taskCount.done ? ' (done)' : ''} (iteration ${state.taskIteration})` : ''}${state.mode === 'goal' && goalState ? ` · goal: ${goalState}` : ''}${state.continuedFrom ? ` · continued from session ${state.continuedFrom.sessionId} (iteration ${state.continuedFrom.iteration} carried over)` : ''}`) + progressStatus(state) +
+										: `${loopName} is active${review ? ` · ${review}` : ''} · iteration ${state.iteration}/${state.maxIterations}${taskCount ? ` · task: ${taskCount.current}/${taskCount.total}${taskCount.done ? ' (done)' : ''} (iteration ${state.taskIteration})` : ''}${state.mode === 'goal' && goalState ? ` · goal: ${goalState}` : ''}${state.continuedFrom ? ` · continued from session ${state.continuedFrom.sessionId} (iteration ${state.continuedFrom.iteration} carried over)` : ''}`) + progressStatus(state) +
 					// Shown in every loop-active state (paused, blocked, cycle boundary, and
 					// running): the rollover limits are decided at the boundaries, where the
 					// limits matter most.

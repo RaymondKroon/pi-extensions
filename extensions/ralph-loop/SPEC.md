@@ -154,7 +154,9 @@ Ralph decision workflow.
   in re-evaluation, even without configured checks. Finishing the final task
   during planning, execution or recording does not qualify. An early claim
   leaves the goal open. Finish recording and stop; the normal phase change
-  starts review in a fresh context.
+  starts review in a fresh context. With all tasks done, distinguish
+  `goal review pending` from `reviewing goal` in the status bar. Recording,
+  pauses and waiting for user approval take precedence.
 - **Initial plan:** start execution in the same context under both policies.
   With open work and budget left, a clean stop after planning earns one
   continuation. An empty follow-up pauses. Keep a fresh context for review.
