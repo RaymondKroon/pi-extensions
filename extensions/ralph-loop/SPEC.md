@@ -109,8 +109,11 @@ Ralph decision workflow.
   clear it durably. On branches without draft entries, an explicit
   `/ralph draft` may recover draft text from the last successful draft or
   proposal tool result. Never infer consent from historical messages.
-  A switch previews open tasks and keeps the Auto mode setting. Cancelling
-  or declining leaves auto work running and the backlog unchanged.
+  A switch previews open tasks and keeps the Auto mode setting. Saving a
+  draft or returning from review to chat pauses auto work without changing
+  the backlog. While drafting, input is chat, not a resume instruction.
+  Restore the draft pause on reload. Don't arm auto or queue a budget
+  handoff during refinement. Explicit resume returns to auto work.
 - **Follow-up after approval.** Only a confirmed follow-up replaces a `done`
   goal. In the same atomic save, archive the approved goal, receipt, evidence,
   completed tasks and their logs in SQLite `goal_history`, and create the new
@@ -121,7 +124,8 @@ Ralph decision workflow.
   Only a confirmed proposal can start the goal loop, at settle for a tool
   call or directly for the idle user command. Check for aborts and
   intervening loop, backlog or commit policy changes. Never
-  switch a paused, blocked, stopping or cycling loop. No authorization
+  switch a blocked, stopping or cycling loop. Only a pause for the
+  current draft permits review and switching. No authorization
   survives a reload. Other mutations require an active goal loop. Both
   tools serialize writes per backlog.
 - **GUI:** the popup machinery (popup box, form, confirm, input/reason,

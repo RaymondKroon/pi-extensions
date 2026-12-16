@@ -203,10 +203,15 @@ return. Inside a task list, **H** still toggles completed tasks in that list.
 **Switching from auto:** No manual stop is needed. The confirmation shows
 task counts and previews open tasks by list. Except for the archive on a
 follow-up, the entire backlog stays active. Every open task becomes part of
-the plan. The Auto mode setting stays unchanged. Cancelling or declining
-leaves the auto loop running. An abort, loop transition or backlog change
-invalidates confirmation. Don't propose while paused, waiting for a decision,
-stopping, handing off, or running a task or goal loop.
+the plan. The Auto mode setting stays unchanged.
+
+Saving a draft or returning to chat from review **pauses auto work**.
+Messages refine the draft without resuming the backlog, even after reload.
+Use `/ralph draft` to review and confirm the goal, or `/ralph resume`
+to continue auto work instead. Discarding the draft leaves an active loop
+paused; the next message resumes it as usual. An abort, loop transition
+or backlog change invalidates confirmation. Other pauses, pending decisions,
+stops, handoffs, task loops and goal loops still prevent a switch.
 
 ### show
 Shows the current draft, including a follow-up to an approved goal. Otherwise
@@ -340,7 +345,9 @@ tools so arming the loop does not change the prompt prefix.
   A plain `/ralph start` also starts the auto loop. Stopping the loop
   suspends the automatic intercept. Use `/ralph auto on` to re-enable that
   intercept; an explicit `ralph_todo` `add`/`complete` on the session backlog
-  can also re-arm the loop.
+  can also re-arm the loop. While an idle session has a goal draft,
+  neither context usage nor tools arm auto. Review or discard the draft
+  first, or explicitly start work with `/ralph start`.
 
 The handoff is deliberately tolerant of a bad state: when an iteration reaches
 its context budget, the model may leave the code broken or half-done — the

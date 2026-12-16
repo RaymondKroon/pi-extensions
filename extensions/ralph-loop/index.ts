@@ -371,8 +371,9 @@ interface RalphState {
 	cycleCheckpointing: boolean;
 	/** A stop was requested while the current iteration is still running. */
 	stopRequested: boolean;
-	/** The loop is paused (e.g. the user pressed Escape) and waits for the next user message, which resumes it. */
+	/** Ordinary pauses resume on input. Draft refinement must stay in chat. */
 	paused: boolean;
+	draftPaused?: boolean;
 	/** A decision requested through this session is awaiting the user's answer. */
 	blocked: boolean;
 	/** The precise decision question shown to the user and retained across reloads. */
@@ -521,6 +522,7 @@ function isRalphState(value: unknown): value is RalphState {
 		(cycleCheckpointing === undefined || typeof cycleCheckpointing === 'boolean') &&
 		(state.stopRequested === undefined || typeof state.stopRequested === 'boolean') &&
 		(state.paused === undefined || typeof state.paused === 'boolean') &&
+		(state.draftPaused === undefined || typeof state.draftPaused === 'boolean') &&
 		(state.blocked === undefined || typeof state.blocked === 'boolean') &&
 		(state.blockedItem === undefined || typeof state.blockedItem === 'string') &&
 		(state.rolloverRequested === undefined || typeof state.rolloverRequested === 'boolean') &&
@@ -2109,6 +2111,7 @@ export default function (pi: ExtensionAPI) {
 	let confirmedGoal: ConfirmedGoal | undefined;
 	// Unconfirmed text belongs to this conversation, not the backlog or an authorization.
 	let goalDraft: GoalDraft | undefined;
+	const pausedForDraft = () => !!(goalDraft && state?.enabled && state.mode === 'auto' && state.paused && state.draftPaused);
 	const displayGoalDraft = (ctx: ExtensionContext, draft?: GoalDraft) => {
 		goalDraft = draft;
 		if (draft) ctx.ui.setWidget(DRAFT_TYPE, (_tui, theme) => createDraftPreview(draft.body, theme));
@@ -2125,7 +2128,7 @@ export default function (pi: ExtensionAPI) {
 		const guidance = goalDraft.returnedToChat
 			? 'The user returned to chat. Refine using draft; do not reopen review until asked. The user can also run /ralph draft.'
 			: 'If the user requested drafting only, stay in chat. Otherwise ask only unresolved questions. When the goal is clear, call ralph_goal with {"action":"propose"} alone now, without another permission question. Pass body only for revisions. Review starts no loop until the user confirms.';
-		return `Goal draft (not started). ${guidance}\n\n${goalDraft.body}`;
+		return `Goal draft (not started). ${pausedForDraft() ? 'Auto work is paused. Do not continue the backlog. ' : ''}${guidance}\n\n${goalDraft.body}`;
 	};
 	let config = defaultConfig();
 	let dndOverride: boolean | undefined;
@@ -2402,7 +2405,7 @@ export default function (pi: ExtensionAPI) {
 		// Idle state word: the auto mode setting itself: "auto" is armed (the
 		// loop arms itself at the context budget), not off — and distinct from
 		// "on", which means a loop is actually running.
-		const idleState = label === 'Ralph' && autoModeEnabled() ? 'auto' : 'off';
+		const idleState = label === 'Ralph' && autoModeEnabled() ? (goalDraft ? 'auto paused for draft' : 'auto') : 'off';
 		// Non-default modifiers, compact: (dnd) and/or (compaction).
 		const modifiers = [dndMode ? 'dnd' : undefined, config.compactionMode ? 'compaction' : undefined]
 			.filter((part): part is string => part !== undefined)
@@ -2425,12 +2428,13 @@ export default function (pi: ExtensionAPI) {
 
 		ctx.ui.setWidget('ralph-decision', state?.enabled && state.blocked ? decisionWidgetLines(state.mode === 'goal' && goalState === 'claimed') : undefined);
 		// Persistent reminder with the explicit options while paused; the status
-		// bar alone does not say how to resume or stop. A typed message resumes
-		// the loop and is extra info for it.
+		// bar alone does not say how to resume or stop.
 		ctx.ui.setWidget(
 			'ralph-paused',
 			state?.enabled && state.paused
-				? ['Ralph loop is paused — /ralph resume or type a message to continue · /ralph stop to stop']
+				? [pausedForDraft()
+					? 'Auto paused for goal draft — refine in chat · /ralph draft to review · /ralph resume to continue auto'
+					: 'Ralph loop is paused — /ralph resume or type a message to continue · /ralph stop to stop']
 				: undefined
 		);
 		ctx.ui.setStatus('ralph-loop', undefined);
@@ -2470,10 +2474,10 @@ export default function (pi: ExtensionAPI) {
 		updateStatus(ctx);
 	};
 
-	const pauseLoop = (ctx: ExtensionContext, message: string) => {
+	const pauseLoop = (ctx: ExtensionContext, message: string, reason?: 'draft') => {
 		if (!state?.enabled) return;
 		freshIterationPending = false;
-		persistState({ ...state, paused: true });
+		persistState({ ...state, paused: true, draftPaused: reason === 'draft' });
 		updateStatus(ctx);
 		ctx.ui.notify(message, 'info');
 	};
@@ -2661,6 +2665,7 @@ export default function (pi: ExtensionAPI) {
 			const note = params.note.trim();
 			if (!note) throw new Error('A cycle note is required: why the fresh iteration is requested.');
 			const reload = params.reload === true;
+			if (!state?.enabled && goalDraft) throw new Error('Review or discard the goal draft before starting an auto cycle.');
 			if (!state?.enabled) {
 				// No active loop: fail — except the auto-mode case. Auto mode "on"
 				// with open tasks in the session backlog arms the auto loop first,
@@ -3204,6 +3209,16 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	// A draft is a conversation, not extra input for the current auto task.
+	const keepDraftInChat = (ctx: ExtensionContext, body: string, returnedToChat = false) => {
+		setGoalDraft(ctx, body, returnedToChat);
+		if (state?.enabled && !state.paused) {
+			pauseLoop(ctx, 'Ralph auto paused for goal drafting. Use /ralph draft to review or /ralph resume to continue auto.', 'draft');
+		} else {
+			updateStatus(ctx);
+		}
+	};
+
 	// Only a confirmed follow-up can archive an approved goal. Do not hold the
 	// backlog lock across user input; revalidate at the actual start.
 	const reviewGoal = async (ctx: ExtensionContext, body: string | undefined, action: 'draft' | 'propose', signal?: AbortSignal): Promise<ConfirmedGoal | undefined> => {
@@ -3213,7 +3228,7 @@ export default function (pi: ExtensionAPI) {
 			throw new Error('A Ralph loop is already active or starting.');
 		}
 		const switching = source?.enabled;
-		if (switching && (source.paused || source.blocked || source.stopRequested || source.cycleQueued || source.rolloverRequested || loopEscapePending)) {
+		if (switching && ((source.paused && !pausedForDraft()) || source.blocked || source.stopRequested || source.cycleQueued || source.rolloverRequested || loopEscapePending)) {
 			throw new Error('Propose a goal when the auto loop is running normally, not paused, blocked, stopping or handing off.');
 		}
 		if (!ctx.hasUI) throw new Error('Goal proposals require interactive review. Use --ralph-goal or /ralph set-goal instead.');
@@ -3227,7 +3242,7 @@ export default function (pi: ExtensionAPI) {
 			throw new Error('This session already has a goal. Only the user can edit it in /ralph.');
 		}
 		if (action === 'draft') {
-			setGoalDraft(ctx, body.trim(), goalDraft?.returnedToChat);
+			keepDraftInChat(ctx, body.trim(), goalDraft?.returnedToChat);
 			return;
 		}
 		const snapshot = proposalSnapshot(backlog);
@@ -3276,7 +3291,7 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 		if (!accepted) {
-			setGoalDraft(ctx, edited, true);
+			keepDraftInChat(ctx, edited, true);
 			return;
 		}
 		return { source, body: edited, todoPath, snapshot, configuredCommitPolicy, commitPolicy };
@@ -3291,7 +3306,7 @@ export default function (pi: ExtensionAPI) {
 		name: 'ralph_goal',
 		label: 'Ralph goal',
 		description:
-			`When the user asks to create a goal while idle or in auto, call propose alone to open review as soon as the goal is clear, including after clarifications. No separate permission to show review is needed. Use draft for unresolved questions or chat-only refinement. After cancellation wait for the user to request review again. Use a short objective, blank line, then ## Acceptance criteria with one bullet per criterion. Show reads the goal or draft. Omit body on propose to review the current draft. Only user confirmation starts or switches to the goal loop. After approval, draft the next goal in the same session; confirming it archives the approved goal and completed tasks, keeping open work. Use complete only in an iteration that started in re-evaluation. After the last task, finish recording and stop for automatic review. Submit evidence in a note and optional visual/manual observations. Report known failures as open tasks. Only the user can /ralph approve. See ${REFERENCE_DOC}.`,
+			`When the user asks to create a goal while idle or in auto, call propose alone to open review as soon as the goal is clear, including after clarifications. No separate permission to show review is needed. Use draft for unresolved questions or chat-only refinement. Drafting or cancelling pauses auto work. After cancellation wait for the user to request review again. Use a short objective, blank line, then ## Acceptance criteria with one bullet per criterion. Show reads the goal or draft. Omit body on propose to review the current draft. Only user confirmation starts or switches to the goal loop. After approval, draft the next goal in the same session; confirming it archives the approved goal and completed tasks, keeping open work. Use complete only in an iteration that started in re-evaluation. After the last task, finish recording and stop for automatic review. Submit evidence in a note and optional visual/manual observations. Report known failures as open tasks. Only the user can /ralph approve. See ${REFERENCE_DOC}.`,
 		parameters: Type.Object({
 			action: Type.Union([
 				Type.Literal('draft'),
@@ -3328,8 +3343,9 @@ export default function (pi: ExtensionAPI) {
 				const text = proposal
 					? 'Goal confirmed. Stop here; Ralph will start the goal loop when this turn ends.'
 					: (params.action === 'propose' ? 'Start cancelled. ' : '') + draftMessage();
-				// Declining a switch must not terminate an auto loop's work turn.
-				const terminate = !!proposal || (params.action === 'propose' && !state?.enabled);
+				// Review ends the turn even on cancellation. A plain draft can
+				// still be followed by a clarification question in chat.
+				const terminate = params.action === 'propose';
 				return { content: [{ type: 'text', text }], details: { action: params.action }, terminate };
 			}
 			// Target: the active loop's backlog, else the session's ralph file.
@@ -3874,6 +3890,8 @@ export default function (pi: ExtensionAPI) {
 	 * cache keeps a burst of streaming updates from arming two loops.
 	 */
 	const armAutoLoop = (ctx: ExtensionContext) => {
+		// Don't start background work in the middle of draft refinement.
+		if (goalDraft) return Promise.resolve(undefined);
 		if (!autoArmInFlight) {
 			autoArmInFlight = setupAutoLoop(ctx).finally(() => {
 				autoArmInFlight = undefined;
@@ -4377,7 +4395,7 @@ export default function (pi: ExtensionAPI) {
 			}
 		}
 		syncToolActivation(true);
-		if (!state?.enabled && autoModeEnabled()) {
+		if (!state?.enabled && !goalDraft && autoModeEnabled()) {
 			const fraction = contextUsageFraction(ctx);
 			if (fraction !== undefined && fraction >= contextThresholdFor(config, ctx)) {
 				const next = await setupAutoLoop(ctx);
@@ -4493,6 +4511,9 @@ export default function (pi: ExtensionAPI) {
 	// user explicitly changes the session's Do Not Disturb.
 	pi.on('before_agent_start', (event) => {
 		if (!state?.enabled) return;
+		if (pausedForDraft()) {
+			return { systemPrompt: `${event.systemPrompt}\n\nRalph auto is paused for goal drafting. Stay in chat. Do not resume backlog work.` };
+		}
 		const decisionGuidance = dndOverride !== undefined
 			? `The user set Do Not Disturb ${dndOverride ? 'on' : 'off'} for this session. Follow this current decision guidance over earlier iteration prompts:\n${renderPrompt('decision-note', { dndMode: state.dndMode })}`
 			: state.dndMode
@@ -4510,7 +4531,7 @@ export default function (pi: ExtensionAPI) {
 				'Continue the current task from the tool results. ' +
 				'A human question during the loop is not an iteration boundary: answer it, apply any new direction, ' +
 				'then resume the ongoing work in the same context. Do not finish up merely because you answered. ' +
-				`Honor a user request to stop or pause.\n` +
+				`Honor a user request to stop or pause. Saving a goal draft pauses auto work; stay in chat instead of continuing the task.\n` +
 				(state.commitPolicy === 'manual' ? 'Manual commit policy: leave commits to the user. Do not stage, commit or push.\n' : '') +
 				`\n${decisionGuidance}`
 		};
@@ -4718,7 +4739,7 @@ export default function (pi: ExtensionAPI) {
 	// cycle resumes its recording/cut rather than silently skipping that work.
 	const resumePausedLoop = (ctx: ExtensionContext, note?: string): string | undefined => {
 		if (!state?.enabled || !state.paused || state.blocked) return;
-		persistState({ ...state, paused: false, stallPaused: false,
+		persistState({ ...state, paused: false, draftPaused: false, stallPaused: false,
 			progress: state.stallPaused && state.progress ? { ...state.progress, streak: 0 } : state.progress });
 		updateStatus(ctx);
 		if (deferredFreshIteration) {
@@ -4766,6 +4787,7 @@ export default function (pi: ExtensionAPI) {
 			};
 		}
 
+		if (pausedForDraft()) return;
 		// A typed message resumes a paused loop: the user's text is extra info
 		// for the loop, not a side conversation. Extension commands (e.g.
 		// /ralph stop) never reach this handler.
@@ -4859,7 +4881,7 @@ export default function (pi: ExtensionAPI) {
 		if (state.paused) {
 			if (state.stopRequested) {
 				stopLoop(ctx, 'Ralph loop stopped');
-			} else if (overBudget) {
+			} else if (overBudget && !pausedForDraft()) {
 				queueCycle(ctx, 'context-limit', { record: false });
 				ctx.ui.notify('Ralph: context is over budget — the finish-up cycle is queued and runs when you resume.', 'info');
 			}
@@ -5277,7 +5299,7 @@ export default function (pi: ExtensionAPI) {
 		const word = loopStatusWord();
 		const status = active
 			? `${word === 'on' ? 'Running' : word[0]!.toUpperCase() + word.slice(1)} · ${active.mode}`
-			: auto ? 'Idle · auto armed' : 'Idle · auto off';
+			: auto ? (goalDraft ? 'Idle · auto paused for draft' : 'Idle · auto armed') : 'Idle · auto off';
 		return {
 			status,
 			iteration: active ? `${active.iteration}/${active.maxIterations}` : undefined,
@@ -5938,6 +5960,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify('Wait for the current turn to finish before changing the draft.', 'warning');
 				} else if (commandArgs[1] === 'discard') {
 					setGoalDraft(ctx);
+					updateStatus(ctx);
 					ctx.ui.notify('Goal draft discarded.', 'info');
 				} else {
 					try {
@@ -6164,11 +6187,13 @@ export default function (pi: ExtensionAPI) {
 			const healthSegment = ` · session: file ${health.sizeMB.toFixed(1)}MB/${config.rollover.maxMB}MB · messages ${health.messages}/${config.rollover.maxMessages}${config.rollover.enabled ? '' : ' (auto rollover disabled)'}`;
 				ctx.ui.notify(
 					(!state?.enabled
-					? `${loopName} is stopped${autoModeEnabled() ? ' · auto mode: on' : ''}`
+					? `${loopName} is stopped${autoModeEnabled() ? (goalDraft ? ' · auto paused for draft' : ' · auto mode: on') : ''}`
 					: state.blocked
 						? `${loopName} is awaiting your decision: ${state.blockedItem ?? 'no question was recorded'}`
 						: state.paused
-							? `${loopName} is paused — /ralph resume or type a message to continue`
+							? pausedForDraft()
+								? `${loopName} is paused for goal drafting — /ralph draft to review or /ralph resume to continue auto`
+								: `${loopName} is paused — /ralph resume or type a message to continue`
 						: state.cycleCheckpointing
 							? state.cycleReason === 'completed-task'
 								? `${loopName} is recording the completed task’s progress`

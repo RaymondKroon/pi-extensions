@@ -4553,7 +4553,7 @@ GE "All routes render."
 		expect(draftPreview(ui)).toContain('Edited goal');
 		expect(readBacklog().goal()).toBeUndefined();
 		await fake.fire('agent_settled', ui.ctx);
-		expect(statusLine(ui.widgets)).toContain('Ralph (auto): on');
+		expect(statusLine(ui.widgets)).toContain('Ralph (auto): paused');
 		expect(lastState(fake)?.commitPolicy).toBe('task');
 		expect(fake.entries.some(entry => entry.customType === 'ralph-loop-config')).toBe(false);
 		ui.customResultQueue.push({ action: 'start', commitPolicy: 'manual' });
@@ -4632,18 +4632,74 @@ GE "All routes render."
 		expect(statusLine(ui.widgets)).toContain('Ralph: auto');
 	});
 
-	test('cancelling the draft or declining the switch keeps the auto turn running', async () => {
+	test('drafting pauses auto across input, budget crossings and reload until confirmed', async () => {
+		const { fake, ui } = await autoProposalSession();
+		const run = (params: Record<string, unknown>) => goalTool(fake).execute('g', params, undefined, undefined, ui.ctx);
+		const before = readBacklog().render();
+		await fake.fire('input', ui.ctx, { source: 'interactive', text: 'Draft a new goal' });
+		const draft = await run({ action: 'draft', body: 'New goal' });
+		expect(draft.content[0].text).toContain('Auto work is paused');
+		expect(draft.terminate).toBe(false); // allow a clarification question
+		await fake.fire('agent_settled', ui.ctx);
+		expect(statusLine(ui.widgets)).toContain('Ralph (auto): paused');
+		expect(ui.widgets.get('ralph-paused')).toEqual([expect.stringContaining('refine in chat')]);
+		ui.branchEntries.push(...fake.entries);
+		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+		expect(await fake.fire('input', ui.ctx, { source: 'interactive', text: 'Include mobile' })).toBeUndefined();
+		const prompt = await fake.fire('before_agent_start', ui.ctx, { systemPrompt: 'Base' });
+		expect(prompt).toMatchObject({ systemPrompt: expect.stringContaining('paused for goal drafting') });
+		await run({ action: 'draft', body: 'Include mobile' });
+		ui.usagePercent.value = 75;
+		await fake.fire('message_update', ui.ctx);
+		await fake.fire('agent_settled', ui.ctx);
+		expect(lastState(fake)).toMatchObject({ paused: true, cycleQueued: false });
+		expect(fake.userMessages).toHaveLength(1);
+		expect(readBacklog().render()).toBe(before);
+		Object.assign(ui.ctx.ui, { editor: async (_: string, value: string) => value });
+		await run({ action: 'propose' });
+		await fake.fire('agent_settled', ui.ctx);
+		expect(readBacklog().goal()?.body).toBe('Include mobile');
+		expect(statusLine(ui.widgets)).toContain('Ralph (goal): on');
+	});
+
+	test('discard ends draft chat without starting work, restoring normal resume on input', async () => {
+		const { fake, ui, command } = await autoProposalSession();
+		await goalTool(fake).execute('g', { action: 'draft', body: 'Draft' }, undefined, undefined, ui.ctx);
+		await fake.fire('agent_settled', ui.ctx);
+		await command('status');
+		expect(ui.notifications.at(-1)?.message).toContain('paused for goal drafting');
+		await command('draft discard');
+		expect(draftPreview(ui)).toBeUndefined();
+		expect(statusLine(ui.widgets)).toContain('Ralph (auto): paused');
+		expect(fake.userMessages).toHaveLength(1);
+		expect(await fake.fire('input', ui.ctx, { source: 'interactive', text: 'Continue' })).toMatchObject({ action: 'transform' });
+		expect(statusLine(ui.widgets)).toContain('Ralph (auto): on');
+	});
+
+	test('explicit resume continues auto; a later ordinary pause does not authorize a switch', async () => {
+		const { fake, ui, command, propose } = await autoProposalSession();
+		await goalTool(fake).execute('g', { action: 'draft', body: 'Draft' }, undefined, undefined, ui.ctx);
+		await fake.fire('agent_settled', ui.ctx);
+		await command('resume');
+		expect(statusLine(ui.widgets)).toContain('Ralph (auto): on');
+		expect(fake.userMessages.at(-1)?.text).toContain('resumed Ralph');
+		await command('pause');
+		await expect(propose()).rejects.toThrow('not paused');
+		expect(await fake.fire('input', ui.ctx, { source: 'interactive', text: 'Continue' })).toMatchObject({ action: 'transform' });
+	});
+
+	test('cancelling the draft or declining the switch ends the turn and pauses auto', async () => {
 		const { fake, ui, propose } = await autoProposalSession();
 		const before = readBacklog().render();
 		for (const edited of [undefined, 'Edited goal']) {
 			Object.assign(ui.ctx.ui, { editor: async () => edited, confirm: async () => false });
 			const result = await propose();
-			expect(result.terminate).toBe(false);
+			expect(result.terminate).toBe(true);
 			expect(result.content[0].text).toContain('cancelled');
 			expect(draftPreview(ui)).toContain(edited ?? 'Draft');
 			await fake.fire('agent_settled', ui.ctx);
 			expect(readBacklog().render()).toBe(before);
-			expect(statusLine(ui.widgets)).toContain('Ralph (auto): on');
+			expect(statusLine(ui.widgets)).toContain('Ralph (auto): paused');
 			expect(fake.userMessages).toHaveLength(1);
 		}
 	});
@@ -4714,7 +4770,14 @@ GE "All routes render."
 		const before = await readFile(autoFile());
 		Object.assign(ui.ctx, { hasUI: true });
 		const body = 'Make the pipeline easier to change';
+		await command('auto on');
 		await run({ action: 'draft', body });
+		expect(statusLine(ui.widgets)).toContain('auto paused for draft');
+		const turns = fake.userMessages.length;
+		ui.usagePercent.value = 75;
+		await fake.fire('message_update', ui.ctx);
+		await fake.fire('agent_settled', ui.ctx);
+		expect(fake.userMessages).toHaveLength(turns);
 		expect((await run({ action: 'show' })).content[0].text).toContain(body);
 		Object.assign(ui.ctx.ui, {
 			editor: async (_: string, value: string) => value,
@@ -4731,6 +4794,8 @@ GE "All routes render."
 		ui.branchEntries.push(...fake.entries);
 		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
 		expect(draftPreview(ui)).toContain(body);
+		expect(fake.userMessages).toHaveLength(turns);
+		expect(lastState(fake)?.enabled).toBe(false);
 		Object.assign(ui.ctx.ui, { confirm: async () => true });
 		await command('draft');
 		const fresh = readBacklog();
