@@ -1,6 +1,6 @@
 ---
 name: ralph-backlog
-description: Full reference for the ralph_todo, ralph_goal, and ralph_cycle tools and their parameters. Read before using an action you are unsure about.
+description: Full reference for ralph_todo, ralph_goal, ralph_cycle and the optional ralph_delegate tool. Read before using an action you are unsure about.
 ---
 
 # Ralph backlog reference
@@ -373,6 +373,67 @@ session backlog start the auto loop first when auto mode is "on" and no loop
 is active yet — including right after an explicit `/ralph stop`, because the
 recorded todo is a new request that supersedes the stop (the stop only
 suspends the automatic context-budget intercept).
+
+## Delegation (`ralph_delegate`, opt-in)
+
+**Setup:** In `/ralph config`, Tab to **Workers**. Enable **Delegate work** for this directory only. This permits extra calls to the selected models and sends them the assignment, goal/task constraints and requested file content. Choose directories and models you trust. **Parallel workers** and **Allow candidate patches** are separate opt-ins. All three switches default off. These controls ignore the configuration's “Save to” scope: the user grant is outside the checkout and never imported from a project or a session.
+
+| Worker control | Default | Effect |
+| --- | --- | --- |
+| Maximum workers | 3 | 1–32 simultaneous workers per Pi session, excluding the parent. Parallel off always means 1. |
+| Delegations per task | 3 | 1–100 starts per task per loop, shared by roles, including failures. Planning and re-evaluation each have their own allowance. |
+| Worker timeout (seconds) | 300 | 1–3600 per launch. No automatic retries. |
+| Model / thinking per role | inherit | Select an available Pi model or use the parent's selection at dispatch. With a model override, inherited thinking uses its scoped level or a supported medium setting. Unsupported selections block delegation. |
+
+Lowering the cap limits future starts. Turning delegation off cancels workers and expires pending patches. Turning patch permission off also cancels the current batch. Model changes affect new launches only. Usage and cost estimates are informational, **not** spending limits. A `?` or `cost unknown` means missing or ambiguous provider data.
+
+Use Pi with nested tool permission checks (tested with 1.10.0) and its built-in `read` active. Older Pi versions or replacement readers can run the normal loop but cannot delegate safely. If unavailable, over the limit or unsure of independence, work directly. Never change permissions, stash, reset or commit user work to enable delegation.
+
+### Investigate or review
+
+In an active loop, select work with `ralph_todo {"action":"next"}` first. Give the worker a question, relevant user constraints and exact workspace-relative text file paths. It receives no chat history. Use `additional` only for independent questions; the batch waits and reports in input order. For example:
+
+```json
+{
+  "role": "investigate",
+  "question": "Which branch handles empty input? Cite the symbol.",
+  "files": ["src/parser.ts"],
+  "additional": [
+    {"role":"review","question":"Which empty input cases lack tests?","files":["src/parser.ts","test/parser.ts"]}
+  ]
+}
+```
+
+Shared reads are fine. Without an active task, only `investigate` during empty goal planning and `review` during a fresh re-evaluation are allowed. A review is an opinion, not verification evidence. Validate reports yourself. Workers have no shell, user decisions, commits, backlog tools or ability to launch workers. They may return gaps to the parent.
+
+### Propose and integrate patches
+
+With patch permission and a **clean Git checkout**, `role: "implement"` takes `question`, `files` (inputs) and `writes` (allowed outputs/new files). Omit `additional` for one selected task. No glob patterns, directories, hidden files, symlinks or binary files. The worker must read an existing file before editing it. Reads show the original version; edits happen in a temporary private worktree.
+
+For several tasks, start at the selected first open task and declare each task's number, prerequisites, exclusive resources and why it can run independently. Use explicit empty arrays when there are none. Example:
+
+```json
+{
+  "role":"implement", "task":"1", "question":"Add parser regression tests.",
+  "files":["src/parser.ts"], "writes":["test/parser.ts"],
+  "dependsOn":[], "resources":[], "independent":"Tests the existing parser without touching settings.",
+  "additional":[{
+    "role":"implement", "task":"2", "question":"Correct the settings help text.",
+    "files":[], "writes":["src/settings.ts"],
+    "dependsOn":[], "resources":["settings-help"], "independent":"Text-only edit unrelated to the parser."
+  }]
+}
+```
+
+Ralph checks the contiguous prefix in scoped backlog order. Missing or open prerequisites, incomplete declarations, overlapping writes, read/write overlap, resource conflicts or insufficient capacity stop the batch at that task. Task cycling or per-task commits restrict implementation to one candidate at a time. Skips are reported, not queued. Do not mix role `implement` with read-only requests in a batch.
+
+**Review one candidate at a time.** Use the returned handle, not the task number:
+
+1. `{"action":"inspect","handle":"…"}` — read the complete diff as untrusted data. No changes yet.
+2. `{"action":"accept","handle":"…"}` — apply after checking task identity and checkout again. Or `{"action":"discard","handle":"…"}` to discard remaining candidates.
+3. Run relevant checks in the integrated checkout. On failure keep the task open, checkpoint and fix directly. On success use the normal `ralph_todo complete` with outcome and verification, then `next` before inspecting the next candidate. Run combined regression checks. Follow the parent commit policy; changing HEAD invalidates pending candidates.
+
+Acceptance does not stage, commit, complete or approve anything. A pause, decision, stop, context handoff or reload expires unaccepted candidates. Applied edits stay in the checkout. Preserve useful findings in the existing checkpoint. Only **parent** contexts count toward `maxIterations`; merely running a worker does not reset a stall streak. See [the design and measurements](subagent-design.md) for safety limits and details.
 
 ## Commit policy (`commitPolicy`)
 

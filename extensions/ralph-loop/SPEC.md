@@ -249,7 +249,14 @@ Ralph decision workflow.
 - TUI text stays single-line-per-row where the current views do, uses the
   existing theme (dim/accent/bold), and footer key hints follow the current
   convention (uppercase = goal ops, lowercase = list/task ops).
-- No network access, no new dependencies, no secrets in any recorded text.
+- No independent network clients or secret storage. Opt-in worker calls use the host's configured Pi model registry (`pi-ai` is a host peer); tests use only a local mock endpoint. Do not send sensitive material to workers.
+
+### Delegation (opt-in addendum)
+
+- The [worker design](docs/subagent-design.md) defines dispatch, limits, isolation, recovery, staged verification and measurements. See [the tool reference](docs/ralph-backlog.md#delegation-ralph_delegate-opt-in) for configuration and usage.
+- Keep existing task, auto and goal modes. A user grant outside the checkout enables `ralph_delegate`. Patch production and parallel workers each need a separate opt-in. No grant means no delegation in the active tool set or prompts.
+- Only the parent owns task selection and completion, verification, decisions, commits, context policy and goal claims. Only the user approves. `maxIterations` counts parent contexts, not worker launches. Worker activity alone is not progress. Enforce per-task/phase launch limits, a per-session concurrency cap and per-worker deadlines, not a financial or token budget.
+- Worker contexts cannot recurse, run shell commands or modify parent state. Permissions fail closed. Implementation batches check declared dependencies and conflicts, isolate changes and require ordered inspection, explicit parent acceptance and integrated verification. Unused candidates expire at interruptions; preserve applied edits and open work.
 
 ## 9. Definition of done for every Ralph iteration
 
