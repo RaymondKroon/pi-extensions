@@ -626,6 +626,13 @@ describe('delegation lifecycle', () => {
 		expect(fake.userMessages[0].text).not.toContain('ralph_delegate');
 	});
 
+	test('request arguments cannot opt in to patch production', async () => {
+		const { call, state } = await workerLoop();
+		await call({ action: 'next' });
+		await expect(call({ ...params, role: 'implement', writes: params.files, patches: true }, 'ralph_delegate')).rejects.toThrow('disabled');
+		expect(state()).not.toHaveProperty('workerLaunches');
+	});
+
 	test('selected task and unchanged assignment required; reported work never increments parent iteration', async () => {
 		const { call, state, reply } = await workerLoop();
 		await expect(call(params, 'ralph_delegate')).rejects.toThrow('Select');

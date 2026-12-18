@@ -4,7 +4,8 @@ import { Type } from 'typebox';
 import type { resolveWorkerModel, Role } from './delegation-settings.ts';
 import { workspacePath, type WorkerRead } from './worker-read.ts';
 
-export type Assignment = { role: Role; question: string; constraints: string; files: string[] };
+export type Assignment = { role: Role; question: string; constraints: string; files: string[]; writes?: string[] };
+export type WorkerEdit = (path: string, oldText: string, newText: string) => void;
 export type Selection = ReturnType<typeof resolveWorkerModel>;
 export type WorkerUsage = { requests: number; calls: number; tokens: number | null; cost: number | null };
 export type WorkerResult = WorkerUsage & {
@@ -17,6 +18,11 @@ export type WorkerResult = WorkerUsage & {
 const readTool = {
 	name: 'read', description: 'Read an assigned text file, starting at an optional 1-based line.',
 	parameters: Type.Object({ path: Type.String(), offset: Type.Optional(Type.Integer({ minimum: 1 })) }, { additionalProperties: false })
+};
+
+const editTool = {
+	name: 'edit', description: 'Replace one exact unique match in the private candidate. Read existing files first. For a new file use empty oldText. Reads always show the original source.',
+	parameters: Type.Object({ path: Type.String(), oldText: Type.String(), newText: Type.String() }, { additionalProperties: false })
 };
 
 export function assignmentText(assignment: Assignment) {
@@ -58,7 +64,7 @@ async function bounded<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
 export async function runWorker(
 	registry: Pick<ExtensionContext['modelRegistry'], 'streamSimple'>,
 	selection: Selection, assignment: Assignment, read: WorkerRead,
-	signal: AbortSignal, progress: (usage: WorkerUsage) => void
+	signal: AbortSignal, progress: (usage: WorkerUsage) => void, edit?: WorkerEdit
 ): Promise<WorkerResult> {
 	const started = Date.now();
 	const { model, thinking, name } = selection;
@@ -66,7 +72,8 @@ export async function runWorker(
 	const result = (status: WorkerResult['status'], report: string): WorkerResult => ({
 		...usage, status, report, model: name, elapsedMs: Date.now() - started
 	});
-	const context: Context = { systemPrompt: instructions, tools: [readTool], messages: [
+	if ((assignment.role === 'implement') !== !!edit) throw Error('Invalid worker capabilities');
+	const context: Context = { systemPrompt: instructions, tools: edit ? [readTool, editTool] : [readTool], messages: [
 		{ role: 'user', content: assignmentText(assignment), timestamp: started }
 	] };
 	let failure = 'Worker request failed';
@@ -105,11 +112,18 @@ export async function runWorker(
 				signal.throwIfAborted();
 				failure = 'Worker tool or file access denied';
 				const { path, offset = 1 } = call.arguments;
-				if (call.name !== 'read' || typeof path !== 'string' || !assignment.files.includes(path) || typeof offset !== 'number') {
-					return result('blocked', failure);
-				}
-				usage.calls++;
-				const text = await bounded(signal, read(path, offset, signal));
+				if (typeof path !== 'string' || !assignment.files.includes(path)) return result('blocked', failure);
+				let text: string;
+				if (call.name === 'read' && typeof offset === 'number') {
+					usage.calls++;
+					text = await bounded(signal, read(path, offset, signal));
+				} else if (call.name === 'edit' && edit && assignment.writes?.includes(path)) {
+					const { oldText, newText } = call.arguments;
+					if (typeof oldText !== 'string' || typeof newText !== 'string') return result('blocked', failure);
+					usage.calls++;
+					edit(path, oldText, newText);
+					text = 'Applied to the private candidate, not the user checkout.';
+				} else return result('blocked', failure);
 				context.messages.push({ role: 'toolResult', toolCallId: call.id, toolName: call.name, isError: false,
 					content: [{ type: 'text', text: text.slice(0, 8100) }], timestamp: Date.now() });
 			}

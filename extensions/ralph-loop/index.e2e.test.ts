@@ -7,7 +7,8 @@ import {
 	SessionManager,
 	type AgentSession
 } from '@earendil-works/pi-coding-agent';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import { Backlog } from './backlog.ts';
 import { saveWorkerSettings, workerSettings } from './delegation-settings.ts';
 import { stripVTControlCharacters } from 'node:util';
@@ -384,6 +385,48 @@ async function waitForRequestContaining(text: string, timeoutMs = 30000): Promis
 // ---------------------------------------------------------------------------
 
 describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
+	test('a worker edit needs inspection and explicit acceptance; only parent verifies and completes', async () => {
+		saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true, patches: true }));
+		const file = join(projectDir, 'app.ts');
+		await writeFile(file, 'export const value = 1;\n');
+		const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
+		git('init', '-q');
+		git('add', 'app.ts');
+		git('-c', 'user.name=Tester', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base');
+		await writeFile(join(projectDir, '.git', 'info', 'exclude'), '.pi/\n');
+		const report = JSON.stringify({ answer: 'Proposed value change', evidence: ['app.ts:1'], gaps: [], blocked: false });
+		const review = (action: string, id: string): ScriptedResponder => body => {
+			const handle = JSON.stringify(body.messages).match(/Candidate ([\da-f-]{36})/)?.[1] ?? 'missing';
+			return toolCallResponder('ralph_delegate', { action, handle }, id)(body);
+		};
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
+			toolCallResponder('ralph_delegate', { role: 'implement', files: ['app.ts'], writes: ['app.ts'], question: 'Set value to 2.' }, 'call_patch'),
+			toolCallResponder('read', { path: 'app.ts' }, 'call_read'),
+			toolCallResponder('edit', { path: 'app.ts', oldText: '1;', newText: '2;' }, 'call_edit'),
+			textResponder(report),
+			review('accept', 'call_early'),
+			review('inspect', 'call_inspect'),
+			review('accept', 'call_accept'),
+			toolCallResponder('bash', { command: "grep 'value = 2;' app.ts", timeout: 5 }, 'call_verify'),
+			toolCallResponder('ralph_todo', { action: 'complete', task: '1', note: 'Verified value with grep.' }, 'call_done'),
+			textResponder('Verified by parent.')
+		]);
+		const sess = await createRalphSession(endpoint.port, { contextThresholds: { __default__: 0.9 }, cycleOn: 'budget' });
+		await sess.prompt('/ralph start');
+		await waitFor(() => endpoint!.requests.length >= 11, 'parent verification');
+		expect(endpoint.requests[2]!.body.tools?.map(t => (t.function as {name: string}).name)).toEqual(['read', 'edit']);
+		expect(requestText(endpoint.requests[5]!)).toContain('No checkout changes');
+		expect(requestText(endpoint.requests[6]!)).toContain('Inspect the diff');
+		expect(requestText(endpoint.requests[7]!)).toContain('+export const value = 2;');
+		expect(requestText(endpoint.requests[8]!)).toContain('Applied and checked');
+		expect(requestText(endpoint.requests[10]!)).toContain('Marked task 1');
+		expect(await readFile(file, 'utf8')).toBe('export const value = 2;\n');
+		expect(git('diff', '--cached')).toBe('');
+		expect(await readdir(join(agentDir, 'ralph', 'worktrees'))).toEqual([]);
+		await sess.prompt('/ralph stop');
+	});
+
 	test('parallel workers share permitted reads but not context, and partial failures preserve input order', async () => {
 		saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true, parallel: true, maxAgents: 2 }));
 		await writeFile(join(projectDir, 'app.ts'), 'SHARED_SOURCE_PRIVATE');

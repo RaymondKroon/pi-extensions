@@ -214,4 +214,7 @@ export function checkCandidate(candidate: Candidate, integrated: Change[] = []) 
 export function applyCandidate(candidate: Candidate, integrated: Change[] = []) {
 	checkCandidate(candidate, integrated);
 	git(candidate.base.root, ['apply', '--whitespace=nowarn', '-'], candidate.patch);
+	for (const { path, after } of candidate.changes) {
+		if (textFile(candidate.base.cwd, path) !== after) throw Error('Applied bytes changed. Inspect checkout and keep the task open.');
+	}
 }

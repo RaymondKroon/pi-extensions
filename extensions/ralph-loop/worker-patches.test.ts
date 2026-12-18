@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSy
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { Candidates } from './worker-candidates.ts';
 import { applyCandidate, checkCandidate, checkout, createWorkspace, reapWorkers } from './worker-patches.ts';
 
 let dir: string, agent: string, root: string, cwd: string;
@@ -50,6 +51,30 @@ test('private sparse detached worktrees produce reviewable patches for existing 
 	expect(readFileSync(file('new/module.ts'), 'utf8')).toContain('next = 3');
 	expect(git('diff', '--cached')).toBe('');
 	expect(() => applyCandidate(patch)).toThrow('changed');
+});
+
+test('candidate handles expire on discard, stale selection and checkout drift; nothing auto-applies', () => {
+	const worker = open();
+	worker.edit('app.ts', '1;', '2;');
+	const patch = worker.candidate();
+	worker.close();
+	const store = new Candidates();
+	const current = () => 'task:1';
+	store.offer(patch, current());
+	expect(() => store.review('inspect', 'unknown', current)).toThrow('expired');
+	expect(store.review('discard', patch.handle, current)).toContain('discarded');
+	expect(() => store.review('accept', patch.handle, current)).toThrow('expired');
+	store.offer(patch, current());
+	expect(store.review('inspect', patch.handle, current)).toContain('value = 2;');
+	expect(() => store.review('accept', patch.handle, () => 'task:2')).toThrow('Assignment changed');
+	expect(store.available).toBeFalse();
+	store.offer(patch, current());
+	store.review('inspect', patch.handle, current);
+	writeFileSync(file('unrelated'), 'changed since review');
+	expect(() => store.review('accept', patch.handle, current)).toThrow('changed');
+	expect(readFileSync(file(), 'utf8')).toBe(source);
+	expect(readFileSync(file('unrelated'), 'utf8')).toBe('changed since review');
+	expect(store.available).toBeFalse();
 });
 
 test('reject non-Git or dirty roots, project worker storage, aliases, missing and overbroad scopes', () => {

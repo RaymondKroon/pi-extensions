@@ -5687,8 +5687,8 @@ export default function (pi: ExtensionAPI) {
 						try {
 							const next = changeWorkerSetting(workers, id, value);
 							saveWorkerSettings(getAgentDir(), ctx.cwd, next);
+							if (!next.enabled || (workers.patches && !next.patches)) workerTool.cancel();
 							workers = next;
-							if (!workers.enabled) workerTool.cancel();
 							syncToolActivation();
 							ctx.ui.notify('Worker settings saved for this directory.', 'info');
 						} catch (error) {
