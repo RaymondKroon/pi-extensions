@@ -580,6 +580,72 @@ async function openLoopSettings(fake: ReturnType<typeof createFakePi>, ui: FakeC
 	return view;
 }
 
+describe('delegation lifecycle', () => {
+	const params = { role: 'investigate', files: ['app.ts'], question: 'Find main' };
+	async function workerLoop() {
+		const { saveWorkerSettings, workerSettings } = await import('./delegation-settings.ts');
+		saveWorkerSettings(agentDir, dir, workerSettings({ enabled: true, maxDelegationsPerTask: 1 }));
+		const loop = await freshLoop();
+		const { fake, ui } = loop;
+		Object.assign(fake.pi, { getAllTools: () => [{ name: 'read', sourceInfo: { source: 'builtin' } }] });
+		let resolve!: (value: unknown) => void;
+		const pending = new Promise(done => { resolve = done; });
+		let workerSignal: AbortSignal | undefined;
+		Object.assign(ui.ctx, {
+			tools: [{ name: 'read' }], executeTool: async () => { throw Error('unexpected'); },
+			model: { id: 'm', provider: 'p', contextWindow: 20000, maxTokens: 1000, reasoning: false }, thinkingLevel: 'off',
+			modelRegistry: { hasConfiguredAuth: () => true, streamSimple: (_m: unknown, _c: unknown, { signal }: { signal: AbortSignal }) => {
+				workerSignal = signal;
+				return { result: () => pending };
+			} }
+		});
+		const reply = () => resolve({ stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ answer: 'stale answer', evidence: [], gaps: [], blocked: false }) }] });
+		return { ...loop, reply, signal: () => workerSignal };
+	}
+
+	test('disabled sessions do not register or prompt for workers', async () => {
+		const { fake } = await freshLoop();
+		expect(fake.tools.has('ralph_delegate')).toBeFalse();
+		expect(fake.pi.getActiveTools()).not.toContain('ralph_delegate');
+		expect(fake.userMessages[0].text).not.toContain('ralph_delegate');
+	});
+
+	test('selected task and unchanged assignment required; reported work never increments parent iteration', async () => {
+		const { call, state, reply } = await workerLoop();
+		await expect(call(params, 'ralph_delegate')).rejects.toThrow('Select');
+		await call({ action: 'next' });
+		const result = call(params, 'ralph_delegate');
+		await call({ action: 'update', task: '1', body: 'New requirement' });
+		reply();
+		const answer = await result;
+		expect(answer).toContain('stale');
+		expect(answer).not.toContain('stale answer');
+		expect(state()).toMatchObject({ iteration: 1, workerLaunches: { 'task:1': 1 } });
+		await expect(call(params, 'ralph_delegate')).rejects.toThrow('limit');
+	});
+
+	for (const action of ['pause', 'stop', 'shutdown', 'decision', 'handoff', 'disable']) test(`${action} fences late reports without a worker wakeup`, async () => {
+		const { call, fake, ui, signal, reply } = await workerLoop();
+		await call({ action: 'next' });
+		const result = call(params, 'ralph_delegate');
+		expect(signal()?.aborted).toBeFalse();
+		if (action === 'shutdown') await fake.fire('session_shutdown', ui.ctx);
+		else if (action === 'decision') await call({ question: 'Which option?' }, 'ralph_request_decision');
+		else if (action === 'handoff') await call({ note: 'Need a fresh context.' }, 'ralph_cycle');
+		else if (action === 'disable') {
+			const view = await openLoopSettings(fake, ui);
+			for (let i = 0; i < 3; i++) view.handleInput('\t');
+			view.handleInput('\r');
+			expect(fake.pi.getActiveTools()).not.toContain('ralph_delegate');
+		} else await fake.commands.get('ralph')!.handler(action, ui.ctx);
+		const count = fake.userMessages.length;
+		expect(signal()?.aborted).toBeTrue();
+		reply();
+		expect(await result).toContain('cancelled');
+		expect(fake.userMessages.length).toBe(count);
+	});
+});
+
 test('Workers tab saves user grants separately from directory and global loop settings', async () => {
 	const { loadWorkerSettings } = await import('./delegation-settings.ts');
 	const { fake, ui } = await freshLoop();

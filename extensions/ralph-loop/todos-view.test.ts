@@ -428,9 +428,10 @@ describe('todos view list management', () => {
 		view.handleInput('e');
 		view.handleInput('\t');
 		view.handleInput('\r');
-		// The built-in Editor renders the cursor inverted over the char under it
-		// (preceded by the zero-width hardware-cursor marker).
-		const inv = (ch: string) => `${CURSOR_MARKER}\x1b[7m${ch}\x1b[0m`;
+		// Pi 1.10 defers inversion with focused-cursor markers instead of ANSI.
+		const inv = (ch: string) => lines().join('\n').includes('\x1b_pi:fc\x07')
+			? `${CURSOR_MARKER}\x1b_pi:fc\x07${ch}\x1b_pi:/fc\x07`
+			: `${CURSOR_MARKER}\x1b[7m${ch}\x1b[0m`;
 		// The cursor starts at the end of the text (like the title field).
 		expect(lines().join('\n')).toContain('Delete the demo routes and pages.' + inv(' '));
 		// Arrow left moves the cursor within the line.

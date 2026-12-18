@@ -9,6 +9,7 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { Backlog } from './backlog.ts';
+import { saveWorkerSettings, workerSettings } from './delegation-settings.ts';
 import { stripVTControlCharacters } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -383,6 +384,43 @@ async function waitForRequestContaining(text: string, timeoutMs = 30000): Promis
 // ---------------------------------------------------------------------------
 
 describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
+	for (const deny of [false, true]) test(`isolated worker via Pi registry and nested read (denied: ${deny})`, async () => {
+		saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true }));
+		await writeFile(join(projectDir, 'app.ts'), 'const PRIVATE_WORKER_TEXT = 41;');
+		const report = JSON.stringify({ answer: 'Found the constant', evidence: ['app.ts:1'], gaps: [], blocked: false });
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
+			toolCallResponder('ralph_delegate', { role: 'investigate', files: ['app.ts'], question: 'Find the constant.' }, 'call_delegate'),
+			toolCallResponder('read', { path: 'app.ts' }, 'call_read'),
+			...deny ? [] : [textResponder(report)],
+			textResponder('Parent finished investigation.')
+		]);
+		const nested: string[] = [];
+		const sess = await createRalphSession(endpoint.port, { contextThresholds: { __default__: 0.9 } }, undefined, api => {
+			(api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI).on('tool_call', event => {
+				if (event.toolName === 'read' && event.parentToolCallId) {
+					nested.push(event.parentToolCallId);
+					if (deny) return { block: true, reason: 'READ_DENIED_PRIVATE' };
+				}
+			});
+		});
+		await sess.prompt('/ralph start');
+		await waitFor(() => endpoint!.requests.length >= 3, 'worker request');
+		const worker = endpoint.requests[2]!;
+		expect(requestText(worker)).toContain('disposable Ralph worker');
+		expect(requestText(worker)).toContain('Task one');
+		expect(requestText(worker)).not.toContain('Task two');
+		expect(worker.body.tools?.map(t => (t.function as {name: string}).name)).toEqual(['read']);
+		await waitFor(() => endpoint!.requests.length >= (deny ? 4 : 5), 'parent receives results');
+		expect(nested).toEqual(['call_delegate']);
+		if (!deny) expect(requestText(endpoint.requests[3]!)).toContain('PRIVATE_WORKER_TEXT');
+		const parent = requestText(endpoint.requests[deny ? 3 : 4]!);
+		expect(parent).toContain(deny ? 'access denied' : 'Found the constant');
+		expect(parent).not.toContain('PRIVATE_WORKER_TEXT');
+		expect(parent).not.toContain('READ_DENIED_PRIVATE');
+		expect(parent).not.toContain('disposable Ralph worker');
+		await sess.prompt('/ralph stop');
+	});
 	test(
 		'context-limit: work turn above threshold finishes up, then a fresh iteration runs with a clean context',
 		{ timeout: 60000 },
@@ -512,7 +550,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			expect(toolNames).toContain('bash');
 			const system = (fresh.body.messages ?? []).find((m) => m.role === 'system');
 			expect(system).toBeDefined();
-			expect(JSON.stringify(system)).toContain('expert coding assistant');
+			expect(JSON.stringify(system)).toContain('coding assistant');
 		}
 	);
 

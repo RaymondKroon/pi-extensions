@@ -89,7 +89,7 @@ export async function runWorker(
 			const cost = reply.usage?.cost?.total;
 			usage.tokens = usage.tokens !== null && Number.isFinite(tokens) && tokens > 0 ? usage.tokens + tokens : null;
 			usage.cost = usage.cost !== null && usage.tokens !== null && Number.isFinite(cost) && cost >= 0 &&
-				(cost > 0 || Object.values(model.cost).some(price => price > 0)) ? usage.cost + cost : null;
+				(cost > 0 || Object.values(model.cost).some(price => typeof price === 'number' && price > 0)) ? usage.cost + cost : null;
 			signal.throwIfAborted();
 			progress({ ...usage });
 			if (reply.stopReason === 'stop' && !reply.content.some(c => c.type === 'toolCall')) {

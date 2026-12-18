@@ -44,6 +44,8 @@ import { renderPrompt } from './prompt-template.ts';
 import { createDraftPreview, createGoalReview, type ReviewChoice } from './goal-review.ts';
 import { contextMeter, createRalphHome, type RalphDashboard, type RalphHome } from './ralph-home.ts';
 import { createRalphSettings } from './ralph-settings.ts';
+import { canDelegate, createWorkerTool, DELEGATE } from './worker-tool.ts';
+import type { LaunchCounts } from './delegation.ts';
 import { changeWorkerSetting, isWorkerSetting, loadWorkerSettings, saveWorkerSettings, workerItems, workerSettings } from './delegation-settings.ts';
 import type { RalphViewTheme } from './view-kit.ts';
 import { RALPH_COMMANDS, RALPH_COMMAND_SUMMARY } from './ralph-commands.ts';
@@ -389,6 +391,7 @@ interface RalphState {
 	reloadRequested?: boolean;
 	/** Absent for legacy loops that rewrite task bodies. */
 	checkpointHandoff?: boolean;
+	workerLaunches?: LaunchCounts;
 	activeTaskId?: number;
 	activeTaskTitle?: string;
 	worktreeNote?: string;
@@ -2343,7 +2346,17 @@ export default function (pi: ExtensionAPI) {
 			});
 	};
 
+	const workerTool = createWorkerTool(pi, {
+		state: () => state,
+		settings: () => workers,
+		charge: workerLaunches => {
+			if (!canDelegate(state)) throw Error('Ralph is not running');
+			persistState({ ...state, workerLaunches });
+		}
+	});
+
 	const persistState = (next: RalphState) => {
+		if (!canDelegate(next) || next.iteration !== state?.iteration || next.todoPath !== state?.todoPath) workerTool.cancel();
 		state = next;
 		pi.appendEntry(STATE_TYPE, next);
 	};
@@ -2369,9 +2382,11 @@ export default function (pi: ExtensionAPI) {
 	// mode is on (otherwise they require an active one), next/list read the
 	// backlogs unscoped.
 	const syncToolActivation = (sessionStart = false) => {
+		if (workers.enabled) workerTool.register();
 		const active = pi.getActiveTools();
-		const names = state?.enabled || autoModeEnabled() ? RALPH_TOOL_NAMES : ['ralph_goal'];
-		const next = active.filter((name) => !sessionStart || !RALPH_TOOL_NAMES.includes(name) || names.includes(name));
+		const names = state?.enabled || autoModeEnabled() ? [...RALPH_TOOL_NAMES] : ['ralph_goal'];
+		if (workers.enabled) names.push(DELEGATE);
+		const next = active.filter((name) => name === DELEGATE ? workers.enabled : !sessionStart || !RALPH_TOOL_NAMES.includes(name) || names.includes(name));
 		for (const name of names) if (!next.includes(name)) next.push(name);
 		if (next.length !== active.length || next.some((name, index) => name !== active[index])) pi.setActiveTools(next);
 	};
@@ -4192,7 +4207,9 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
+	pi.on('session_shutdown', () => workerTool.cancel());
 	pi.on('session_start', async (event, ctx) => {
+		workerTool.cancel();
 		state = undefined;
 		confirmedGoal = undefined;
 		displayGoalDraft(ctx);
@@ -4593,6 +4610,7 @@ export default function (pi: ExtensionAPI) {
 	// merely *contains* "abort" (file names, test names, log lines) is not an
 	// Escape, so the result text is deliberately not inspected.
 	pi.on('tool_execution_end', (event, ctx) => {
+		if (workerTool.ownsCall((event as { parentToolCallId?: string }).parentToolCallId)) return;
 		const toolName = (event as { toolName?: string }).toolName;
 		if (toolName && !RALPH_TOOL_NAMES.includes(toolName)) {
 			runSawWorkToolCall = true;
@@ -5670,6 +5688,8 @@ export default function (pi: ExtensionAPI) {
 							const next = changeWorkerSetting(workers, id, value);
 							saveWorkerSettings(getAgentDir(), ctx.cwd, next);
 							workers = next;
+							if (!workers.enabled) workerTool.cancel();
+							syncToolActivation();
 							ctx.ui.notify('Worker settings saved for this directory.', 'info');
 						} catch (error) {
 							const previous = workerItems(ctx, workers, numericSettingSubmenu).find(item => item.id === id);
