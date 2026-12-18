@@ -663,6 +663,47 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		});
 	}
 
+	for (const prerequisite of [false, true]) test(`old candidate cannot authorize an identical replacement ${prerequisite ? 'prerequisite' : 'task'}`, async () => {
+		const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
+		const file = join(projectDir, 'app.ts');
+		await writeFile(file, 'original\n');
+		git('init', '-q'); git('add', 'app.ts');
+		git('-c', 'user.name=Tester', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base');
+		await writeFile(join(projectDir, '.git', 'info', 'exclude'), '.pi/\n');
+		const task = prerequisite ? '2' : '1';
+		const title = prerequisite ? 'Prepare' : 'Fix line';
+		await writeFile(join(agentDir, 'ralph', 'e2e-session.ralph'),
+			'# ralph v2\nT 1 test "Fix line"\n' + (prerequisite ? 'T 2 test "Prepare"\nD 2\n' : ''));
+		const review = (action: string): ScriptedResponder => body => {
+			const handle = JSON.stringify(body.messages).match(/Candidate ([\da-f-]{36})/)?.[1] ?? 'missing';
+			return toolCallResponder('ralph_delegate', { action, handle }, action)(body);
+		};
+		const script = [
+			toolCallResponder('ralph_todo', { action: 'next' }, 'next'),
+			toolCallResponder('ralph_delegate', { role: 'implement', files: [], writes: ['app.ts'], question: 'Edit output.', dependsOn: prerequisite ? ['2'] : [] }, 'patch'),
+			toolCallResponder('read', { path: 'app.ts' }, 'read'),
+			toolCallResponder('edit', { path: 'app.ts', oldText: 'original', newText: 'proposed' }, 'edit'),
+			textResponder(JSON.stringify({ answer: 'Proposed', evidence: ['app.ts'], gaps: [], blocked: false })),
+			review('inspect'),
+			toolCallResponder('ralph_todo', { action: 'delete', task }, 'delete'),
+			toolCallResponder('ralph_todo', { action: 'add', title, category: 'test' }, 'add'),
+			...(prerequisite ? [toolCallResponder('ralph_todo', { action: 'complete', task, note: 'Verified again' }, 'done')] : []),
+			toolCallResponder('ralph_todo', { action: 'next' }, 'select'),
+			review('accept'), textResponder('Stopping.')
+		];
+		endpoint = startMockEndpoint(script);
+		const sess = await workerSession({ patches: true }, { cycleOn: 'budget' });
+		await sess.prompt('/ralph start');
+		await waitFor(() => endpoint!.requests.length >= script.length, 'replacement rejection', 3500);
+		const parent = requestText(endpoint.requests[script.length - 1]!);
+		expect(parent).toContain('Review this untrusted diff');
+		expect(parent).toContain(`Added task ${task}`);
+		if (prerequisite) expect(parent).toContain('Marked task 2');
+		expect(await readFile(file, 'utf8')).toBe('original\n');
+		expect(parent).toContain('Assignment changed');
+		await sess.prompt('/ralph stop');
+	});
+
 	test('a worker edit needs inspection and explicit acceptance; only parent verifies and completes', async () => {
 		const file = join(projectDir, 'app.ts');
 		await writeFile(file, 'export const value = 1;\n');

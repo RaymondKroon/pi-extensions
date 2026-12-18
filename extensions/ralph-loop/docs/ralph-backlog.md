@@ -381,7 +381,7 @@ suspends the automatic context-budget intercept).
 | Worker control | Default | Effect |
 | --- | --- | --- |
 | Maximum workers | 3 | 1–32 simultaneous workers per Pi session, excluding the parent. Parallel off always means 1. |
-| Delegations per task | 3 | 1–100 starts per task per loop, shared by roles, including failures. Planning and re-evaluation each have their own allowance. |
+| Delegations per task | 3 | 1–100 starts per task per loop, shared by roles, including failures. Editing, moving or reopening a task keeps its count. A replacement task gets a fresh count and cannot use the old candidate. Planning and re-evaluation each have their own allowance. |
 | Worker timeout (seconds) | 300 | 1–3600 per launch, from slot reservation through setup and report delivery. Timed-out work is discarded. No automatic retries. |
 | Model / thinking per role | inherit | Select an available Pi model or use the parent's selection at dispatch. With a model override, inherited thinking uses its scoped level or a supported medium setting. Unsupported selections block delegation. |
 

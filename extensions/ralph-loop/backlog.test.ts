@@ -1369,6 +1369,33 @@ describe('file persistence (open/save)', () => {
 		rmSync(dir, { recursive: true, force: true });
 	});
 
+	test('deleted and archived task IDs stay retired through empty saves, text copies and imports', () => {
+		beforeEach();
+		const path = join(dir, 'session.db');
+		const backlog = Backlog.parse('# ralph v2\nT 72 test "first"\nT 7 test "second"\n');
+		backlog.deleteTaskById(72);
+		backlog.deleteTask('1');
+		backlog.save(path);
+
+		const reloaded = Backlog.open(path);
+		const added = reloaded.addTask({ category: 'test', title: 'first' });
+		expect(added.id).toBeGreaterThan(72);
+		expect(reloaded.taskNumbers('test').get(added.id)).toBe('1');
+		reloaded.deleteTask('1');
+		const copy = Backlog.parse(reloaded.render());
+		copy.mergeFrom(Backlog.parse('# ralph v2\nT 72 test "first"\nD 72\nL 1 72 -\n  Done\n'));
+		const imported = copy.findTaskByNumber('1')!;
+		expect(imported.id).toBeGreaterThan(added.id);
+		expect(copy.listLogEntriesForTask(imported.id)[0]?.note).toBe('Done');
+		copy.setGoal('First');
+		copy.claimGoal('Done');
+		copy.confirmGoal();
+		copy.startFollowUp('Next');
+		copy.save(path);
+		expect(Backlog.open(path).addTask({ title: 'next' }).id).toBeGreaterThan(imported.id);
+		afterEach();
+	});
+
 	test('a v3 backlog archives approval and completed work on follow-up, not open work', () => {
 		beforeEach();
 		const path = join(dir, 'session.db');

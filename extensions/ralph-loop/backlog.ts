@@ -888,10 +888,14 @@ export class Backlog {
 			.map((meta) => meta.value);
 	}
 
-	addSource(source: string): void {
+	private addMeta(key: string, value: string): void {
 		const id = ((this.db.prepare('SELECT COALESCE(MAX(id), 0) AS next FROM meta').get() as { next: number }).next) + 1;
 		const position = ((this.db.prepare('SELECT COALESCE(MAX(position), 0) AS next FROM meta').get() as { next: number }).next) + 1;
-		this.db.prepare('INSERT INTO meta (id, key, value, position) VALUES (?, ?, ?, ?)').run(id, 'source', source, position);
+		this.db.prepare('INSERT INTO meta (id, key, value, position) VALUES (?, ?, ?, ?)').run(id, key, value, position);
+	}
+
+	addSource(source: string): void {
+		this.addMeta('source', source);
 	}
 	/**
 	 * Create an empty list (category). Lists are normally implied by the tasks
@@ -903,9 +907,7 @@ export class Backlog {
 		if (!target) throw new Error('a list name is required');
 		if (target === '-') throw new Error('a list name cannot be "-" (that means no list)');
 		if (this.categories().includes(target)) throw new Error(`a list named "${target}" already exists`);
-		const id = ((this.db.prepare('SELECT COALESCE(MAX(id), 0) AS next FROM meta').get() as { next: number }).next) + 1;
-		const position = ((this.db.prepare('SELECT COALESCE(MAX(position), 0) AS next FROM meta').get() as { next: number }).next) + 1;
-		this.db.prepare('INSERT INTO meta (id, key, value, position) VALUES (?, ?, ?, ?)').run(id, 'list', target, position);
+		this.addMeta('list', target);
 	}
 	/** The names of explicitly created (M list) lists. */
 	createdLists(): string[] {
@@ -947,6 +949,7 @@ export class Backlog {
 		try {
 			this.db.prepare('INSERT INTO goal_history (snapshot) VALUES (?)').run(JSON.stringify(snapshot));
 			this.db.exec('DELETE FROM completion_entries WHERE task_id IN (SELECT id FROM tasks WHERE done = 1)');
+			if (tasks.length) this.rememberTaskIds();
 			this.db.exec('DELETE FROM tasks WHERE done = 1');
 			this.deleteGoal();
 			this.setGoal(body);
@@ -1053,6 +1056,30 @@ export class Backlog {
 		return { ...task, checkpoint: note, checkpointIteration: iteration };
 	}
 
+	// Task IDs bind assignments, prerequisites and launch charges. Display
+	// positions can be reused; identities must survive even an empty backlog.
+	// Use existing metadata so row-wise SQLite copies and text round-trips
+	// retain the high-water mark without a schema change.
+	private taskIdCeiling(): number {
+		const row = this.db.prepare(`SELECT MAX(
+			COALESCE((SELECT MAX(id) FROM tasks), 0),
+			COALESCE((SELECT MAX(CAST(value AS INTEGER)) FROM meta WHERE key = 'task-id-ceiling'), 0)
+		) AS ceiling`).get() as { ceiling: number };
+		return row.ceiling;
+	}
+
+	private rememberTaskIds(): void {
+		const ceiling = this.taskIdCeiling();
+		this.db.exec("DELETE FROM meta WHERE key = 'task-id-ceiling'");
+		this.addMeta('task-id-ceiling', String(ceiling));
+	}
+
+	private nextTaskId(count = 1): number {
+		const ceiling = this.taskIdCeiling();
+		if (!Number.isSafeInteger(ceiling + count)) throw new Error('Task ID limit reached');
+		return ceiling + 1;
+	}
+
 	addTask(
 		options: {
 			title: string;
@@ -1062,7 +1089,7 @@ export class Backlog {
 	): Task {
 		const title = options.title.trim();
 		if (!title) throw new Error('a task title is required');
-		const id = ((this.db.prepare('SELECT COALESCE(MAX(id), 0) AS next FROM tasks').get() as { next: number }).next) + 1;
+		const id = this.nextTaskId();
 		const position = ((this.db.prepare('SELECT COALESCE(MAX(position), 0) AS next FROM tasks').get() as { next: number }).next) + 1;
 		this.db.prepare(
 			'INSERT INTO tasks (id, category, title, body, position) VALUES (?, ?, ?, ?, ?)'
@@ -1200,6 +1227,7 @@ export class Backlog {
 	deleteTaskById(id: number): void {
 		const task = this.listTasks().find((t) => t.id === id);
 		if (!task) throw new Error(`no task with id ${id}`);
+		this.rememberTaskIds();
 		// Completion log entries belong to the task: delete them with it.
 		this.db.prepare('DELETE FROM completion_entries WHERE task_id = ?').run(id);
 		this.db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
@@ -1254,7 +1282,7 @@ export class Backlog {
 		const taskFilter = options.tasks ?? 'all';
 		const otherTasks =
 			taskFilter === 'none' ? [] : other.listTasks().filter((task) => taskFilter === 'all' || !task.done);
-		let nextTaskId = ((this.db.prepare('SELECT COALESCE(MAX(id), 0) AS next FROM tasks').get() as { next: number }).next) + 1;
+		let nextTaskId = this.nextTaskId(otherTasks.length);
 		let nextTaskPosition = ((this.db.prepare('SELECT COALESCE(MAX(position), 0) AS next FROM tasks').get() as { next: number }).next) + 1;
 		const idBySource = new Map<number, number>();
 		let mergedTasks = 0;

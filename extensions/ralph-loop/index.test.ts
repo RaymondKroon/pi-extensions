@@ -675,6 +675,28 @@ describe('delegation lifecycle', () => {
 		expect(readBacklog().goal()).toMatchObject({ status: 'open', checkpoint: null });
 	});
 
+	test('reopening and renumbering retain the launch charge; replacing the last task gets a new allowance', async () => {
+		const { call, state, reply } = await workerLoop();
+		await call({ action: 'next' });
+		reply();
+		expect(await call(params, 'ralph_delegate')).toContain('reported');
+		await call({ action: 'complete', task: '1', note: 'Checked' });
+		await call({ action: 'complete', task: '1', kind: 'reopen' });
+		await call({ action: 'move', task: '1', direction: 'down' });
+		await call({ action: 'delete', task: '1' });
+		await call({ action: 'delete', task: '2' });
+		await call({ action: 'next' });
+		await expect(call(params, 'ralph_delegate')).rejects.toThrow('limit');
+		await call({ action: 'delete', task: '1' });
+		await call({ action: 'add-many', category: 'test', tasks: [{ title: 'Different task' }] });
+		await call({ action: 'next' });
+		expect(await call(params, 'ralph_delegate')).toContain('reported');
+		await expect(call(params, 'ralph_delegate')).rejects.toThrow('limit');
+		const task = readBacklog().findTaskByNumber('1')!;
+		expect(task.id).not.toBe(1);
+		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 1, [`task:${task.id}`]: 1 } });
+	});
+
 	test('worker launches survive rollover, never reset stalls or create an iteration or a checkpoint', async () => {
 		const { call, state, reply, fake, ui } = await workerLoop();
 		await call({ action: 'next' });
