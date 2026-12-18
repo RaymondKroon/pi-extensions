@@ -8,13 +8,10 @@ import { resolveWorkerModel, type DelegationSettings } from './delegation-settin
 import { permissionEdit, permissionReader } from './worker-read.ts';
 import { Candidates, prepareImplementation } from './worker-candidates.ts';
 import { checkCandidate, checkout, type Candidate } from './worker-patches.ts';
-import { assignmentText, runWorker, type Assignment, type Selection, type WorkerResult, type WorkerUsage } from './worker-runner.ts';
+import { assignmentText, runWorker, type Assignment, type Selection, type WorkerResult } from './worker-runner.ts';
+import { WorkerMonitor, usageLabel } from './worker-monitor.ts';
 
 export const DELEGATE = 'ralph_delegate';
-export function usageLabel(usage: WorkerUsage) {
-	const cost = usage.cost == null ? 'cost unknown' : `~$${usage.cost.toFixed(5)}`;
-	return `${usage.requests} requests · ${usage.calls} calls · ${usage.tokens ?? '?'} tokens · ${cost}`;
-}
 
 const batchFields = {
 	task: Type.Optional(Type.String({ description: 'Scoped task number as displayed by list.' })),
@@ -35,6 +32,7 @@ interface Job {
 	assignment: Assignment;
 	selection: Selection;
 	slot: Slot;
+	tracking: ReturnType<WorkerMonitor['start']>;
 	label: string;
 	candidate?: Candidate;
 }
@@ -47,6 +45,7 @@ interface Parent {
 
 export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new WorkerPool()) {
 	const candidates = new Candidates();
+	const monitor = new WorkerMonitor();
 	// A cancelled worker can finish before a nested permission dialog
 	// settles. Track the host calls themselves through tool_execution_end.
 	const reading = new Map<string, number>();
@@ -133,6 +132,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 				const lines = assignments.map(() => '');
 				const results: (WorkerResult | undefined)[] = [];
 				const start = Date.now();
+				let delivered = false;
 				try {
 					// No await during admission. Each successful reservation updates the
 					// durable count before the next sibling can observe the same key.
@@ -145,13 +145,14 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 							if (!implementation && request.task) throw Error('Read workers use the selected task');
 							const before = snapshot(parent.state(), request.role, request);
 							if (i === 0 && before.taskId !== before.selected) throw Error('Start with the selected task');
-							const selection = resolveWorkerModel(ctx, settings, request.role);
+							const selection = resolveWorkerModel(ctx, settings, request.role, pi.events);
 							if (request.role !== 'implement' && request.writes) throw Error('Only implementation workers may write');
 							const assignment = { role: request.role, question: request.question, writes: request.writes, files: [...new Set([...request.files, ...(request.writes ?? [])])], constraints: before.constraints };
 							assignmentText(assignment);
 							const label = `${i + 1}. ${before.label} · ${request.role} · ${selection.name} (${selection.thinking})`;
 							const slot = pool.reserve(settings, before.key, before.counts, parent.charge, signal);
-							jobs.set(i, { before, selection, assignment, slot, label });
+							const tracking = monitor.start(before.label, assignment, selection, slot);
+							jobs.set(i, { before, selection, assignment, slot, label, tracking });
 							lines[i] = label;
 						} catch (error) {
 							if (assignments.length === 1) throw error;
@@ -177,13 +178,15 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 								workspace = await prepareImplementation(await base, { files: assignment.files, writes: assignment.writes! }, read, slot);
 							}
 							slot.check();
-							const result = await runWorker(ctx.modelRegistry, selection, assignment, workspace?.read ?? read, slot, usage => {
-								lines[i] = `${label} · ${usageLabel(usage)}`;
+							const result = await runWorker(ctx.modelRegistry, selection, assignment, workspace?.read ?? read, slot, (usage, activity) => {
+								job.tracking.progress(usage, activity);
+								lines[i] = `${label} · ${activity} · ${usageLabel(usage)}`;
 								update();
 							}, workspace?.edit);
 							results[i] = result;
 							if (workspace && result.status === 'reported') {
 								slot.check();
+								job.tracking.progress(result, 'Checking candidate');
 								const candidate = await workspace.candidate();
 								await checkCandidate(candidate, [], slot);
 								job.candidate = candidate;
@@ -204,6 +207,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 							finally {
 								if (results[i]) results[i]!.elapsedMs = slot.elapsedMs();
 								slot.release();
+								job.tracking.settle();
 								update();
 							}
 						}
@@ -246,17 +250,21 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 						else if (blocked) lines[i] += '\nCandidate discarded: a preceding task needs direct work.';
 						else lines[i] += '\n' + candidates.offer(candidate, before.fingerprint, before.taskId!, assignments[i]!.dependsOn ?? []);
 					}
+					delivered = true;
 					return { content: [{ type: 'text', text: lines.join('\n') }], details: { results } };
-			} finally {
-				hostRead.close();
-				for (const job of jobs.values()) job.slot.release();
-			}
+				} finally {
+					hostRead.close();
+					for (const [i, job] of jobs) {
+						job.slot.release();
+						job.tracking.finish(delivered ? results[i] : undefined);
+					}
+				}
 			}
 		});
 		registered = true;
 	}
 	return {
-		register,
+		register, monitor,
 		cancel: () => { generation++; applying?.abort.abort(); pool.cancel(); candidates.clear(); },
 		ownsCall: (id?: string) => id !== undefined && (reading.has(id) || applying?.id === id)
 	};

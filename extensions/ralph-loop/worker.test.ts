@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Context } from '@earendil-works/pi-ai';
+import { createAssistantMessageEventStream, getCurrentTools, type Context } from '@earendil-works/pi-ai';
 import { WorkerPool, type LaunchCounts } from './delegation.ts';
 import { workerSettings } from './delegation-settings.ts';
 import { permissionEdit, permissionReader, workspacePath } from './worker-read.ts';
@@ -12,12 +12,15 @@ const assignment: Assignment = { role: 'investigate', files: ['app.ts'], questio
 const selection = { model: { contextWindow: 80_000, maxTokens: 4000, cost: { input: 1 } }, thinking: 'low', name: 'test/model' } as Selection;
 const readCall = (name = 'read', path = 'app.ts') => ({ type: 'toolCall', id: 'a', name, arguments: { path } });
 const report = { type: 'text', text: JSON.stringify({ answer: 'Found main', evidence: ['app.ts:1'], gaps: [], blocked: false }) };
-function provider(replies: unknown[][], seen: Context[] = []) {
+function provider(replies: unknown[][], seen: Context[] = [], cost = 0.01) {
 	return { streamSimple: (_: unknown, ctx: Context) => {
 		seen.push(structuredClone(ctx));
 		const content = replies.shift()!;
-		return { result: async () => ({ stopReason: content.some(c => (c as {type: string}).type === 'toolCall') ? 'toolUse' : 'stop',
-			content, usage: { totalTokens: 30, cost: { total: 0.01 } } }) };
+		const stream = createAssistantMessageEventStream();
+		const reason = content.some(c => (c as {type: string}).type === 'toolCall') ? 'toolUse' : 'stop';
+		stream.push({ type: 'done', reason, message: { role: 'assistant', stopReason: reason,
+			content, usage: { totalTokens: 30, cost: { total: cost } } } as never });
+		return stream;
 	} } as unknown as Parameters<typeof runWorker>[0];
 }
 const signal = new AbortController().signal;
@@ -26,8 +29,8 @@ const budget = (signal: AbortSignal) => ({ signal, check: () => signal.throwIfAb
 test('isolated worker exposes only read, returns a compact validated report and charges each request once', async () => {
 	const seen: Context[] = [];
 	const result = await runWorker(provider([[readCall()], [report]], seen), selection, assignment, async () => 'raw file contents', budget(signal), () => {});
-	expect(seen[0]?.tools?.map(t => t.name)).toEqual(['read']);
-	expect(seen[0]?.messages).toHaveLength(1);
+	expect(getCurrentTools(seen[0]!.messages).map(t => t.name)).toEqual(['read']);
+	expect(seen[0]?.messages.map(m => m.role)).toEqual(['system', 'user']);
 	expect(JSON.stringify(seen[1]?.messages)).toContain('raw file contents');
 	expect(JSON.stringify(result)).not.toContain('raw file contents');
 	expect(result).toMatchObject({ status: 'reported', requests: 2, calls: 1, tokens: 60, cost: 0.02 });
@@ -48,15 +51,27 @@ test('never invoke other tools, undeclared files or leak arbitrary provider outp
 	expect(loop).toMatchObject({ status: 'failed', requests: 8 });
 });
 
+test('agent-core stops a sequential batch on the first denial without retrying or running a sibling call', async () => {
+	const seen: Context[] = [];
+	let reads = 0;
+	const result = await runWorker(provider([[readCall(), readCall()], [report]], seen), selection, assignment,
+		async () => { reads++; throw Error('denied'); }, budget(signal), () => {});
+	expect(result).toMatchObject({ status: 'blocked', calls: 1, requests: 1 });
+	expect(reads).toBe(1);
+	expect(seen).toHaveLength(1);
+});
+
 test('missing pricing, actual zero cost and cancelled requests are distinct', async () => {
 	for (const [price, expected] of [[0, null], [1, 0]]) {
-		const registry = { streamSimple: () => ({ result: async () => ({ stopReason: 'stop', content: [report], usage: { totalTokens: 4, cost: { total: 0 } } }) }) };
+		const registry = provider([[report]], [], 0);
 		const result = await runWorker(registry as never, { ...selection, model: { ...selection.model, cost: { ...selection.model.cost, input: price! } } }, assignment, async () => '', budget(signal), () => {});
 		expect(result.cost).toBe(expected);
 	}
 	const controller = new AbortController();
-	const slow = { streamSimple: () => ({ result: () => new Promise(() => {}) }) };
+	const started = Promise.withResolvers<void>();
+	const slow = { streamSimple: () => { started.resolve(); return createAssistantMessageEventStream(); } };
 	const pending = runWorker(slow as never, selection, assignment, async () => '', budget(controller.signal), () => {});
+	await started.promise;
 	controller.abort(new Error('Worker deadline exceeded'));
 	expect(await pending).toMatchObject({ status: 'cancelled', report: 'Worker timed out', tokens: null, cost: null });
 });
@@ -201,7 +216,7 @@ for (const phase of ['dispatch', 'after read', 'before edit', 'reply']) {
 		if (phase === 'dispatch') ms += 1000;
 		let edits = 0;
 		const result = await runWorker(provider([calls, [report]], seen), selection, { ...assignment, role: 'implement', writes: assignment.files },
-			async () => { ms += 1000; return 'x'; }, slot, () => { if (phase === 'reply') ms += 1000; }, () => { edits++; });
+			async () => { ms += 1000; return 'x'; }, slot, (_, activity) => { if (phase === 'reply' && activity === 'Checking response') ms += 1000; }, () => { edits++; });
 		expect(result).toMatchObject({ status: 'cancelled', report: 'Worker timed out', elapsedMs: 1000 });
 		expect(seen).toHaveLength(phase === 'dispatch' ? 0 : 1);
 		expect(edits).toBe(0);

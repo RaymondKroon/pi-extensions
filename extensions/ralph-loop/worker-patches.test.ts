@@ -232,10 +232,10 @@ for (const phase of ['setup', 'candidate', 'delivery', 'success']) {
 				model: { provider: 'p', id: 'm', contextWindow: 32000, maxTokens: 4000, reasoning: false }, thinkingLevel: 'off',
 				modelRegistry: { hasConfiguredAuth: () => true, streamSimple: () => {
 					requests++;
-					return { result: async () => requests === 1 ?
-						{ stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'write', name: 'edit',
+					return { async *[Symbol.asyncIterator]() {}, result: async () => requests === 1 ?
+						{ role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'write', name: 'edit',
 							arguments: { path: 'output.ts', oldText: '', newText: 'result' } }] } :
-						{ stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ answer: 'Proposal ready', evidence: [], gaps: [], blocked: false }) }] }
+						{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ answer: 'Proposal ready', evidence: [], gaps: [], blocked: false }) }] }
 					};
 				} }
 			};

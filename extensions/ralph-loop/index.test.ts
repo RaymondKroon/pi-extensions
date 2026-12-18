@@ -611,27 +611,59 @@ describe('delegation lifecycle', () => {
 			model: { id: 'm', provider: 'p', contextWindow: 20000, maxTokens: 1000, reasoning: false }, thinkingLevel: 'off',
 			modelRegistry: { hasConfiguredAuth: () => true, streamSimple: (_m: unknown, _c: unknown, { signal }: { signal: AbortSignal }) => {
 				workerSignal = signal;
-				return { result: () => pending };
+				return { async *[Symbol.asyncIterator]() {}, result: () => pending };
 			} }
 		});
-		const reply = () => resolve({ stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ answer: 'stale answer', evidence: [], gaps: [], blocked: false }) }] });
+		const reply = () => resolve({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ answer: 'stale answer', evidence: [], gaps: [], blocked: false }) }] });
 		return { ...loop, reply, signal: () => workerSignal };
 	}
 
 	test('concurrent siblings charge before the first reply, cancellation discards even a finished sibling', async () => {
 		const { fake, ui, call, state } = await workerLoop(true);
 		const replies: ((value: unknown) => void)[] = [];
-		Object.assign(ui.ctx.modelRegistry, { streamSimple: () => ({ result: () => new Promise(resolve => replies.push(resolve)) }) });
+		Object.assign(ui.ctx.modelRegistry, { streamSimple: () => ({ async *[Symbol.asyncIterator]() {}, result: () => new Promise(resolve => replies.push(resolve)) }) });
 		await call({ action: 'next' });
 		const result = call({ ...params, additional: [params, params] }, 'ralph_delegate');
+		await flush();
 		expect(replies).toHaveLength(2);
 		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 2 } });
-		replies[0]!({ stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ answer: 'early answer', evidence: [], gaps: [], blocked: false }) }] });
+		replies[0]!({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ answer: 'early answer', evidence: [], gaps: [], blocked: false }) }] });
 		await flush();
 		await fake.commands.get('ralph')!.handler('pause', ui.ctx);
 		const output = await result;
 		expect(output).not.toContain('early answer');
 		expect(output).toMatch(/stale[\s\S]*cancelled[\s\S]*3\. skipped.*limit/);
+	});
+
+	test('workers dashboard cancels only the confirmed selection and retains the other report', async () => {
+		const { fake, ui, call, reply } = await workerLoop(true);
+		await call({ action: 'next' });
+		const run = call({ ...params, additional: [{ ...params, question: 'Other question' }] }, 'ralph_delegate');
+		await flush();
+		let view!: { handleInput(key: string): void; render(width: number): string[]; dispose(): void };
+		ui.customControl.factoryHook = component => { view = component as typeof view; };
+		await fake.commands.get('ralph')!.handler('workers', ui.ctx);
+		await flush();
+		const render = () => view.render(120).join('\n');
+		try {
+			expect(render()).toContain('2/3 running');
+			view.handleInput('\r');
+			expect(render()).toContain('Other question');
+			view.handleInput('c');
+			expect(render()).toContain('Cancel worker #2?');
+			view.handleInput('y');
+			reply();
+			const output = await run;
+			expect(output).toMatch(/reported[\s\S]*cancelled/);
+			expect(render()).toContain('Worker cancelled');
+			expect(render()).not.toContain('stale answer');
+			view.handleInput('\x1b');
+			view.handleInput('\x1b[B');
+			view.handleInput('\r');
+			expect(render()).toContain('stale answer');
+			await fake.fire('session_shutdown', ui.ctx);
+			expect(render()).toContain('No workers');
+		} finally { view.dispose(); }
 	});
 
 	test('disabled sessions do not register or prompt for workers', async () => {
@@ -723,6 +755,7 @@ describe('delegation lifecycle', () => {
 		const { fake, ui, call, signal } = await workerLoop();
 		await call({ action: 'next' });
 		const result = call(params, 'ralph_delegate');
+		await flush();
 		ui.branchEntries.push(...fake.entries);
 		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
 		expect(signal()?.aborted).toBeTrue();
@@ -741,8 +774,8 @@ describe('delegation lifecycle', () => {
 		let release!: () => void;
 		const pending = new Promise<void>(resolve => { release = resolve; });
 		let started = false;
-		Object.assign(ui.ctx.modelRegistry, { streamSimple: () => ({ result: async () => ({
-			stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'read', name: 'read', arguments: { path: 'app.ts' } }]
+		Object.assign(ui.ctx.modelRegistry, { streamSimple: () => ({ async *[Symbol.asyncIterator]() {}, result: async () => ({
+			role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'read', name: 'read', arguments: { path: 'app.ts' } }]
 		}) }) });
 		Object.assign(ui.ctx, { executeTool: async () => {
 			started = true;
@@ -772,6 +805,7 @@ describe('delegation lifecycle', () => {
 		const tool = fake.tools.get('ralph_delegate') as { execute(...args: unknown[]): Promise<{ content: {text:string}[] }> };
 		const before = fake.userMessages.length;
 		const result = tool.execute('delegation', params, parent.signal, undefined, ui.ctx);
+		await flush();
 		parent.abort();
 		expect(signal()?.aborted).toBeTrue();
 		expect((await result).content[0]?.text).toContain('cancelled');
@@ -782,6 +816,7 @@ describe('delegation lifecycle', () => {
 		const { call, fake, ui, signal, reply } = await workerLoop();
 		await call({ action: 'next' });
 		const result = call(params, 'ralph_delegate');
+		await flush();
 		expect(signal()?.aborted).toBeFalse();
 		if (action === 'shutdown') await fake.fire('session_shutdown', ui.ctx);
 		else if (action === 'decision') await call({ question: 'Which option?' }, 'ralph_request_decision');
@@ -798,6 +833,76 @@ describe('delegation lifecycle', () => {
 		expect(await result).toContain('cancelled');
 		expect(fake.userMessages.length).toBe(count);
 	});
+});
+
+test('Workers thinking choices follow the role model immediately and on reopening', async () => {
+	const { fake, ui } = await freshLoop();
+	const parent = { provider: 'local', id: 'parent', reasoning: true, thinkingLevelMap: { off: null, minimal: null, low: null, medium: null } };
+	const qwen = { provider: 'local', id: 'qwen', reasoning: true, thinkingLevelMap: { minimal: null, low: null, high: null } };
+	const fast = { provider: 'local', id: 'fast', reasoning: false };
+	const catalog = { provider: qwen.provider, id: qwen.id, reasoning: false };
+	Object.assign(ui.ctx, { model: parent, scopedModels: [], modelRegistry: { getAvailable: () => [catalog, fast] } });
+	const open = async () => {
+		const view = await openLoopSettings(fake, ui);
+		for (let i = 0; i < 3; i++) view.handleInput('\t');
+		for (let i = 0; i < 7; i++) view.handleInput('\x1b[B');
+		return view;
+	};
+	let view = await open();
+	const rows = () => stripVTControlCharacters(view.render(130).join('\n'));
+	const enter = () => view.handleInput('\r');
+	const nextModel = () => {
+		view.handleInput('\x1b[A');
+		enter();
+		view.handleInput('\x1b[B');
+		enter();
+		view.handleInput('\x1b[B');
+	};
+	enter();
+	expect(rows()).toMatch(/investigate: thinking\s+high/);
+	// The active session has enabled reasoning, but the registry still says off.
+	Object.assign(ui.ctx, { model: qwen });
+	nextModel();
+	expect(rows()).toMatch(/investigate: model\s+local\/qwen/);
+	expect(rows()).toMatch(/investigate: thinking\s+inherit/);
+	enter();
+	expect(rows()).toMatch(/investigate: thinking\s+off/);
+	enter();
+	expect(rows()).toMatch(/investigate: thinking\s+medium/);
+	enter();
+	expect(rows()).toMatch(/investigate: thinking\s+inherit/);
+	enter();
+	nextModel();
+	expect(rows()).toMatch(/investigate: thinking\s+off/);
+	view.handleInput('\x1b');
+	Object.assign(ui.ctx, { model: parent });
+	view = await open();
+	expect(rows()).toMatch(/investigate: model\s+local\/fast/);
+	enter();
+	expect(rows()).toMatch(/investigate: thinking\s+inherit/);
+	view.handleInput('\x1b[B'); view.handleInput('\x1b[B'); enter();
+	expect(rows()).toMatch(/review: thinking\s+high/);
+});
+
+test('worker model entries restore only validated same-session preferences, never grants or limits', async () => {
+	const { fake, ui } = await freshLoop();
+	const saved = { sessionId: 'test-session', enabled: true, patches: true, maxAgents: 32,
+		models: { review: { thinking: 'low' }, implement: { thinking: 'medium' } } };
+	const restore = async (data: unknown) => {
+		ui.branchEntries.splice(0, ui.branchEntries.length, { type: 'custom', customType: 'ralph-worker-models', data });
+		await fake.fire('session_start', ui.ctx, { reason: 'resume' });
+		const view = await openLoopSettings(fake, ui);
+		for (let i = 0; i < 3; i++) view.handleInput('\t');
+		return stripVTControlCharacters(view.render(130).join('\n'));
+	};
+	const rows = await restore(saved);
+	expect(rows).toMatch(/review: thinking\s+low/);
+	expect(rows).toMatch(/implement: thinking\s+medium/);
+	expect(rows).toMatch(/Delegate work\s+disabled/);
+	expect(rows).toMatch(/Allow candidate patches\s+disabled/);
+	expect(rows).toMatch(/Maximum workers\s+3\b/);
+	expect(await restore({ ...saved, sessionId: 'elsewhere' })).toMatch(/review: thinking\s+inherit/);
+	expect(await restore({ ...saved, models: { review: { thinking: 'invalid' } } })).toMatch(/review: thinking\s+inherit/);
 });
 
 test('Workers tab applies session-only grants independently of Save to', async () => {
@@ -6328,6 +6433,7 @@ describe('ralph-loop extension (/ralph home view)', () => {
 			'stop',
 			'reload',
 			'status',
+			'workers',
 			'config'
 		]);
 	});

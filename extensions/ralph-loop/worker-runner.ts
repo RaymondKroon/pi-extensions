@@ -1,4 +1,5 @@
-import type { AssistantMessage, Context } from '@earendil-works/pi-ai';
+import { runAgentLoop, type AgentTool } from '@earendil-works/pi-agent-core';
+import type { AssistantMessage, Message } from '@earendil-works/pi-ai';
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import type { Deadline } from './delegation.ts';
@@ -65,7 +66,7 @@ async function bounded<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
 export async function runWorker(
 	registry: Pick<ExtensionContext['modelRegistry'], 'streamSimple'>,
 	selection: Selection, assignment: Assignment, read: WorkerRead,
-	deadline: Deadline, progress: (usage: WorkerUsage) => void, edit?: WorkerEdit
+	deadline: Deadline, progress: (usage: WorkerUsage, activity: string) => void, edit?: WorkerEdit
 ): Promise<WorkerResult> {
 	const { signal } = deadline;
 	const { model, thinking, name } = selection;
@@ -74,67 +75,96 @@ export async function runWorker(
 		...usage, status, report, model: name, elapsedMs: deadline.elapsedMs()
 	});
 	if ((assignment.role === 'implement') !== !!edit) throw Error('Invalid worker capabilities');
-	const context: Context = { systemPrompt: instructions, tools: edit ? [readTool, editTool] : [readTool], messages: [
-		{ role: 'user', content: assignmentText(assignment), timestamp: Date.now() }
-	] };
+	const textResult = (text: string) => ({ content: [{ type: 'text' as const, text: text.slice(0, 8100) }], details: {} });
+	const reader: AgentTool<typeof readTool.parameters> = {
+		...readTool, label: 'Read',
+		async execute(_, { path, offset = 1 }) {
+			deadline.check();
+			if (!assignment.files.includes(path)) throw Error('Unassigned file');
+			usage.calls++;
+			progress({ ...usage }, `Reading ${path}`);
+			deadline.check();
+			return textResult(await read(path, offset, signal));
+		}
+	};
+	const editor: AgentTool<typeof editTool.parameters> = {
+		...editTool, label: 'Edit candidate',
+		async execute(_, { path, oldText, newText }) {
+			deadline.check();
+			if (!edit || !assignment.writes?.includes(path) || !assignment.files.includes(path)) throw Error('Unassigned edit');
+			usage.calls++;
+			progress({ ...usage }, `Editing candidate: ${path}`);
+			deadline.check();
+			edit(path, oldText, newText);
+			return textResult('Applied to the private candidate, not the user checkout.');
+		}
+	};
 	let failure = 'Worker request failed';
 	let pending = false;
+	let blocked = false;
 	try {
-		while (usage.requests < 8) {
+		const messages = await bounded(signal, runAgentLoop([
+			{ role: 'system', content: instructions, timestamp: Date.now() },
+			{ role: 'user', content: assignmentText(assignment), timestamp: Date.now() }
+		], { messages: [], tools: edit ? [reader, editor] : [reader] }, {
+			model, toolExecution: 'sequential',
+			// This private loop only creates standard Pi messages.
+			convertToLlm: messages => messages as Message[]
+		}, event => {
+			// Stop the loop before another tool or request, even if a provider
+			// or permission hook settled after the outer cancellation race.
 			deadline.check();
-			if (Buffer.byteLength(JSON.stringify(context)) > Math.min(64_000, model.contextWindow - 3072)) {
-				return result('failed', 'Worker context limit reached');
+			if (event.type === 'tool_execution_end' && event.isError) {
+				blocked = true;
+				failure = 'Worker tool or file access denied';
+				throw Error(failure);
 			}
-			failure = 'Worker request failed';
-			deadline.check();
-			usage.requests++;
-			pending = true;
-			const reply = await bounded(signal, registry.streamSimple(model, context, {
-				signal, reasoning: thinking === 'off' ? undefined : thinking,
-				maxTokens: Math.min(model.maxTokens, 2048), maxRetries: 0
-			}).result());
+			if (event.type !== 'message_end' || event.message.role !== 'assistant') return;
 			pending = false;
+			const reply = event.message;
 			const tokens = reply.usage?.totalTokens;
 			const cost = reply.usage?.cost?.total;
 			usage.tokens = usage.tokens !== null && Number.isFinite(tokens) && tokens > 0 ? usage.tokens + tokens : null;
 			usage.cost = usage.cost !== null && usage.tokens !== null && Number.isFinite(cost) && cost >= 0 &&
 				(cost > 0 || Object.values(model.cost).some(price => typeof price === 'number' && price > 0)) ? usage.cost + cost : null;
+			progress({ ...usage }, 'Checking response');
 			deadline.check();
-			progress({ ...usage });
+			const calls = reply.content.filter(c => c.type === 'toolCall').length;
+			if (reply.stopReason === 'stop' && !calls) return;
+			if (reply.stopReason === 'error' || reply.stopReason === 'aborted') throw Error(failure);
+			if (reply.stopReason !== 'toolUse' || !calls || usage.calls + calls > 16) {
+				failure = 'Worker tool limit or invalid request';
+				throw Error(failure);
+			}
+		}, signal, (_, context) => {
 			deadline.check();
-			if (reply.stopReason === 'stop' && !reply.content.some(c => c.type === 'toolCall')) {
-				failure = 'Invalid worker report';
-				const { status, report } = parseReport(reply);
-				return result(status, report);
+			if (usage.requests >= 8) {
+				failure = 'Worker request limit reached';
+				throw Error(failure);
 			}
-			if (reply.stopReason !== 'toolUse') return result('failed', failure);
-			const calls = reply.content.filter(c => c.type === 'toolCall');
-			if (!calls.length || usage.calls + calls.length > 16) return result('failed', 'Worker tool limit or invalid request');
-			context.messages.push(reply);
-			for (const call of calls) {
-				deadline.check();
-				failure = 'Worker tool or file access denied';
-				const { path, offset = 1 } = call.arguments;
-				if (typeof path !== 'string' || !assignment.files.includes(path)) return result('blocked', failure);
-				let text: string;
-				if (call.name === 'read' && typeof offset === 'number') {
-					usage.calls++;
-					text = await bounded(signal, read(path, offset, signal));
-				} else if (call.name === 'edit' && edit && assignment.writes?.includes(path)) {
-					const { oldText, newText } = call.arguments;
-					if (typeof oldText !== 'string' || typeof newText !== 'string') return result('blocked', failure);
-					usage.calls++;
-					edit(path, oldText, newText);
-					text = 'Applied to the private candidate, not the user checkout.';
-				} else return result('blocked', failure);
-				context.messages.push({ role: 'toolResult', toolCallId: call.id, toolName: call.name, isError: false,
-					content: [{ type: 'text', text: text.slice(0, 8100) }], timestamp: Date.now() });
+			if (Buffer.byteLength(JSON.stringify(context)) > Math.min(64_000, model.contextWindow - 3072)) {
+				failure = 'Worker context limit reached';
+				throw Error(failure);
 			}
-		}
-		return result('failed', 'Worker request limit reached');
+			failure = 'Worker request failed';
+			usage.requests++;
+			pending = true;
+			progress({ ...usage, tokens: null, cost: null }, `Model request ${usage.requests}`);
+			deadline.check();
+			return registry.streamSimple(model, context, {
+				signal, reasoning: thinking === 'off' ? undefined : thinking,
+				maxTokens: Math.min(model.maxTokens, 2048), maxRetries: 0
+			});
+		}));
+		deadline.check();
+		const reply = messages.at(-1);
+		if (reply?.role !== 'assistant' || reply.stopReason !== 'stop') return result('failed', failure);
+		failure = 'Invalid worker report';
+		const { status, report } = parseReport(reply);
+		return result(status, report);
 	} catch {
 		if (pending) usage.tokens = usage.cost = null;
 		if (signal.aborted) return result('cancelled', signal.reason?.message === 'Worker deadline exceeded' ? 'Worker timed out' : 'Worker cancelled');
-		return result('failed', failure);
+		return result(blocked ? 'blocked' : 'failed', failure);
 	}
 }

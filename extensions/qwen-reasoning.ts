@@ -34,6 +34,11 @@
  *     enhanced is re-enhanced (idempotent), so the setting survives restarts
  *     and model switches.
  *
+ * Other extensions can request the effective thinking profile for an inactive
+ * model via pi.events.emit("model:thinking-profile", { provider, id, api, provide }).
+ * The synchronous callback receives only the thinking fields. No provider is
+ * re-registered and the session's active model does not change.
+ *
  * Status:
  *   - A footer status line (key "qwen-reasoning") is shown while the current
  *     model has qwen reasoning enabled. It is a normal keyed status, so any
@@ -94,18 +99,19 @@ function enhance(model: Model<any>): Model<any> {
  * `model.reasoning` alone: it says nothing about the level map or the
  * chat-template kwargs. */
 function isEnhanced(model: Model<any>): boolean {
-  if (!model.reasoning || model.compat?.thinkingFormat !== THINKING.compat.thinkingFormat) return false;
+  const compat = model.compat;
+  if (!model.reasoning || !compat || !("thinkingFormat" in compat) || compat.thinkingFormat !== THINKING.compat.thinkingFormat) return false;
 
   for (const [level, value] of Object.entries(THINKING.thinkingLevelMap)) {
     if (model.thinkingLevelMap?.[level as keyof typeof THINKING.thinkingLevelMap] !== value) return false;
   }
 
-  const kwargs = model.compat?.chatTemplateKwargs;
+  const { enable_thinking, preserve_thinking, reasoning_effort } = compat.chatTemplateKwargs ?? {};
   return (
-    kwargs?.enable_thinking?.$var === "thinking.enabled" &&
-    kwargs?.preserve_thinking === true &&
-    kwargs?.reasoning_effort?.$var === "thinking.effort" &&
-    kwargs.reasoning_effort.omitWhenOff === true
+    typeof enable_thinking === "object" && enable_thinking?.$var === "thinking.enabled" &&
+    preserve_thinking === true &&
+    typeof reasoning_effort === "object" && reasoning_effort?.$var === "thinking.effort" &&
+    reasoning_effort.omitWhenOff === true
   );
 }
 
@@ -118,8 +124,8 @@ function stripEnhancement(model: Model<any>): Model<any> {
   delete result.thinkingLevelMap;
   if (result.compat) {
     const compat = { ...result.compat };
-    delete compat.thinkingFormat;
-    delete compat.chatTemplateKwargs;
+    if ("thinkingFormat" in compat) delete compat.thinkingFormat;
+    if ("chatTemplateKwargs" in compat) delete compat.chatTemplateKwargs;
     result.compat = Object.keys(compat).length > 0 ? compat : undefined;
   }
   return result;
@@ -128,7 +134,9 @@ function stripEnhancement(model: Model<any>): Model<any> {
 function loadState(): State {
   try {
     const parsed = JSON.parse(readFileSync(STATE_FILE, "utf8")) as State;
-    if (parsed && Array.isArray(parsed.enabled)) return parsed;
+    if (parsed && Array.isArray(parsed.enabled)) {
+      return { enabled: parsed.enabled.filter(e => typeof e?.provider === "string" && typeof e.id === "string") };
+    }
   } catch {
     // Missing or corrupt state file: start fresh.
   }
@@ -167,11 +175,20 @@ function notifyError(ctx: ExtensionContext, error: unknown): void {
 }
 
 export default function (pi: ExtensionAPI) {
+  // Respond from the same saved opt-ins as model_select, including at cold
+  // start. Read on demand so disabling takes effect without a stale cache.
+  pi.events.on("model:thinking-profile", (data) => {
+    if (!data || typeof data !== "object") return;
+    const { provider, id, api, provide } = data as Record<string, unknown>;
+    if (typeof provider !== "string" || typeof id !== "string" ||
+        api !== "openai-completions" || typeof provide !== "function") return;
+    if (isEnabled(loadState(), provider, id)) provide(structuredClone(THINKING));
+  });
+
   // Re-apply the enhancement to an enabled model that is not yet enhanced.
-  // Idempotent: an already-enhanced model is left untouched, which also guards
-  // against a model_select loop if setModel re-emits the event.
+  // Never overwrite native reasoning if a catalog gains support later.
   const applyIfEnabled = async (ctx: ExtensionContext, model: Model<any> | undefined): Promise<void> => {
-    if (!model || !isEnabled(loadState(), model.provider, model.id) || isEnhanced(model)) {
+    if (!model || model.reasoning || !isEnabled(loadState(), model.provider, model.id)) {
       updateStatus(ctx);
       return;
     }
@@ -188,12 +205,12 @@ export default function (pi: ExtensionAPI) {
 
   // Covers pi startup (default/restored model) and /reload.
   pi.on("session_start", (_event, ctx) => {
-    void applyIfEnabled(ctx, ctx.model);
+    return applyIfEnabled(ctx, ctx.model);
   });
 
   // Covers /model selection and Ctrl+P cycling.
   pi.on("model_select", (event, ctx) => {
-    void applyIfEnabled(ctx, event.model);
+    return applyIfEnabled(ctx, event.model);
   });
 
   pi.registerCommand("enable-qwen-reasoning", {

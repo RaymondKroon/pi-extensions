@@ -1,5 +1,5 @@
-import { clampThinkingLevel, getSupportedThinkingLevels, type ModelThinkingLevel } from '@earendil-works/pi-ai';
-import { getSelectListTheme, type ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { clampThinkingLevel, getSupportedThinkingLevels, type ModelThinkingLevel, type OpenAICompletionsCompat } from '@earendil-works/pi-ai';
+import { getSelectListTheme, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { SelectList, type SettingItem } from '@earendil-works/pi-tui';
 
 export const roles = ['investigate', 'review', 'implement'] as const;
@@ -37,7 +37,7 @@ export function workerSettings(value: unknown = {}): DelegationSettings {
 	const models = object(raw.models === undefined ? {} : raw.models);
 	for (const role of roles) {
 		const { model = 'inherit', thinking = 'inherit' } = object(models[role] === undefined ? {} : models[role]);
-		if (typeof model !== 'string' || (model !== 'inherit' && !/^[^\s/]+\/\S+$/.test(model)) || !levels.some(l => l === thinking)) {
+		if (typeof model !== 'string' || /[\p{Cc}\p{Cf}]/u.test(model) || (model !== 'inherit' && !/^[^\s/]+\/\S+$/.test(model)) || !levels.some(l => l === thinking)) {
 			throw Error(`Invalid ${role} model or thinking level`);
 		}
 		config.models[role] = { model, thinking: thinking as Choice['thinking'] };
@@ -51,14 +51,53 @@ function available(ctx: ModelContext) {
 	return ctx.modelRegistry.getAvailable().filter(m => !ctx.scopedModels?.length || ctx.scopedModels.some(s => modelKey(s.model) === modelKey(m)));
 }
 
-export function resolveWorkerModel(ctx: ModelContext, settings: DelegationSettings, role: Role) {
+type ModelEvents = Pick<ExtensionAPI['events'], 'emit'>;
+type ThinkingProfile = {
+	reasoning: true;
+	thinkingLevelMap: NonNullable<ModelContext['model']>['thinkingLevelMap'];
+	compat: Pick<OpenAICompletionsCompat, 'thinkingFormat' | 'chatTemplateKwargs'>;
+};
+
+// A model extension can supply the same thinking profile it would apply on
+// selection. Only take reasoning fields; Pi owns routing, auth and scope.
+function withThinkingProfile(model: NonNullable<ModelContext['model']>, events?: ModelEvents) {
+	if (model.reasoning || model.api !== 'openai-completions' || !events) return model;
+	let effective = model;
+	events.emit('model:thinking-profile', {
+		provider: model.provider, id: model.id, api: model.api,
+		provide(profile: ThinkingProfile) {
+			if (effective !== model || profile?.reasoning !== true || !profile.compat) return;
+			const { thinkingFormat, chatTemplateKwargs } = profile.compat;
+			effective = { ...model, reasoning: true,
+				thinkingLevelMap: { ...model.thinkingLevelMap, ...profile.thinkingLevelMap },
+				compat: { ...model.compat, thinkingFormat, chatTemplateKwargs } };
+		}
+	});
+	return effective;
+}
+
+function selectedModel(ctx: ModelContext, key: string, events?: ModelEvents) {
+	const current = ctx.model;
+	if (key === 'inherit') return current;
+	const catalog = available(ctx).find(m => modelKey(m) === key);
+	// Pi's live model may have session-specific thinking levels and request
+	// options absent from the catalog. Keep explicit choices scoped.
+	if (catalog && current && current.provider === catalog.provider && current.id === catalog.id) return current;
+	return catalog && withThinkingProfile(catalog, events);
+}
+
+function thinkingChoices(ctx: ModelContext, key: string, events: ModelEvents) {
+	const model = selectedModel(ctx, key, events);
+	return ['inherit', ...(model ? getSupportedThinkingLevels(model) : [])];
+}
+
+export function resolveWorkerModel(ctx: ModelContext, settings: DelegationSettings, role: Role, events?: ModelEvents) {
 	const choice = settings.models[role];
-	const inherit = choice.model === 'inherit';
-	const model = inherit ? ctx.model : available(ctx).find(m => modelKey(m) === choice.model);
+	const model = selectedModel(ctx, choice.model, events);
 	if (!model || !ctx.modelRegistry.hasConfiguredAuth(model)) throw Error(`Worker model unavailable: ${choice.model}`);
 	const supported = getSupportedThinkingLevels(model);
 	const thinking: ModelThinkingLevel = choice.thinking !== 'inherit' ? choice.thinking
-		: inherit && ctx.thinkingLevel ? ctx.thinkingLevel
+		: model === ctx.model && ctx.thinkingLevel ? ctx.thinkingLevel
 		: ctx.scopedModels?.find(s => modelKey(s.model) === modelKey(model))?.thinkingLevel ?? clampThinkingLevel(model, 'medium');
 	if (!supported.includes(thinking)) throw Error(`${modelKey(model)} does not support ${thinking} thinking`);
 	return { model, thinking, name: modelKey(model) };
@@ -66,22 +105,34 @@ export function resolveWorkerModel(ctx: ModelContext, settings: DelegationSettin
 
 const prefix = 'worker.';
 export function isWorkerSetting(id: string) { return id.startsWith(prefix); }
-export function changeWorkerSetting(settings: DelegationSettings, id: string, value: string) {
+export function changeWorkerSetting(ctx: ExtensionContext, settings: DelegationSettings, items: SettingItem[], id: string, value: string, events: ModelEvents) {
 	const [key, field] = id.slice(prefix.length).split('.');
 	if (Object.hasOwn(flags, key!)) return workerSettings({ ...settings, [key!]: value === 'enabled' });
 	if (Object.hasOwn(limits, key!)) return workerSettings({ ...settings, [key!]: Number(value) });
 	const role = roles.find(r => r === key);
 	if (!role || (field !== 'model' && field !== 'thinking')) throw Error('Unknown worker setting');
-	return workerSettings({ ...settings, models: { ...settings.models, [role]: { ...settings.models[role], [field]: value } } });
+	const next = workerSettings({ ...settings, models: { ...settings.models, [role]: { ...settings.models[role], [field]: value } } });
+	const choice = next.models[role];
+	const values = thinkingChoices(ctx, choice.model, events);
+	if (field === 'thinking' && !values.includes(value)) throw Error('Unsupported thinking level for this model');
+	if (field === 'model') {
+		// All and Workers share the same row. Refresh it without rebuilding
+		// the settings list or losing the selected role.
+		const row = items.find(item => item.id === `${prefix}${role}.thinking`)!;
+		if (!values.includes(choice.thinking)) choice.thinking = 'inherit';
+		row.values = values;
+		row.currentValue = choice.thinking;
+	}
+	return next;
 }
 
 type NumberMenu = (label: string, current: string, validate: (v: string) => string | undefined, done: (value?: string) => void) => ReturnType<NonNullable<SettingItem['submenu']>>;
-export function workerItems(ctx: ExtensionContext, settings: DelegationSettings, numeric: NumberMenu): SettingItem[] {
+export function workerItems(ctx: ExtensionContext, settings: DelegationSettings, numeric: NumberMenu, events: ModelEvents): SettingItem[] {
 	const description = 'This session only; resets on reload or rollover. ';
 	return [
 		...keys(flags).map(key => ({
 			id: prefix + key, label: flags[key], description: description + ({
-				enabled: 'Allow model calls for isolated workers. Disable to cancel active workers.',
+				enabled: 'Allow model calls for isolated workers. Review saved role models before enabling. Disable to cancel active workers.',
 				parallel: 'Off runs one worker at a time.',
 				patches: 'Allow workers to propose patches in temporary Git worktrees. Requires delegation.'
 			})[key], currentValue: settings[key] ? 'enabled' : 'disabled', values: ['disabled', 'enabled']
@@ -96,7 +147,7 @@ export function workerItems(ctx: ExtensionContext, settings: DelegationSettings,
 				}, done) };
 		}),
 		...roles.flatMap((role): SettingItem[] => [
-			{ id: `${prefix}${role}.model`, label: `${role}: model`, description: description + 'Select a model or inherit the current Pi model.',
+			{ id: `${prefix}${role}.model`, label: `${role}: model`, description: 'Saved with this Pi session across reload and resume. Select a model or inherit the current Pi model.',
 				currentValue: settings.models[role].model, submenu: (current, done) => {
 					const values = ['inherit', ...available(ctx).map(modelKey)];
 					const list = new SelectList(values.map(value => ({ value, label: value })), 8, getSelectListTheme());
@@ -105,8 +156,8 @@ export function workerItems(ctx: ExtensionContext, settings: DelegationSettings,
 					list.onCancel = () => done();
 					return list;
 				} },
-			{ id: `${prefix}${role}.thinking`, label: `${role}: thinking`, description: description + 'Inherit parent thinking, or use the selected override model’s default. Unsupported levels block dispatch.',
-				currentValue: settings.models[role].thinking, values: [...levels] }
+			{ id: `${prefix}${role}.thinking`, label: `${role}: thinking`, description: 'Saved with this Pi session across reload and resume. Inherit parent thinking or the override model’s default. Changing models resets incompatible levels to inherit.',
+				currentValue: settings.models[role].thinking, values: thinkingChoices(ctx, settings.models[role].model, events) }
 		])
 	];
 }

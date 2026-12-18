@@ -10,6 +10,47 @@ test('disabled, serial, bounded defaults and invalid values fail closed', () => 
 	}
 });
 
+test('explicit live model respects scope, explicit off and switching away from the session override', () => {
+	const catalog = { provider: 'local', id: 'qwen', reasoning: false };
+	const live = { ...catalog, reasoning: true, thinkingLevelMap: { high: null, xhigh: 'xhigh' } };
+	const ctx = { model: live, thinkingLevel: 'xhigh', scopedModels: [],
+		modelRegistry: { getAvailable: () => [catalog], hasConfiguredAuth: () => true } } as unknown as Parameters<typeof resolveWorkerModel>[0];
+	const settings = workerSettings({ models: { review: { model: 'local/qwen' } } });
+	expect(resolveWorkerModel(ctx, settings, 'review')).toMatchObject({ model: live, thinking: 'xhigh' });
+	settings.models.review.thinking = 'off';
+	expect(resolveWorkerModel(ctx, settings, 'review').thinking).toBe('off');
+	Object.assign(ctx, { scopedModels: [{ model: { ...live, provider: 'other' } }] });
+	expect(() => resolveWorkerModel(ctx, settings, 'review')).toThrow('unavailable');
+	Object.assign(ctx, { scopedModels: [], model: { ...live, provider: 'other' } });
+	settings.models.review.thinking = 'inherit';
+	expect(resolveWorkerModel(ctx, settings, 'review')).toMatchObject({ model: catalog, thinking: 'off' });
+});
+
+test('thinking profiles are fresh, scoped and cannot change worker identity, routing or auth', () => {
+	const catalog = { provider: 'local', id: 'target', api: 'openai-completions', baseUrl: 'http://localhost:9000', reasoning: false };
+	const ctx = { model: { ...catalog, id: 'other' }, scopedModels: [],
+		modelRegistry: { getAvailable: () => [catalog], hasConfiguredAuth: () => true } } as unknown as Parameters<typeof resolveWorkerModel>[0];
+	const settings = workerSettings({ models: { implement: { model: 'local/target', thinking: 'xhigh' } } });
+	let enabled = true, queries = 0;
+	const events = { emit(name: string, data: unknown) {
+		expect(name).toBe('model:thinking-profile');
+		queries++;
+		if (enabled) (data as { provide: (profile: unknown) => void }).provide({
+			...catalog, reasoning: true, thinkingLevelMap: { xhigh: 'xhigh' }, provider: 'other', id: 'different',
+			baseUrl: 'http://localhost:8000', headers: { stale: 'old' }, compat: { thinkingFormat: 'chat-template' }
+		});
+	} };
+	const resolve = () => resolveWorkerModel(ctx, settings, 'implement', events);
+	expect(resolve().model).toMatchObject({ ...catalog, reasoning: true });
+	expect(resolve().model).not.toHaveProperty('headers');
+	expect(catalog.reasoning).toBeFalse();
+	enabled = false;
+	expect(resolve).toThrow('does not support');
+	Object.assign(ctx, { scopedModels: [{ model: ctx.model }] });
+	expect(resolve).toThrow('unavailable');
+	expect(queries).toBe(3);
+});
+
 test('role model selection resolves fresh from Pi and rejects unavailable or unsupported overrides', () => {
 	const strong = { provider: 'one', id: 'strong', reasoning: true };
 	const fast = { provider: 'two', id: 'org/fast', reasoning: false };

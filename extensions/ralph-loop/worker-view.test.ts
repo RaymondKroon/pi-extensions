@@ -1,0 +1,80 @@
+import { expect, test } from 'bun:test';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { visibleWidth } from '@earendil-works/pi-tui';
+import { workerSettings } from './delegation-settings.ts';
+import { WorkerPool } from './delegation.ts';
+import { WorkerMonitor } from './worker-monitor.ts';
+import { workerView } from './worker-view.ts';
+import { WorkerPane } from './worker-zellij.ts';
+import type { Selection } from './worker-runner.ts';
+
+const settings = () => workerSettings({ enabled: true });
+const selection = { name: 'test/model', thinking: 'low' } as Selection;
+const assignment = { role: 'review' as const, files: ['app.ts'], question: 'Review \x1b[2J\n界', constraints: 'private' };
+const usage = { calls: 1, requests: 2, tokens: null, cost: null };
+const result = { ...usage, status: 'reported' as const, report: 'Private report', model: 'test/model', elapsedMs: 1200 };
+
+test('dashboard bounds history, sanitizes labels, fits narrow widths and keeps pending reports private', () => {
+	const monitor = new WorkerMonitor();
+	const pool = new WorkerPool();
+	for (let i = 0; i < 35; i++) {
+		const slot = pool.reserve(settings(), 'test', {}, () => {});
+		const tracking = monitor.start('#1', assignment, selection, slot);
+		tracking.progress(usage, 'Reading app.ts');
+		slot.release();
+		tracking.settle();
+		expect(monitor.rows()[0]?.report).toBeUndefined();
+		tracking.finish(result);
+	}
+	expect(monitor.rows()).toHaveLength(32);
+	expect(monitor.rows()[0]?.usage).toContain('? tokens');
+	const view = workerView(monitor, settings, { fg: (_, s) => s, bold: s => s }, () => 12, () => {}, () => {});
+	try {
+		for (const key of ['', '\r', '\x1b[B', '\x1b']) {
+			view.handleInput(key);
+			for (const width of [12, 39, 80]) {
+				const lines = view.render(width);
+				expect(lines.length).toBeLessThanOrEqual(12);
+				expect(lines.every(line => visibleWidth(line) <= width && !/\x1b\[2J|\n/.test(line))).toBeTrue();
+			}
+		}
+	} finally { view.dispose(); }
+});
+
+test('Zellij mirror is read-only, exits on shutdown, cleans up launch failures and never cancels a worker', async () => {
+	const pane = new WorkerPane();
+	const monitor = new WorkerMonitor();
+	const slot = new WorkerPool().reserve(settings(), 'test', {}, () => {});
+	let dir = '';
+	let viewer: ChildProcess | undefined;
+	try {
+		await expect(pane.open(monitor, settings, async path => {
+			dir = dirname(path);
+			throw Error('Missing Zellij');
+		})).rejects.toThrow('Missing Zellij');
+		expect(existsSync(dir)).toBeFalse();
+		const tracking = monitor.start('#1', assignment, selection, slot);
+		tracking.progress(usage, 'Reading app.ts');
+		let output = '';
+		await pane.open(monitor, settings, async path => {
+			dir = dirname(path);
+			viewer = spawn('node', [join(import.meta.dirname, 'worker-pane.mjs'), path]);
+			viewer.stdout!.on('data', chunk => { output += chunk; });
+			await once(viewer.stdout!, 'data');
+		});
+		expect(output).toContain('Reading app.ts');
+		expect(output).not.toContain('private');
+		const exited = once(viewer!, 'exit');
+		pane.close();
+		expect((await exited)[0]).toBe(0);
+		expect(existsSync(dir)).toBeFalse();
+		expect(slot.signal.aborted).toBeFalse();
+	} finally {
+		pane.close();
+		viewer?.kill();
+		slot.release();
+	}
+});

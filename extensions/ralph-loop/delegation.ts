@@ -8,7 +8,7 @@ export interface Deadline {
 	check(): void;
 	elapsedMs(): number;
 }
-export type Slot = Deadline & { release: () => void };
+export type Slot = Deadline & { cancel: () => void; release: () => void };
 
 /** One admission point per extension instance. No queue and no implicit retries. */
 export class WorkerPool {
@@ -49,7 +49,7 @@ export class WorkerPool {
 		};
 		try {
 			persist({ ...counts, [key]: used + 1 });
-			return { signal: controller.signal, check, elapsedMs, release };
+			return { signal: controller.signal, check, elapsedMs, cancel: abort, release };
 		} catch (error) {
 			release();
 			throw error;

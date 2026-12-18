@@ -272,7 +272,8 @@ async function createRalphSession(
 	bindings?: Record<string, unknown>,
 	onPi?: (pi: { events: { emit: (channel: string, data: unknown) => void } }) => void,
 	flags?: { goal?: string; context?: string; cycle?: string },
-	codemode?: 'on' | 'only'
+	codemode?: 'on' | 'only',
+	parentModel = 'mock'
 ) {
 	await writeFile(join(projectDir, '.pi', 'ralph-loop.json'), `${JSON.stringify(config, null, '\t')}\n`);
 
@@ -307,7 +308,7 @@ async function createRalphSession(
 	await loader.reload();
 
 	const model = {
-		id: 'mock',
+		id: parentModel,
 		name: 'Mock',
 		api: 'openai-completions',
 		provider: 'ralph-mock',
@@ -393,7 +394,7 @@ async function waitForRequestContaining(text: string, timeoutMs = 30000): Promis
 // Exercise the real config component. Writing a fixture file must never
 // substitute for the user's keystrokes, including for SDK sessions.
 async function workerSession(
-	options: { parallel?: boolean; patches?: boolean; maxAgents?: number; dialogs?: string[]; codemode?: 'on' | 'only' } = {},
+	options: { parallel?: boolean; patches?: boolean; maxAgents?: number; dialogs?: string[]; explicitModel?: 'inherit' | 'xhigh'; parentModel?: string; codemode?: 'on' | 'only' } = {},
 	config: Record<string, unknown> = {},
 	onPi?: Parameters<typeof createRalphSession>[3]
 ) {
@@ -403,6 +404,7 @@ async function workerSession(
 		mode: 'tui',
 		uiContext: {
 			notify: noop, setStatus: noop, setWidget: noop, setHeader: noop,
+			theme: { fg: (_: string, text: string) => text, bold: (text: string) => text },
 			custom: async (factory: (tui: unknown, theme: unknown, kb: unknown, done: () => void) =>
 				{ handleInput(key: string): void; render(width: number): string[] }) => {
 				const view = factory({ terminal: { rows: 32 }, requestRender: noop },
@@ -415,7 +417,18 @@ async function workerSession(
 				if (options.parallel) view.handleInput('\r');
 				down();
 				if (options.patches) view.handleInput('\r');
-				if (options.maxAgents) {
+				if (options.explicitModel) {
+					down(); down(); down(); down();
+					view.handleInput('\r');
+					down();
+					view.handleInput('\r');
+					expect(stripVTControlCharacters(view.render(130).join('\n'))).toMatch(/investigate: model\s+ralph-mock\/mock/);
+					if (options.explicitModel === 'xhigh') {
+						down();
+						for (let i = 0; i < 4; i++) view.handleInput('\r');
+						expect(stripVTControlCharacters(view.render(130).join('\n'))).toMatch(/investigate: thinking\s+xhigh/);
+					}
+				} else if (options.maxAgents) {
 					down();
 					view.handleInput('\r');
 					view.handleInput('\x7f');
@@ -425,7 +438,7 @@ async function workerSession(
 				view.handleInput('\x1b');
 			}
 		}
-	}, onPi, undefined, options.codemode);
+	}, onPi, undefined, options.codemode, options.parentModel);
 	await sess.prompt('/ralph config');
 	expect(sess.getActiveToolNames()).toContain('ralph_delegate');
 	return sess;
@@ -851,6 +864,75 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		const parent = requestText(endpoint.requests[6]!);
 		expect(parent).toMatch(/First report.*Invalid worker report.*3\. skipped.*capacity/);
 		expect(parent).not.toContain('SHARED_SOURCE_PRIVATE');
+		await sess.prompt('/ralph stop');
+	});
+
+	test('Pi reload restores role model and thinking but does not restore worker permissions', async () => {
+		endpoint = startMockEndpoint([]);
+		await writeFile(join(agentDir, 'extensions', 'qwen-reasoning.ts'), await readFile(resolve(import.meta.dirname, '../qwen-reasoning.ts')));
+		await writeFile(join(agentDir, 'qwen-reasoning.json'), JSON.stringify({ enabled: [{ provider: 'ralph-mock', id: 'mock' }] }));
+		const dialogs: string[] = [];
+		const options = { dialogs, explicitModel: 'xhigh' as const, parentModel: 'other-parent', parallel: true, patches: true };
+		const sess = await workerSession(options);
+		await sess.reload();
+		expect(sess.getActiveToolNames()).not.toContain('ralph_delegate');
+		Object.assign(options, { explicitModel: undefined, parallel: false, patches: false });
+		await sess.prompt('/ralph config');
+		expect(dialogs[1]).toMatch(/investigate: model\s+ralph-mock\/mock/);
+		expect(dialogs[1]).toMatch(/investigate: thinking\s+xhigh/);
+		expect(dialogs[1]).toMatch(/Delegate work\s+disabled/);
+		expect(dialogs[1]).toMatch(/Parallel workers\s+disabled/);
+		expect(dialogs[1]).toMatch(/Allow candidate patches\s+disabled/);
+		expect(endpoint.requests).toHaveLength(0);
+	});
+
+	test('Qwen profile follows enable and disable immediately and stays provider/model specific', async () => {
+		await writeFile(join(agentDir, 'extensions', 'qwen-reasoning.ts'), await readFile(resolve(import.meta.dirname, '../qwen-reasoning.ts')));
+		endpoint = startMockEndpoint([]);
+		let events!: { emit(name: string, data: unknown): void };
+		const sess = await createRalphSession(endpoint.port, {}, undefined, pi => { events = pi.events; });
+		const profile = (provider = 'ralph-mock', id = 'mock', api = 'openai-completions') => {
+			let result: unknown;
+			events.emit('model:thinking-profile', { provider, id, api, provide: (value: unknown) => { result = value; } });
+			return result;
+		};
+		expect(profile()).toBeUndefined();
+		await sess.prompt('/enable-qwen-reasoning');
+		expect(profile()).toMatchObject({ reasoning: true, thinkingLevelMap: { high: null, xhigh: 'xhigh' } });
+		expect(profile('other')).toBeUndefined();
+		expect(profile('ralph-mock', 'other')).toBeUndefined();
+		expect(profile('ralph-mock', 'mock', 'other')).toBeUndefined();
+		await sess.prompt('/disable-qwen-reasoning');
+		expect(profile()).toBeUndefined();
+		expect(sess.model?.reasoning).toBeFalse();
+		expect(endpoint.requests).toHaveLength(0);
+	});
+
+	for (const inactive of [false, true]) test(`worker picker and requests use effective Pi thinking and chat template (cold inactive model: ${inactive})`, async () => {
+		const report = JSON.stringify({ answer: 'Done', evidence: [], gaps: [], blocked: false });
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
+			toolCallResponder('ralph_delegate', { role: 'investigate', files: ['app.ts'], question: 'Find main.' }, 'call_delegate'),
+			textResponder(report), textResponder('Parent finished investigation.')
+		]);
+		// Load the real extension with a temporary opt-in, not a mocked event handler.
+		await writeFile(join(agentDir, 'extensions', 'qwen-reasoning.ts'), await readFile(resolve(import.meta.dirname, '../qwen-reasoning.ts')));
+		await writeFile(join(agentDir, 'qwen-reasoning.json'), JSON.stringify({ enabled: [{ provider: 'ralph-mock', id: 'mock' }] }));
+		const sess = await workerSession({ explicitModel: inactive ? 'xhigh' : 'inherit', parentModel: inactive ? 'other-parent' : 'mock' });
+		if (inactive) expect(sess.model).toMatchObject({ id: 'other-parent', reasoning: false });
+		else {
+			expect(sess.model?.reasoning).toBeTrue();
+			sess.setThinkingLevel('xhigh');
+		}
+		await sess.prompt('/ralph start');
+		await waitFor(() => endpoint!.requests.length >= 4, 'worker and parent response');
+		const worker = endpoint.requests[2]!;
+		expect(requestText(worker)).toContain('disposable Ralph worker');
+		expect(worker.body).toMatchObject({ model: 'mock', chat_template_kwargs: { enable_thinking: true, preserve_thinking: true, reasoning_effort: 'xhigh' } });
+		if (inactive) {
+			expect(endpoint.requests[0]!.body).not.toHaveProperty('chat_template_kwargs');
+			expect(sess.model?.id).toBe('other-parent');
+		}
 		await sess.prompt('/ralph stop');
 	});
 

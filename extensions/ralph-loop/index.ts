@@ -44,6 +44,8 @@ import { renderPrompt } from './prompt-template.ts';
 import { createDraftPreview, createGoalReview, type ReviewChoice } from './goal-review.ts';
 import { contextMeter, createRalphHome, type RalphDashboard, type RalphHome } from './ralph-home.ts';
 import { createRalphSettings } from './ralph-settings.ts';
+import { workerView } from './worker-view.ts';
+import { WorkerPane } from './worker-zellij.ts';
 import { createWorkerTool, DELEGATE } from './worker-tool.ts';
 import { canDelegate } from './worker-assignment.ts';
 import type { LaunchCounts } from './delegation.ts';
@@ -61,6 +63,7 @@ const CONFIG_TYPE = 'ralph-loop-config';
 const DRAFT_TYPE = 'ralph-goal-draft';
 const DND_OVERRIDE_TYPE = 'ralph-dnd-override';
 const AUTO_OVERRIDE_TYPE = 'ralph-auto-override';
+const WORKER_MODELS_TYPE = 'ralph-worker-models';
 const CONFIG_FILE_NAME = 'ralph-loop.json';
 /** The global config store file (in the ralph directory of pi's global agent directory): settings per directory and, for git repositories, per branch. */
 const GLOBAL_CONFIG_FILE_NAME = 'config.json';
@@ -2346,6 +2349,7 @@ export default function (pi: ExtensionAPI) {
 			});
 	};
 
+	const workerPane = new WorkerPane();
 	const workerTool = createWorkerTool(pi, {
 		state: () => state,
 		settings: () => workers,
@@ -4207,9 +4211,15 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	pi.on('session_shutdown', () => workerTool.cancel());
-	pi.on('session_start', async (event, ctx) => {
+	pi.on('session_shutdown', () => {
+		workerPane.close();
 		workerTool.cancel();
+		workerTool.monitor.clear();
+	});
+	pi.on('session_start', async (event, ctx) => {
+		workerPane.close();
+		workerTool.cancel();
+		workerTool.monitor.clear();
 		state = undefined;
 		confirmedGoal = undefined;
 		displayGoalDraft(ctx);
@@ -4243,6 +4253,7 @@ export default function (pi: ExtensionAPI) {
 		// would re-parse the whole backlog history for nothing.
 		let lastStateData: unknown;
 		let savedDraft: GoalDraft | undefined;
+		let savedWorkerModels: unknown;
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type !== 'custom') continue;
 			if (entry.customType === DRAFT_TYPE) {
@@ -4257,11 +4268,21 @@ export default function (pi: ExtensionAPI) {
 					hasSessionConfig = true;
 				}
 			}
+			if (entry.customType === WORKER_MODELS_TYPE) {
+				const saved = entry.data as { sessionId?: unknown; models?: unknown } | null;
+				if (saved?.sessionId === ctx.sessionManager.getSessionId()) savedWorkerModels = saved.models;
+			}
 			if (entry.customType === DND_OVERRIDE_TYPE && typeof entry.data === 'boolean') dndOverride = entry.data;
 			if (entry.customType === AUTO_OVERRIDE_TYPE && isAutoMode(entry.data)) autoOverride = entry.data;
 			if (entry.customType === STATE_TYPE && isRalphState(entry.data)) {
 				lastStateData = entry.data;
 			}
+		}
+		if (savedWorkerModels !== undefined) {
+			// Restore preferences only. A session entry must never enable tools,
+			// grant patch permission or raise limits.
+			try { workers = workerSettings({ models: savedWorkerModels }); }
+			catch { ctx.ui.notify('Invalid saved worker models. Check /ralph config → Workers before enabling delegation.', 'warning'); }
 		}
 		if (lastStateData !== undefined) {
 			state = normalizeState(lastStateData as RalphState);
@@ -5681,7 +5702,7 @@ export default function (pi: ExtensionAPI) {
 					return undefined;
 				}, done)
 			},
-			...workerItems(ctx, workers, numericSettingSubmenu)
+			...workerItems(ctx, workers, numericSettingSubmenu, pi.events)
 		];
 
 		return (theme: RalphViewTheme, onClose: () => void, requestRender: () => void, height: () => number) =>
@@ -5691,13 +5712,16 @@ export default function (pi: ExtensionAPI) {
 				(id, value) => {
 					if (isWorkerSetting(id)) {
 						try {
-							const next = changeWorkerSetting(workers, id, value);
+							const next = changeWorkerSetting(ctx, workers, items, id, value, pi.events);
+							if (id.endsWith('.model') || id.endsWith('.thinking')) {
+								pi.appendEntry(WORKER_MODELS_TYPE, { sessionId: ctx.sessionManager.getSessionId(), models: next.models });
+							}
 							if (!next.enabled || (workers.patches && !next.patches)) workerTool.cancel();
 							workers = next;
 							syncToolActivation();
 							ctx.ui.notify('Worker settings updated for this session only.', 'info');
 						} catch (error) {
-							const previous = workerItems(ctx, workers, numericSettingSubmenu).find(item => item.id === id);
+							const previous = workerItems(ctx, workers, numericSettingSubmenu, pi.events).find(item => item.id === id);
 							if (previous) items.find(item => item.id === id)!.currentValue = previous.currentValue;
 							ctx.ui.notify(`Could not change worker settings: ${error}`, 'error');
 						}
@@ -6015,6 +6039,16 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			const command = commandArgs[0]?.toLowerCase() ?? '';
+			if (command === 'workers') {
+				if (ctx.mode !== 'tui') ctx.ui.notify('/ralph workers requires TUI mode', 'error');
+				else if (commandArgs.length === 2 && commandArgs[1] === 'zellij') {
+					try { await workerPane.open(workerTool.monitor, () => workers); }
+					catch (error) { ctx.ui.notify(`Cannot open worker pane: ${error}`, 'warning'); }
+				} else if (commandArgs.length !== 1) ctx.ui.notify('Usage: /ralph workers [zellij]', 'warning');
+				else await ctx.ui.custom<void>((tui, theme, _kb, done) => workerView(workerTool.monitor, () => workers,
+					theme, () => tui.terminal?.rows ?? 40, () => tui.requestRender(), done));
+				return;
+			}
 			if (command === 'draft') {
 				if (commandArgs.length > 2 || (commandArgs.length === 2 && commandArgs[1] !== 'discard')) {
 					ctx.ui.notify('Usage: /ralph draft [discard]', 'warning');
