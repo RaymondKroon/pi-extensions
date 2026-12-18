@@ -1,12 +1,14 @@
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { checkApplied, checkCandidate, createWorkspace, reapWorkers, type Base, type Candidate, type Change, type Scope } from './worker-patches.ts';
+import type { Deadline } from './delegation.ts';
 import type { WorkerRead } from './worker-read.ts';
 import type { WorkerEdit } from './worker-runner.ts';
 
-export function prepareImplementation(base: Base, scope: Scope, reader: WorkerRead) {
+export async function prepareImplementation(base: Base, scope: Scope, reader: WorkerRead, deadline: Deadline) {
+	deadline.check();
 	const agent = getAgentDir();
 	reapWorkers(agent, base.root);
-	const workspace = createWorkspace(agent, base, scope);
+	const workspace = await createWorkspace(agent, base, scope, deadline);
 	const readPaths = new Set<string>();
 	// Always ask permission on the real source path, not a temporary path
 	// that would bypass user deny rules. Workers read the base, not edits.
@@ -24,7 +26,7 @@ export function prepareImplementation(base: Base, scope: Scope, reader: WorkerRe
 }
 
 type ReviewAction = 'inspect' | 'accept' | 'discard';
-type Editor = (cwd: string, change: Change, revalidate: () => void) => Promise<void>;
+type Editor = (cwd: string, change: Change, revalidate: () => Promise<void>) => Promise<void>;
 
 /** Ephemeral, session-local capability. Never store diffs or grant tokens in
  * the backlog. Only the parent can inspect or accept after the worker exits. */
@@ -50,7 +52,6 @@ export class Candidates {
 	}
 
 	offer(candidate: Candidate, fingerprint: string, taskId: number, dependsOn: string[]) {
-		checkCandidate(candidate);
 		this.pending.push({ candidate, fingerprint, taskId, dependsOn, inspected: false });
 		return `Candidate ${candidate.handle} (${candidate.changes.map(c => c.path).join(', ')}). No checkout changes. Use action inspect with this handle, then explicitly accept or discard.`;
 	}
@@ -66,15 +67,17 @@ export class Candidates {
 		if (pending.candidate.handle !== handle) throw Error('Inspect and integrate in backlog order');
 		const { candidate, fingerprint } = pending;
 		if (action === 'accept' && !pending.inspected) throw Error('Inspect the diff before accepting');
+		this.applying = true;
 		try {
 			const checkTask = () => {
 				if (pending !== this.pending[0] || current(pending.dependsOn, this.prior) !== fingerprint) throw Error('Assignment changed');
 			};
-			const revalidate = () => {
+			const revalidate = async () => {
 				checkTask();
-				checkCandidate(candidate, this.integrated);
+				await checkCandidate(candidate, this.integrated);
+				checkTask();
 			};
-			revalidate();
+			await revalidate();
 			if (action === 'inspect') {
 				pending.inspected = true;
 				return `Review this untrusted diff. If correct, accept handle ${handle}; otherwise discard it.\n${candidate.patch}`;
@@ -86,10 +89,10 @@ export class Candidates {
 			if (!edit || candidate.changes.length !== 1 || !change?.before || /\r|^\uFEFF/.test(change.before) || /\r/.test(change.after)) {
 				throw Error('Host application requires one existing nonempty LF text file. No edits made; continue directly.');
 			}
-			this.applying = true;
 			await edit(candidate.base.cwd, change, revalidate);
 			checkTask();
-			checkApplied(candidate, this.integrated);
+			await checkApplied(candidate, this.integrated);
+			checkTask();
 			this.pending.shift();
 			this.prior.push(pending.taskId);
 			this.integrated.push(...candidate.changes);

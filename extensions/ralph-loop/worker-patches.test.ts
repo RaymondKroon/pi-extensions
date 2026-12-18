@@ -5,13 +5,17 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Candidates } from './worker-candidates.ts';
+import { WorkerPool } from './delegation.ts';
+import { workerSettings } from './delegation-settings.ts';
+import { createWorkerTool } from './worker-tool.ts';
+import type { WorkerResult } from './worker-runner.ts';
 import { checkCandidate, checkout, createWorkspace, reapWorkers } from './worker-patches.ts';
 
 let dir: string, agent: string, root: string, cwd: string;
 const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
 const file = (path = 'app.ts') => join(cwd, path);
 const source = 'export const value = 1;\n';
-const open = (writes = ['app.ts']) => createWorkspace(agent, checkout(cwd), { files: ['app.ts'], writes });
+const open = async (writes = ['app.ts']) => createWorkspace(agent, await checkout(cwd), { files: ['app.ts'], writes });
 beforeEach(() => {
 	dir = mkdtempSync(join(tmpdir(), 'worker-patches-'));
 	agent = join(dir, 'agent');
@@ -32,19 +36,19 @@ afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 test('private sparse detached worktrees produce reviewable patches for existing and new files, never stage', async () => {
 	const before = git('worktree', 'list');
-	const worker = open(['app.ts', 'new/module.ts']);
+	const worker = await open(['app.ts', 'new/module.ts']);
 	expect(existsSync(join(worker.isolated, 'unrelated'))).toBeFalse();
 	expect(git('worktree', 'list')).toBe(before);
 	expect(readFileSync(join(worker.isolated, 'app.ts'), 'utf8')).toBe(source);
 	worker.edit('app.ts', '1;', '2;');
 	worker.edit('new/module.ts', '', 'export const next = 3;\n');
-	const patch = worker.candidate();
+	const patch = await worker.candidate();
 	expect(patch.patch).toContain('+export const value = 2;');
 	expect(patch.patch).toContain('new file mode 100644');
 	worker.close(); worker.close();
 	expect(existsSync(worker.isolated)).toBeFalse();
 	expect(() => worker.edit('app.ts', '1', '3')).toThrow();
-	checkCandidate(patch);
+	await checkCandidate(patch);
 	expect(git('status', '--porcelain')).toBe('');
 	const store = new Candidates();
 	store.offer(patch, 'task', 1, []);
@@ -58,9 +62,9 @@ test('private sparse detached worktrees produce reviewable patches for existing 
 });
 
 test('candidate handles expire on discard, stale selection and checkout drift; nothing auto-applies', async () => {
-	const worker = open();
+	const worker = await open();
 	worker.edit('app.ts', '1;', '2;');
-	const patch = worker.candidate();
+	const patch = await worker.candidate();
 	worker.close();
 	const store = new Candidates();
 	const current = () => 'task:1';
@@ -81,46 +85,46 @@ test('candidate handles expire on discard, stale selection and checkout drift; n
 	expect(store.available).toBeFalse();
 });
 
-test('reject non-Git or dirty roots, project worker storage, aliases, missing and overbroad scopes', () => {
-	expect(() => checkout(agent)).toThrow();
-	expect(() => createWorkspace(root, checkout(cwd), { files: [], writes: ['app.ts'] })).toThrow('outside');
-	for (const path of ['../foo', '/foo', '.git/config', 'a/../bad', 'APP.ts', 'a/*.ts']) expect(() => open([path])).toThrow();
-	const worker = open();
+test('reject non-Git or dirty roots, project worker storage, aliases, missing and overbroad scopes', async () => {
+	await expect(checkout(agent)).rejects.toThrow();
+	await expect(createWorkspace(root, await checkout(cwd), { files: [], writes: ['app.ts'] })).rejects.toThrow('outside');
+	for (const path of ['../foo', '/foo', '.git/config', 'a/../bad', 'APP.ts', 'a/*.ts']) await expect(open([path])).rejects.toThrow();
+	const worker = await open();
 	expect(() => worker.edit('unrelated', 'private', 'bad')).toThrow('scope');
 	expect(() => worker.edit('app.ts', '', 'new')).toThrow('match');
 	expect(() => worker.edit('app.ts', '1', '\0')).toThrow('Invalid');
-	expect(() => worker.candidate()).toThrow('No candidate');
+	await expect(worker.candidate()).rejects.toThrow('No candidate');
 	worker.edit('app.ts', '1', 'x'.repeat(17000));
-	expect(() => worker.candidate()).toThrow('review');
+	await expect(worker.candidate()).rejects.toThrow('review');
 	worker.close();
 	writeFileSync(file('new'), 'untracked');
-	expect(() => open()).toThrow('clean');
+	await expect(open()).rejects.toThrow('clean');
 	git('add', '.');
-	expect(() => open()).toThrow('clean');
+	await expect(open()).rejects.toThrow('clean');
 });
 
-test('new and ignored files, changed inputs and branch changes never get overwritten', () => {
-	expect(() => open(['ignored'])).toThrow('Ignored');
-	const worker = open(['app.ts', 'new-output']);
+test('new and ignored files, changed inputs and branch changes never get overwritten', async () => {
+	await expect(open(['ignored'])).rejects.toThrow('Ignored');
+	const worker = await open(['app.ts', 'new-output']);
 	worker.edit('app.ts', '1', '2');
 	worker.edit('new-output', '', 'proposal');
-	const candidate = worker.candidate();
+	const candidate = await worker.candidate();
 	worker.close();
 	writeFileSync(join(root, '.git', 'info', 'exclude'), 'new-output\n');
 	writeFileSync(file('new-output'), 'personal');
-	expect(() => checkCandidate(candidate)).toThrow('input changed');
+	await expect(checkCandidate(candidate)).rejects.toThrow('input changed');
 	expect(readFileSync(file('new-output'), 'utf8')).toBe('personal');
 	expect(readFileSync(file(), 'utf8')).toBe(source);
 	rmSync(file('new-output'));
 	git('switch', '-qc', 'other');
-	expect(() => checkCandidate(candidate)).toThrow('base changed');
+	await expect(checkCandidate(candidate)).rejects.toThrow('base changed');
 	git('switch', '-q', '-');
 	writeFileSync(file(), 'user changes');
-	expect(() => checkCandidate(candidate)).toThrow('changed');
+	await expect(checkCandidate(candidate)).rejects.toThrow('changed');
 	expect(readFileSync(file(), 'utf8')).toBe('user changes');
 });
 
-test('symlinks are refused, failed preparation cleans up and hooks never run', () => {
+test('symlinks are refused, failed preparation cleans up and hooks never run', async () => {
 	const target = join(dir, 'target');
 	writeFileSync(target, 'private');
 	symlinkSync(target, file('link'));
@@ -128,18 +132,18 @@ test('symlinks are refused, failed preparation cleans up and hooks never run', (
 	git('add', '.'); git('commit', '-qm', 'links');
 	const hook = join(root, '.git', 'hooks', 'post-checkout');
 	writeFileSync(hook, '#!/bin/sh\ntouch "' + join(dir, 'ran') + '"\n', { mode: 0o755 });
-	expect(() => open(['link'])).toThrow('Unsafe');
-	expect(() => open(['redirect/target'])).toThrow('Unsafe');
+	await expect(open(['link'])).rejects.toThrow('Unsafe');
+	await expect(open(['redirect/target'])).rejects.toThrow('Unsafe');
 	expect(readdirSync(join(agent, 'ralph', 'worktrees'))).toEqual([]);
 	expect(existsSync(join(dir, 'ran'))).toBeFalse();
 	expect(readFileSync(target, 'utf8')).toBe('private');
 });
 
 test('integrate in order against previous verified bytes; refuse drift without touching user edits', async () => {
-	const a = open(), b = createWorkspace(agent, checkout(cwd), { files: ['unrelated'], writes: ['unrelated'] });
+	const a = await open(), b = await createWorkspace(agent, await checkout(cwd), { files: ['unrelated'], writes: ['unrelated'] });
 	a.edit('app.ts', '1;', '2;');
 	b.edit('unrelated', 'private', 'revised');
-	const first = a.candidate(), second = b.candidate();
+	const first = await a.candidate(), second = await b.candidate();
 	a.close(); b.close();
 	const store = new Candidates();
 	store.offer(first, 'task1', 42, []);
@@ -147,7 +151,7 @@ test('integrate in order against previous verified bytes; refuse drift without t
 	await expect(store.review('inspect', second.handle, () => 'task2')).rejects.toThrow('order');
 	await store.review('inspect', first.handle, () => 'task1');
 	await store.review('accept', first.handle, () => 'task1', async (cwd, change, revalidate) => {
-		revalidate();
+		await revalidate();
 		writeFileSync(join(cwd, change.path), change.after);
 	});
 	await store.review('inspect', second.handle, (_, prior) => {
@@ -161,8 +165,106 @@ test('integrate in order against previous verified bytes; refuse drift without t
 	expect(store.available).toBeFalse();
 });
 
-test('crash recovery reaps only dead marked worker directories', () => {
-	const worker = open();
+test('cancellation interrupts a running Git subprocess and removes the private tree', async () => {
+	const base = await checkout(cwd);
+	const pool = new WorkerPool();
+	const slot = pool.reserve(workerSettings({ enabled: true }), 'task', {}, () => {});
+	const path = process.env.PATH;
+	const marker = join(dir, 'entered');
+	const gitPath = execFileSync('which', ['git'], { encoding: 'utf8' }).trim();
+	writeFileSync(join(dir, 'git'), `#!/bin/sh
+case " $* " in
+ *" worktree add "*) touch "${marker}"; exec sleep 15 ;;
+esac
+exec "${gitPath}" "$@"
+`, { mode: 0o755 });
+	process.env.PATH = dir + ':' + path;
+	const cancel = setInterval(() => { if (existsSync(marker)) pool.cancel(); }, 10);
+	try {
+		await expect(createWorkspace(agent, base, { files: ['app.ts'], writes: ['app.ts'] }, slot)).rejects.toThrow();
+		expect(existsSync(marker)).toBeTrue();
+		expect(slot.signal.aborted).toBeTrue();
+		expect(readdirSync(join(agent, 'ralph', 'worktrees'))).toEqual([]);
+	} finally {
+		clearInterval(cancel);
+		slot.release();
+		process.env.PATH = path;
+	}
+}, 3000);
+
+for (const phase of ['setup', 'candidate', 'delivery', 'success']) {
+	test(`worker runtime covers Git preparation through result delivery: ${phase}`, async () => {
+		const previous = process.env.PI_CODING_AGENT_DIR;
+		process.env.PI_CODING_AGENT_DIR = agent;
+		try {
+			const storage = join(agent, 'ralph', 'worktrees');
+			const todoPath = join(agent, 'tasks.ralph');
+			writeFileSync(todoPath, '# ralph v2\n\nT 1 - "Edit"\n');
+			const settings = workerSettings({ enabled: true, patches: true, maxAgentRuntimeSeconds: 1 });
+			let ms = 0, requests = 0, charged = 0;
+			// Advance the clock during actual Git work, not via a timer.
+			const pool = new WorkerPool(() => {
+				if (existsSync(storage) && readdirSync(storage).length) {
+					if (!ms) ms = phase === 'setup' ? 1050 : 350;
+					if (phase === 'candidate' && requests === 2) {
+						const tree = join(storage, readdirSync(storage)[0]!, 'tree');
+						// Only candidate construction adds the intent-to-add index entry.
+						if (execFileSync('git', ['ls-files', 'src/output.ts'], { cwd: tree }).length) ms = 1100;
+					}
+				}
+				return ms;
+			});
+			let run!: (id: string, input: unknown, signal: undefined, update: () => void, ctx: unknown) =>
+				Promise<{ details: { results: WorkerResult[] }; content: { text: string }[] }>;
+			const ext = createWorkerTool({
+				registerTool: (tool: { execute: typeof run }) => { run = tool.execute; }, on: () => {},
+				getAllTools: () => [{ name: 'read', sourceInfo: { source: 'builtin' } }]
+			} as never, {
+				settings: () => settings,
+				charge: () => { charged++; },
+				state: () => ({ todoPath, enabled: true, activeTaskId: 1, activeTaskTitle: 'Edit', mode: 'tasks', iteration: 1,
+					paused: false, blocked: false, stopRequested: false, cycleQueued: false, cycleCheckpointing: false,
+					baseline: {}, cycleOn: 'budget', commitPolicy: 'manual', contextThreshold: .8 })
+			}, pool);
+			ext.register();
+			const ctx = {
+				cwd, tools: [{ name: 'read' }], executeTool: async () => { throw Error('unexpected'); },
+				model: { provider: 'p', id: 'm', contextWindow: 32000, maxTokens: 4000, reasoning: false }, thinkingLevel: 'off',
+				modelRegistry: { hasConfiguredAuth: () => true, streamSimple: () => {
+					requests++;
+					return { result: async () => requests === 1 ?
+						{ stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'write', name: 'edit',
+							arguments: { path: 'output.ts', oldText: '', newText: 'result' } }] } :
+						{ stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ answer: 'Proposal ready', evidence: [], gaps: [], blocked: false }) }] }
+					};
+				} }
+			};
+			const output = await run('job', { role: 'implement', question: 'Add output', files: ['app.ts'], writes: ['output.ts'] },
+				undefined, () => { if (phase === 'delivery' && pool.active === 0) ms = 1200; }, ctx);
+			const result = output.details.results[0]!;
+			expect(charged).toBe(1);
+			expect(requests).toBe(phase === 'setup' ? 0 : 2);
+			expect(result.elapsedMs).toBe(ms);
+			expect(pool.active).toBe(0);
+			expect(readdirSync(storage)).toEqual([]);
+			expect(git('status', '--porcelain')).toBe('');
+			if (phase === 'success') {
+				expect(result.status).toBe('reported');
+				expect(output.content[0]!.text).toContain('Candidate ');
+			} else {
+				expect(result).toMatchObject({ status: 'cancelled', report: 'Worker timed out' });
+				expect(output.content[0]!.text).not.toContain('Candidate ');
+				expect(output.content[0]!.text).not.toContain('Proposal ready');
+			}
+		} finally {
+			if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+			else process.env.PI_CODING_AGENT_DIR = previous;
+		}
+	});
+}
+
+test('crash recovery reaps only dead marked worker directories', async () => {
+	const worker = await open();
 	const storage = join(agent, 'ralph', 'worktrees');
 	const live = readdirSync(storage)[0]!;
 	reapWorkers(agent, root);

@@ -7,7 +7,7 @@ import { WorkerPool, type LaunchCounts, type Slot } from './delegation.ts';
 import { resolveWorkerModel, type DelegationSettings } from './delegation-settings.ts';
 import { permissionEdit, permissionReader } from './worker-read.ts';
 import { Candidates, prepareImplementation } from './worker-candidates.ts';
-import { checkout, type Base, type Candidate } from './worker-patches.ts';
+import { checkCandidate, checkout, type Candidate } from './worker-patches.ts';
 import { assignmentText, runWorker, type Assignment, type Selection, type WorkerResult, type WorkerUsage } from './worker-runner.ts';
 
 export const DELEGATE = 'ralph_delegate';
@@ -45,22 +45,21 @@ interface Parent {
 	charge(counts: LaunchCounts): void;
 }
 
-export function createWorkerTool(pi: ExtensionAPI, parent: Parent) {
-	const pool = new WorkerPool();
+export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new WorkerPool()) {
 	const candidates = new Candidates();
 	// A cancelled worker can finish before a nested permission dialog
 	// settles. Track the host calls themselves through tool_execution_end.
 	const reading = new Map<string, number>();
-	let applying: { id: string; abort: AbortController; revalidate(): void } | undefined;
+	let applying: { id: string; abort: AbortController; revalidate(): Promise<void> } | undefined;
 	let generation = 0;
 	let registered = false;
 	function register() {
 		if (registered) return;
 		// Check again in Pi's nested edit pipeline (e.g. after a preceding
 		// asynchronous permission dialog). Never simulate tool_call hooks.
-		pi.on('tool_call', event => {
+		pi.on('tool_call', async event => {
 			if (applying && event.parentToolCallId === applying.id && event.toolName === 'edit') {
-				try { applying.revalidate(); }
+				try { await applying.revalidate(); }
 				catch { return { block: true, reason: 'Candidate expired or checkout changed' }; }
 			}
 		});
@@ -105,9 +104,9 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent) {
 				}
 				if (!role || !files || !question || handle) throw Error('Provide role, question and files');
 				const assignments = [{ role, files, question, writes, task, dependsOn, resources, independent }, ...additional];
-				let base: Base | undefined;
+				const implementation = assignments.some(a => a.role === 'implement');
 				let prefix = { count: assignments.length, reason: '' };
-				if (assignments.some(a => a.role === 'implement')) {
+				if (implementation) {
 					if (!settings.patches) throw Error('Patch workers are disabled. Continue directly.');
 					if (assignments.some(a => a.role !== 'implement')) throw Error('Do not mix patch workers with read-only workers');
 					if (!writes?.length) throw Error('Specify implementation writes');
@@ -120,7 +119,6 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent) {
 						const capacity = state.cycleOn === 'task' || state.commitPolicy === 'task' ? 1 : Math.max(1, Math.floor(remaining / 6000));
 						if (capacity < prefix.count) prefix = { count: capacity, reason: 'Task policy or insufficient integration headroom' };
 					}
-					if (prefix.count) base = checkout(ctx.cwd);
 				}
 				const hostRead = permissionReader(pi, ctx);
 				const read: typeof hostRead = async (...args) => {
@@ -145,7 +143,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent) {
 							continue;
 						}
 						try {
-							if (!base && request.task) throw Error('Read workers use the selected task');
+							if (!implementation && request.task) throw Error('Read workers use the selected task');
 							const before = snapshot(parent.state(), request.role, request);
 							if (i === 0 && before.taskId !== before.selected) throw Error('Start with the selected task');
 							const selection = resolveWorkerModel(ctx, settings, request.role);
@@ -158,7 +156,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent) {
 							lines[i] = label;
 						} catch (error) {
 							if (assignments.length === 1) throw error;
-							if (base) prefix = { count: i, reason: 'Earlier task could not start' };
+							if (implementation) prefix = { count: i, reason: 'Earlier task could not start' };
 							lines[i] = `${i + 1}. skipped · ${String(error).slice(0, 180)}`;
 						}
 					}
@@ -169,47 +167,76 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent) {
 						onUpdate?.({ content: [{ type: 'text', text: [header, ...lines].join('\n') }], details: {} });
 					};
 					update();
+					// Acquire one anchor for the entire batch after reservation. No
+					// sibling gets a new timeout while waiting for Git or another job.
+					const base = implementation && jobs.size ? checkout(ctx.cwd, jobs.get(0)!.slot) : undefined;
 					await Promise.allSettled([...jobs].map(async ([i, job]) => {
 						const { selection, assignment, slot, label } = job;
-						let workspace: ReturnType<typeof prepareImplementation> | undefined;
+						let workspace: Awaited<ReturnType<typeof prepareImplementation>> | undefined;
 						try {
-							if (assignment.role === 'implement') {
-								workspace = prepareImplementation(base!, { files: assignment.files, writes: assignment.writes! }, read);
+							if (base) {
+								workspace = await prepareImplementation(await base, { files: assignment.files, writes: assignment.writes! }, read, slot);
 							}
-							results[i] = await runWorker(ctx.modelRegistry, selection, assignment, workspace?.read ?? read, slot.signal, usage => {
+							slot.check();
+							const result = await runWorker(ctx.modelRegistry, selection, assignment, workspace?.read ?? read, slot, usage => {
 								lines[i] = `${label} · ${usageLabel(usage)}`;
 								update();
 							}, workspace?.edit);
-							if (workspace && results[i]!.status === 'reported' && !slot.signal.aborted) job.candidate = workspace.candidate();
-							lines[i] = `${label} · ${results[i]!.status}`;
+							results[i] = result;
+							if (workspace && result.status === 'reported') {
+								slot.check();
+								const candidate = await workspace.candidate();
+								await checkCandidate(candidate, [], slot);
+								job.candidate = candidate;
+							}
+							lines[i] = `${label} · ${result.status}`;
 						} catch (error) {
 							if (results[i]) {
 								results[i]!.status = 'failed';
 								results[i]!.report = 'Candidate unavailable; continue directly.';
-							} else lines[i] = `${label} · Worker setup failed: ${String(error).slice(0, 180)}. Continue directly.`;
+							} else {
+								results[i] = {
+									status: 'failed', report: `Worker setup failed: ${String(error).slice(0, 180)}. Continue directly.`,
+									model: selection.name, elapsedMs: slot.elapsedMs(), requests: 0, calls: 0, tokens: 0, cost: 0
+								};
+							}
 						} finally {
-							workspace?.close();
-							slot.release();
-							update();
+							try { workspace?.close(); }
+							finally {
+								if (results[i]) results[i]!.elapsedMs = slot.elapsedMs();
+								slot.release();
+								update();
+							}
 						}
 					}));
 					// Recheck the whole batch at delivery: a fast sibling may have
 					// finished before a pause or assignment change during a slower one.
+					const valid = new Set<number>();
+					for (const [i, { before, assignment }] of jobs) {
+						try {
+							const now = snapshot(parent.state(), assignment.role, assignments[i]);
+							if (before.selected === now.selected && before.fingerprint === now.fingerprint) valid.add(i);
+						} catch { /* Missing or replaced assignment. */ }
+					}
+					// No more filesystem operations between the last deadline checks
+					// and delivery of the compact reports and handles.
 					let blocked = false;
 					const cap = Math.floor(8000 / Math.max(1, jobs.size));
-					for (const [i, { before, label, slot, assignment, candidate }] of jobs) {
+					for (const [i, { before, label, slot, candidate }] of jobs) {
 						const result = results[i];
 						if (!result) {
 							blocked = true;
 							if (lines[i] === label) lines[i] = `${label} · failed; continue directly.`;
 							continue;
 						}
-						let current = false;
-						try {
-							const now = snapshot(parent.state(), assignment.role, assignments[i]);
-							current = epoch === generation && !slot.signal.aborted && !signal?.aborted && parent.settings().enabled &&
-								before.selected === now.selected && before.fingerprint === now.fingerprint;
-						} catch { /* Missing or replaced assignment. */ }
+						let current = valid.has(i) && epoch === generation && !signal?.aborted && parent.settings().enabled;
+						try { slot.check(); }
+						catch {
+							current = false;
+							result.elapsedMs = slot.elapsedMs();
+							result.status = 'cancelled';
+							result.report = slot.signal.reason?.message === 'Worker deadline exceeded' ? 'Worker timed out' : 'Worker cancelled';
+						}
 						if (!current && result.status !== 'cancelled') {
 							result.status = 'stale';
 							result.report = 'Assignment changed; report discarded.';
@@ -218,14 +245,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent) {
 						lines[i] = `${label} · ${result.status} · ${result.elapsedMs}ms · ${usageLabel(result)}\n${result.report}`;
 						if (!candidate || !current || !parent.settings().patches) blocked = true;
 						else if (blocked) lines[i] += '\nCandidate discarded: a preceding task needs direct work.';
-						else {
-							try {
-								lines[i] += '\n' + candidates.offer(candidate, before.fingerprint, before.taskId!, assignments[i]!.dependsOn ?? []);
-							} catch {
-								blocked = true;
-								lines[i] += '\nCandidate discarded: checkout changed. Continue directly.';
-							}
-						}
+						else lines[i] += '\n' + candidates.offer(candidate, before.fingerprint, before.taskId!, assignments[i]!.dependsOn ?? []);
 					}
 					return { content: [{ type: 'text', text: lines.join('\n') }], details: { results } };
 				} finally {

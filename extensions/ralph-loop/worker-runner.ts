@@ -1,6 +1,7 @@
 import type { AssistantMessage, Context } from '@earendil-works/pi-ai';
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
+import type { Deadline } from './delegation.ts';
 import type { resolveWorkerModel, Role } from './delegation-settings.ts';
 import { workspacePath, type WorkerRead } from './worker-read.ts';
 
@@ -64,27 +65,28 @@ async function bounded<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
 export async function runWorker(
 	registry: Pick<ExtensionContext['modelRegistry'], 'streamSimple'>,
 	selection: Selection, assignment: Assignment, read: WorkerRead,
-	signal: AbortSignal, progress: (usage: WorkerUsage) => void, edit?: WorkerEdit
+	deadline: Deadline, progress: (usage: WorkerUsage) => void, edit?: WorkerEdit
 ): Promise<WorkerResult> {
-	const started = Date.now();
+	const { signal } = deadline;
 	const { model, thinking, name } = selection;
 	const usage: WorkerUsage = { requests: 0, calls: 0, tokens: 0, cost: 0 };
 	const result = (status: WorkerResult['status'], report: string): WorkerResult => ({
-		...usage, status, report, model: name, elapsedMs: Date.now() - started
+		...usage, status, report, model: name, elapsedMs: deadline.elapsedMs()
 	});
 	if ((assignment.role === 'implement') !== !!edit) throw Error('Invalid worker capabilities');
 	const context: Context = { systemPrompt: instructions, tools: edit ? [readTool, editTool] : [readTool], messages: [
-		{ role: 'user', content: assignmentText(assignment), timestamp: started }
+		{ role: 'user', content: assignmentText(assignment), timestamp: Date.now() }
 	] };
 	let failure = 'Worker request failed';
 	let pending = false;
 	try {
 		while (usage.requests < 8) {
-			signal.throwIfAborted();
+			deadline.check();
 			if (Buffer.byteLength(JSON.stringify(context)) > Math.min(64_000, model.contextWindow - 3072)) {
 				return result('failed', 'Worker context limit reached');
 			}
 			failure = 'Worker request failed';
+			deadline.check();
 			usage.requests++;
 			pending = true;
 			const reply = await bounded(signal, registry.streamSimple(model, context, {
@@ -97,8 +99,9 @@ export async function runWorker(
 			usage.tokens = usage.tokens !== null && Number.isFinite(tokens) && tokens > 0 ? usage.tokens + tokens : null;
 			usage.cost = usage.cost !== null && usage.tokens !== null && Number.isFinite(cost) && cost >= 0 &&
 				(cost > 0 || Object.values(model.cost).some(price => typeof price === 'number' && price > 0)) ? usage.cost + cost : null;
-			signal.throwIfAborted();
+			deadline.check();
 			progress({ ...usage });
+			deadline.check();
 			if (reply.stopReason === 'stop' && !reply.content.some(c => c.type === 'toolCall')) {
 				failure = 'Invalid worker report';
 				const { status, report } = parseReport(reply);
@@ -109,7 +112,7 @@ export async function runWorker(
 			if (!calls.length || usage.calls + calls.length > 16) return result('failed', 'Worker tool limit or invalid request');
 			context.messages.push(reply);
 			for (const call of calls) {
-				signal.throwIfAborted();
+				deadline.check();
 				failure = 'Worker tool or file access denied';
 				const { path, offset = 1 } = call.arguments;
 				if (typeof path !== 'string' || !assignment.files.includes(path)) return result('blocked', failure);

@@ -3,11 +3,17 @@ import type { DelegationSettings } from './delegation-settings.ts';
 // Stored on the parent loop across handoffs. Keys are immutable task IDs or
 // task-less goal phases, never display numbers or context/iteration numbers.
 export type LaunchCounts = Record<string, number>;
-export type Slot = { signal: AbortSignal; release: () => void };
+export interface Deadline {
+	signal: AbortSignal;
+	check(): void;
+	elapsedMs(): number;
+}
+export type Slot = Deadline & { release: () => void };
 
 /** One admission point per extension instance. No queue and no implicit retries. */
 export class WorkerPool {
 	private running = new Set<AbortController>();
+	constructor(private now = () => performance.now()) {}
 	get active() { return this.running.size; }
 
 	cancel() {
@@ -24,7 +30,17 @@ export class WorkerPool {
 		const controller = new AbortController();
 		this.running.add(controller);
 		const abort = () => controller.abort();
-		const timer = setTimeout(() => controller.abort(new Error('Worker deadline exceeded')), settings.maxAgentRuntimeSeconds * 1000);
+		const start = this.now();
+		const duration = settings.maxAgentRuntimeSeconds * 1000;
+		const expire = () => controller.abort(new Error('Worker deadline exceeded'));
+		const timer = setTimeout(expire, duration);
+		// Timers alone are insufficient: setup and promise continuations
+		// can run past a deadline before the event loop delivers the timer.
+		const elapsedMs = () => Math.floor(this.now() - start);
+		const check = () => {
+			if (elapsedMs() >= duration) expire();
+			controller.signal.throwIfAborted();
+		};
 		parent?.addEventListener('abort', abort, { once: true });
 		const release = () => {
 			clearTimeout(timer);
@@ -33,7 +49,7 @@ export class WorkerPool {
 		};
 		try {
 			persist({ ...counts, [key]: used + 1 });
-			return { signal: controller.signal, release };
+			return { signal: controller.signal, check, elapsedMs, release };
 		} catch (error) {
 			release();
 			throw error;

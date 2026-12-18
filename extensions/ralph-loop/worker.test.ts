@@ -21,10 +21,11 @@ function provider(replies: unknown[][], seen: Context[] = []) {
 	} } as unknown as Parameters<typeof runWorker>[0];
 }
 const signal = new AbortController().signal;
+const budget = (signal: AbortSignal) => ({ signal, check: () => signal.throwIfAborted(), elapsedMs: () => 0 });
 
 test('isolated worker exposes only read, returns a compact validated report and charges each request once', async () => {
 	const seen: Context[] = [];
-	const result = await runWorker(provider([[readCall()], [report]], seen), selection, assignment, async () => 'raw file contents', signal, () => {});
+	const result = await runWorker(provider([[readCall()], [report]], seen), selection, assignment, async () => 'raw file contents', budget(signal), () => {});
 	expect(seen[0]?.tools?.map(t => t.name)).toEqual(['read']);
 	expect(seen[0]?.messages).toHaveLength(1);
 	expect(JSON.stringify(seen[1]?.messages)).toContain('raw file contents');
@@ -35,27 +36,27 @@ test('isolated worker exposes only read, returns a compact validated report and 
 
 test('never invoke other tools, undeclared files or leak arbitrary provider output', async () => {
 	for (const call of [readCall('ralph_delegate'), readCall('bash'), readCall('read', 'other.ts'), readCall('write')]) {
-		const result = await runWorker(provider([[call]]), selection, assignment, async () => { throw Error('unexpected'); }, signal, () => {});
+		const result = await runWorker(provider([[call]]), selection, assignment, async () => { throw Error('unexpected'); }, budget(signal), () => {});
 		expect(result.status).toBe('blocked');
 		expect(result.calls).toBe(0);
 	}
-	const bad = await runWorker(provider([[{ type: 'text', text: 'untrusted' }]]), selection, assignment, async () => '', signal, () => {});
+	const bad = await runWorker(provider([[{ type: 'text', text: 'untrusted' }]]), selection, assignment, async () => '', budget(signal), () => {});
 	expect(bad.status).toBe('failed');
 	expect(bad.report).not.toContain('untrusted');
 	expect(() => assignmentText({ ...assignment, constraints: 'X'.repeat(12000) })).toThrow('too large');
-	const loop = await runWorker(provider(Array(10).fill([readCall()])), selection, assignment, async () => 'short', signal, () => {});
+	const loop = await runWorker(provider(Array(10).fill([readCall()])), selection, assignment, async () => 'short', budget(signal), () => {});
 	expect(loop).toMatchObject({ status: 'failed', requests: 8 });
 });
 
 test('missing pricing, actual zero cost and cancelled requests are distinct', async () => {
 	for (const [price, expected] of [[0, null], [1, 0]]) {
 		const registry = { streamSimple: () => ({ result: async () => ({ stopReason: 'stop', content: [report], usage: { totalTokens: 4, cost: { total: 0 } } }) }) };
-		const result = await runWorker(registry as never, { ...selection, model: { ...selection.model, cost: { ...selection.model.cost, input: price! } } }, assignment, async () => '', signal, () => {});
+		const result = await runWorker(registry as never, { ...selection, model: { ...selection.model, cost: { ...selection.model.cost, input: price! } } }, assignment, async () => '', budget(signal), () => {});
 		expect(result.cost).toBe(expected);
 	}
 	const controller = new AbortController();
 	const slow = { streamSimple: () => ({ result: () => new Promise(() => {}) }) };
-	const pending = runWorker(slow as never, selection, assignment, async () => '', controller.signal, () => {});
+	const pending = runWorker(slow as never, selection, assignment, async () => '', budget(controller.signal), () => {});
 	controller.abort(new Error('Worker deadline exceeded'));
 	expect(await pending).toMatchObject({ status: 'cancelled', report: 'Worker timed out', tokens: null, cost: null });
 });
@@ -97,6 +98,26 @@ test('permission reader refuses old Pi, replacement tools, aliases, sensitive fi
 		expect(reads).toBe(3);
 	} finally { rmSync(cwd, { force: true, recursive: true }); }
 });
+
+for (const phase of ['dispatch', 'after read', 'before edit', 'reply']) {
+	test(`monotonic worker deadlines without a timer tick: ${phase}`, async () => {
+		let ms = 100;
+		const pool = new WorkerPool(() => ms);
+		const slot = pool.reserve(workerSettings({ enabled: true, maxAgentRuntimeSeconds: 1 }), 'task:1', {}, () => {});
+		const seen: Context[] = [];
+		const edit = { ...readCall('edit'), arguments: { path: 'app.ts', oldText: 'x', newText: 'y' } };
+		const calls = phase === 'reply' ? [report] : phase === 'before edit' ? [readCall(), edit] : [readCall()];
+		if (phase === 'dispatch') ms += 1000;
+		let edits = 0;
+		const result = await runWorker(provider([calls, [report]], seen), selection, { ...assignment, role: 'implement', writes: assignment.files },
+			async () => { ms += 1000; return 'x'; }, slot, () => { if (phase === 'reply') ms += 1000; }, () => { edits++; });
+		expect(result).toMatchObject({ status: 'cancelled', report: 'Worker timed out', elapsedMs: 1000 });
+		expect(seen).toHaveLength(phase === 'dispatch' ? 0 : 1);
+		expect(edits).toBe(0);
+		slot.release();
+		expect(pool.active).toBe(0);
+	});
+}
 
 test('changing concurrency limits governs starts, never evicts or refunds admitted workers', () => {
 	const pool = new WorkerPool();

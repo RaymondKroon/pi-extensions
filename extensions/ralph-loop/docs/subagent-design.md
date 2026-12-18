@@ -34,7 +34,7 @@ All models and thinking levels inherit by default. Override with a `provider/mod
 
 `delegation.ts` owns one worker pool per Ralph session. `maxAgents` defaults to 3, not including the parent; disabling parallelism reduces effective capacity to 1. Slots are reserved synchronously before any worker starts, not queued. Lowering the cap doesn't evict running workers. Permitted starts consume the per-task allowance (default 3) even on failure. `workerLaunches` is saved in parent state under stable task IDs or distinct planning/re-evaluation keys. It survives handoffs, resume, reload and rollover. There is no launch allowance per iteration. A new loop has new counters.
 
-`maxIterations` counts parent contexts only. `maxStalledIterations` still evaluates normal progress at handoff; launches and reports don't count as progress. These are not spending limits. A worker has a timeout (default 300 seconds), at most 8 model requests and 16 tool calls, up to 2,048 output tokens per request and a conservative serialized context limit (64,000 bytes or less depending on the model). A timeout aborts the worker, not the parent. The host asks supported providers for zero automatic retries. Providers and permission hooks are outside Ralph's control: an ignored abort cannot authorize another worker step, but remote billing or processing might continue.
+`maxIterations` counts parent contexts only. `maxStalledIterations` still evaluates normal progress at handoff; launches and reports don't count as progress. These are not spending limits. A worker has a timeout (default 300 seconds), at most 8 model requests and 16 tool calls, up to 2,048 output tokens per request and a conservative serialized context limit (64,000 bytes or less depending on the model). The monotonic deadline starts at slot reservation and includes Git preparation, model requests, edits, candidate validation and batch delivery. Git runs asynchronously and is killed on cancellation before private-tree cleanup. Elapsed time includes preparation, not just model calls. Results over deadline at delivery are discarded, including while waiting for siblings. A timeout aborts the worker, not the parent. The host asks supported providers for zero automatic retries. Providers and permission hooks are outside Ralph's control: an ignored abort cannot authorize another worker step, but remote billing or processing might continue.
 
 ## Context and permissions
 
@@ -72,11 +72,11 @@ Run `RALPH_BENCH=1 bun test index.e2e.test.ts -t 'worker transport benchmark'`. 
 
 | Fixture | Mode | Parent message growth (bytes) | All request bodies (bytes) | Requests | Synthetic tokens | Elapsed (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Three-file route trace | direct | 13,529 | 105,543 | 5 | 550 | 62 |
-| Three-file route trace | worker | 795 | 88,990 | 7 | 770 | 35 |
-| Missed width requirement | direct | 7,971 | 74,725 | 4 | 440 | 17 |
-| Missed width requirement | worker | 763 | 72,658 | 6 | 660 | 39 |
-| Trivial lookup | direct | 461 | 47,507 | 3 | 330 | 13 |
-| Trivial lookup | worker | 709 | 59,882 | 5 | 550 | 18 |
+| Three-file route trace | direct | 13,529 | 105,543 | 5 | 550 | 75 |
+| Three-file route trace | worker | 795 | 89,299 | 7 | 770 | 58 |
+| Missed width requirement | direct | 7,971 | 74,725 | 4 | 440 | 24 |
+| Missed width requirement | worker | 763 | 72,967 | 6 | 660 | 34 |
+| Trivial lookup | direct | 461 | 47,507 | 3 | 330 | 14 |
+| Trivial lookup | worker | 709 | 60,191 | 5 | 550 | 27 |
 
 Parent growth is the serialized message byte difference between first and last parent requests, not a tokenizer estimate. Total request bytes include schemas, repeated context and all worker calls. Time runs from the first mock request to receipt of the final parent request. The mock reports 100 input + 10 output tokens on every call regardless of content, so synthetic totals test accounting only. Delegation reduced parent growth for larger fixtures but added two requests and made the trivial lookup worse. Real reasoning quality, wall-clock speedups, caching, pricing, billed tokens, remote cancellation and model-specific tool behaviour remain unmeasured.
