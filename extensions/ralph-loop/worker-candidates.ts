@@ -1,5 +1,5 @@
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
-import { applyCandidate, checkCandidate, createWorkspace, reapWorkers, type Base, type Candidate, type Change, type Scope } from './worker-patches.ts';
+import { checkApplied, checkCandidate, createWorkspace, reapWorkers, type Base, type Candidate, type Change, type Scope } from './worker-patches.ts';
 import type { WorkerRead } from './worker-read.ts';
 import type { WorkerEdit } from './worker-runner.ts';
 
@@ -23,7 +23,8 @@ export function prepareImplementation(base: Base, scope: Scope, reader: WorkerRe
 	return { read, edit, close: workspace.close, candidate: workspace.candidate };
 }
 
-export type ReviewAction = 'inspect' | 'accept' | 'discard';
+type ReviewAction = 'inspect' | 'accept' | 'discard';
+type Editor = (cwd: string, change: Change, revalidate: () => void) => Promise<void>;
 
 /** Ephemeral, session-local capability. Never store diffs or grant tokens in
  * the backlog. Only the parent can inspect or accept after the worker exits. */
@@ -39,8 +40,9 @@ export class Candidates {
 	private pending: Pending[] = [];
 	private integrated: Change[] = [];
 	private prior: number[] = [];
+	private applying = false;
 
-	get available() { return this.pending.length > 0; }
+	get available() { return this.applying || this.pending.length > 0; }
 	clear() {
 		this.pending = [];
 		this.integrated = [];
@@ -53,7 +55,8 @@ export class Candidates {
 		return `Candidate ${candidate.handle} (${candidate.changes.map(c => c.path).join(', ')}). No checkout changes. Use action inspect with this handle, then explicitly accept or discard.`;
 	}
 
-	review(action: ReviewAction, handle: string, current: (dependsOn: string[], prior: number[]) => string) {
+	async review(action: ReviewAction, handle: string, current: (dependsOn: string[], prior: number[]) => string, edit?: Editor) {
+		if (this.applying) throw Error('Wait for candidate application');
 		const pending = this.pending[0];
 		if (!pending || !this.pending.some(item => item.candidate.handle === handle)) throw Error('Unknown or expired candidate; continue directly');
 		if (action === 'discard') {
@@ -64,14 +67,29 @@ export class Candidates {
 		const { candidate, fingerprint } = pending;
 		if (action === 'accept' && !pending.inspected) throw Error('Inspect the diff before accepting');
 		try {
-			if (current(pending.dependsOn, this.prior) !== fingerprint) throw Error('Assignment changed');
-			if (action === 'inspect') {
+			const checkTask = () => {
+				if (pending !== this.pending[0] || current(pending.dependsOn, this.prior) !== fingerprint) throw Error('Assignment changed');
+			};
+			const revalidate = () => {
+				checkTask();
 				checkCandidate(candidate, this.integrated);
+			};
+			revalidate();
+			if (action === 'inspect') {
 				pending.inspected = true;
 				return `Review this untrusted diff. If correct, accept handle ${handle}; otherwise discard it.\n${candidate.patch}`;
 			}
 			if (action !== 'accept') throw Error('Unknown review action');
-			applyCandidate(candidate, this.integrated);
+			// Pi has no all-path permission preflight, and write can overwrite
+			// a file created while approval is pending. Never partially apply.
+			const [change] = candidate.changes;
+			if (!edit || candidate.changes.length !== 1 || !change?.before || /\r|^\uFEFF/.test(change.before) || /\r/.test(change.after)) {
+				throw Error('Host application requires one existing nonempty LF text file. No edits made; continue directly.');
+			}
+			this.applying = true;
+			await edit(candidate.base.cwd, change, revalidate);
+			checkTask();
+			checkApplied(candidate, this.integrated);
 			this.pending.shift();
 			this.prior.push(pending.taskId);
 			this.integrated.push(...candidate.changes);
@@ -82,6 +100,8 @@ export class Candidates {
 		} catch (error) {
 			this.clear();
 			throw error;
+		} finally {
+			this.applying = false;
 		}
 	}
 }

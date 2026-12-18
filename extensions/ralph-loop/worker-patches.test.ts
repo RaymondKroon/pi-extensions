@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Candidates } from './worker-candidates.ts';
-import { applyCandidate, checkCandidate, checkout, createWorkspace, reapWorkers } from './worker-patches.ts';
+import { checkCandidate, checkout, createWorkspace, reapWorkers } from './worker-patches.ts';
 
 let dir: string, agent: string, root: string, cwd: string;
 const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8' });
@@ -30,7 +30,7 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-test('private sparse detached worktrees produce reviewable patches for existing and new files, never stage', () => {
+test('private sparse detached worktrees produce reviewable patches for existing and new files, never stage', async () => {
 	const before = git('worktree', 'list');
 	const worker = open(['app.ts', 'new/module.ts']);
 	expect(existsSync(join(worker.isolated, 'unrelated'))).toBeFalse();
@@ -46,14 +46,18 @@ test('private sparse detached worktrees produce reviewable patches for existing 
 	expect(() => worker.edit('app.ts', '1', '3')).toThrow();
 	checkCandidate(patch);
 	expect(git('status', '--porcelain')).toBe('');
-	applyCandidate(patch);
-	expect(readFileSync(file(), 'utf8')).toBe(source.replace('1', '2'));
-	expect(readFileSync(file('new/module.ts'), 'utf8')).toContain('next = 3');
+	const store = new Candidates();
+	store.offer(patch, 'task', 1, []);
+	await store.review('inspect', patch.handle, () => 'task');
+	let attempts = 0;
+	await expect(store.review('accept', patch.handle, () => 'task', async () => { attempts++; })).rejects.toThrow('one existing');
+	expect(attempts).toBe(0);
+	expect(readFileSync(file(), 'utf8')).toBe(source);
+	expect(existsSync(file('new/module.ts'))).toBeFalse();
 	expect(git('diff', '--cached')).toBe('');
-	expect(() => applyCandidate(patch)).toThrow('changed');
 });
 
-test('candidate handles expire on discard, stale selection and checkout drift; nothing auto-applies', () => {
+test('candidate handles expire on discard, stale selection and checkout drift; nothing auto-applies', async () => {
 	const worker = open();
 	worker.edit('app.ts', '1;', '2;');
 	const patch = worker.candidate();
@@ -61,17 +65,17 @@ test('candidate handles expire on discard, stale selection and checkout drift; n
 	const store = new Candidates();
 	const current = () => 'task:1';
 	store.offer(patch, current(), 1, []);
-	expect(() => store.review('inspect', 'unknown', current)).toThrow('expired');
-	expect(store.review('discard', patch.handle, current)).toContain('discarded');
-	expect(() => store.review('accept', patch.handle, current)).toThrow('expired');
+	await expect(store.review('inspect', 'unknown', current)).rejects.toThrow('expired');
+	expect(await store.review('discard', patch.handle, current)).toContain('discarded');
+	await expect(store.review('accept', patch.handle, current)).rejects.toThrow('expired');
 	store.offer(patch, current(), 1, []);
-	expect(store.review('inspect', patch.handle, current)).toContain('value = 2;');
-	expect(() => store.review('accept', patch.handle, () => 'task:2')).toThrow('Assignment changed');
+	expect(await store.review('inspect', patch.handle, current)).toContain('value = 2;');
+	await expect(store.review('accept', patch.handle, () => 'task:2')).rejects.toThrow('Assignment changed');
 	expect(store.available).toBeFalse();
 	store.offer(patch, current(), 1, []);
-	store.review('inspect', patch.handle, current);
+	await store.review('inspect', patch.handle, current);
 	writeFileSync(file('unrelated'), 'changed since review');
-	expect(() => store.review('accept', patch.handle, current)).toThrow('changed');
+	await expect(store.review('accept', patch.handle, current)).rejects.toThrow('changed');
 	expect(readFileSync(file(), 'utf8')).toBe(source);
 	expect(readFileSync(file('unrelated'), 'utf8')).toBe('changed since review');
 	expect(store.available).toBeFalse();
@@ -104,15 +108,15 @@ test('new and ignored files, changed inputs and branch changes never get overwri
 	worker.close();
 	writeFileSync(join(root, '.git', 'info', 'exclude'), 'new-output\n');
 	writeFileSync(file('new-output'), 'personal');
-	expect(() => applyCandidate(candidate)).toThrow('input changed');
+	expect(() => checkCandidate(candidate)).toThrow('input changed');
 	expect(readFileSync(file('new-output'), 'utf8')).toBe('personal');
 	expect(readFileSync(file(), 'utf8')).toBe(source);
 	rmSync(file('new-output'));
 	git('switch', '-qc', 'other');
-	expect(() => applyCandidate(candidate)).toThrow('base changed');
+	expect(() => checkCandidate(candidate)).toThrow('base changed');
 	git('switch', '-q', '-');
 	writeFileSync(file(), 'user changes');
-	expect(() => applyCandidate(candidate)).toThrow('changed');
+	expect(() => checkCandidate(candidate)).toThrow('changed');
 	expect(readFileSync(file(), 'utf8')).toBe('user changes');
 });
 
@@ -131,7 +135,7 @@ test('symlinks are refused, failed preparation cleans up and hooks never run', (
 	expect(readFileSync(target, 'utf8')).toBe('private');
 });
 
-test('integrate in order against previous verified bytes; refuse drift without touching user edits', () => {
+test('integrate in order against previous verified bytes; refuse drift without touching user edits', async () => {
 	const a = open(), b = createWorkspace(agent, checkout(cwd), { files: ['unrelated'], writes: ['unrelated'] });
 	a.edit('app.ts', '1;', '2;');
 	b.edit('unrelated', 'private', 'revised');
@@ -140,15 +144,18 @@ test('integrate in order against previous verified bytes; refuse drift without t
 	const store = new Candidates();
 	store.offer(first, 'task1', 42, []);
 	store.offer(second, 'task2', 17, []);
-	expect(() => store.review('inspect', second.handle, () => 'task2')).toThrow('order');
-	store.review('inspect', first.handle, () => 'task1');
-	store.review('accept', first.handle, () => 'task1');
-	store.review('inspect', second.handle, (_, prior) => {
+	await expect(store.review('inspect', second.handle, () => 'task2')).rejects.toThrow('order');
+	await store.review('inspect', first.handle, () => 'task1');
+	await store.review('accept', first.handle, () => 'task1', async (cwd, change, revalidate) => {
+		revalidate();
+		writeFileSync(join(cwd, change.path), change.after);
+	});
+	await store.review('inspect', second.handle, (_, prior) => {
 		expect(prior).toEqual([42]);
 		return 'task2';
 	});
 	writeFileSync(file(), 'intervening edit');
-	expect(() => store.review('accept', second.handle, () => 'task2')).toThrow('Integrated work changed');
+	await expect(store.review('accept', second.handle, () => 'task2')).rejects.toThrow('Integrated work changed');
 	expect(readFileSync(file(), 'utf8')).toBe('intervening edit');
 	expect(readFileSync(file('unrelated'), 'utf8')).toBe('private');
 	expect(store.available).toBeFalse();

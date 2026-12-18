@@ -578,6 +578,56 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await sess.prompt('/ralph stop');
 	}, 12000);
 
+	for (const scenario of ['read only', 'revoked', 'denied', 'new file', 'multiple files', 'drift']) {
+		test(`patch acceptance fails closed: ${scenario}`, async () => {
+			const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
+			const file = join(projectDir, 'app.ts');
+			git('init', '-q');
+			await writeFile(file, 'original\n');
+			git('add', 'app.ts');
+			git('-c', 'user.name=Tester', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base');
+			await writeFile(join(projectDir, '.git', 'info', 'exclude'), '.pi/\n');
+			const writes = scenario === 'new file' ? ['new.ts'] : scenario === 'multiple files' ? ['app.ts', 'new.ts'] : ['app.ts'];
+			const review = (action: string): ScriptedResponder => body => {
+				const handle = JSON.stringify(body.messages).match(/Candidate ([\da-f-]{36})/)?.[1] ?? 'missing';
+				return toolCallResponder('ralph_delegate', { action, handle }, action)(body);
+			};
+			const script = [
+				toolCallResponder('ralph_todo', { action: 'next' }, 'next'),
+				toolCallResponder('ralph_delegate', { role: 'implement', files: ['app.ts'], writes, question: 'Edit output.' }, 'patch'),
+				toolCallResponder('read', { path: 'app.ts' }, 'read'),
+				...writes.map(path => toolCallResponder('edit', { path, oldText: path === 'app.ts' ? 'original' : '', newText: 'proposed' }, 'edit_' + path)),
+				textResponder(JSON.stringify({ answer: 'Proposed', evidence: writes, gaps: [], blocked: false })),
+				review('inspect'), review('accept'), textResponder('Stopping.')
+			];
+			endpoint = startMockEndpoint(script);
+			const attempts: unknown[] = [];
+			const revoke = () => session!.setActiveToolsByName(session!.getActiveToolNames().filter(t => !['bash','edit','write'].includes(t)));
+			const sess = await workerSession({ patches: true }, {}, api => {
+				(api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI).on('tool_call', async event => {
+					if (scenario === 'revoked' && event.toolCallId === 'accept') revoke();
+					if (event.toolName === 'edit' || event.toolName === 'write') {
+						attempts.push({ parent: event.parentToolCallId, tool: event.toolName, path: event.input.path });
+						if (scenario === 'drift') await writeFile(file, 'original\nuser additions\n');
+						else return { block: true, reason: 'PRIVATE_DENIAL' };
+					}
+				});
+			});
+			if (scenario === 'read only') revoke();
+			await sess.prompt('/ralph start');
+			await waitFor(() => endpoint!.requests.length >= script.length, 'accept result', 3500);
+			const parent = requestText(endpoint.requests[script.length - 1]!);
+			expect(parent).toContain('Review this untrusted diff');
+			expect(parent).toMatch(/Host edit denied|requires Pi nested|Host application requires/);
+			expect(parent).not.toContain('PRIVATE_DENIAL');
+			expect(attempts).toEqual(['denied','drift'].includes(scenario) ? [{ parent: 'accept', tool: 'edit', path: file }] : []);
+			expect(await readFile(file, 'utf8')).toBe(scenario === 'drift' ? 'original\nuser additions\n' : 'original\n');
+			expect(await readdir(projectDir)).not.toContain('new.ts');
+			expect(git('diff', '--cached')).toBe('');
+			await sess.prompt('/ralph stop');
+		});
+	}
+
 	test('a worker edit needs inspection and explicit acceptance; only parent verifies and completes', async () => {
 		const file = join(projectDir, 'app.ts');
 		await writeFile(file, 'export const value = 1;\n');

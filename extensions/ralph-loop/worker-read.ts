@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync, watch } from 'node:fs';
 import { join } from 'node:path';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 
@@ -11,6 +11,45 @@ type NestedContext = {
 		result: { content: { type: string; text?: string }[] };
 	}>;
 };
+
+function builtin(pi: Pick<ExtensionAPI, 'getAllTools'>, ctx: ExtensionContext, name: 'read' | 'edit') {
+	const nested = ctx as unknown as Partial<NestedContext>;
+	const tool = pi.getAllTools().find(t => t.name === name);
+	if (tool?.sourceInfo?.source !== 'builtin' || !nested.executeTool || !nested.tools?.some(t => t.name === name)) {
+		throw Error(`Delegation requires Pi nested tool permissions and the built-in ${name} tool. Continue directly.`);
+	}
+	return nested as NestedContext;
+}
+
+/** Execute the real edit, not a permission probe followed by a Git write. */
+export async function permissionEdit(pi: ExtensionAPI, ctx: ExtensionContext, cwd: string,
+	change: { path: string; before?: string; after: string }, signal: AbortSignal) {
+	signal.throwIfAborted();
+	if (!change.before || realpathSync(ctx.cwd) !== cwd) throw Error('Unsafe edit target');
+	const editor = builtin(pi, ctx, 'edit');
+	const { absolute, stamp } = localTextFile(cwd, workspacePath(change.path));
+	// A later permission handler may hold the call open for arbitrarily
+	// long. Cancel on intervening writes, even if the old text still occurs
+	// as a substring. This is a guard, not a filesystem lock.
+	const conflict = new AbortController();
+	const cancel = () => conflict.abort();
+	const watcher = watch(absolute, event => {
+		try {
+			if (event === 'rename' || (localTextFile(cwd, change.path).stamp !== stamp &&
+				!readFileSync(absolute).equals(Buffer.from(change.after)))) cancel();
+		} catch { cancel(); }
+	});
+	watcher.on('error', cancel);
+	try {
+		const reply = await editor.executeTool('edit', {
+			path: absolute, edits: [{ oldText: change.before, newText: change.after }]
+		}, { signal: AbortSignal.any([signal, conflict.signal]) });
+		signal.throwIfAborted();
+		if (reply.isError) throw Error('Host edit denied or failed. Inspect checkout, keep the task open and continue directly.');
+	} finally {
+		watcher.close();
+	}
+}
 
 export function workspacePath(path: unknown): string {
 	if (typeof path !== 'string' || path.length > 512 || path.split('/').some(part =>
@@ -35,21 +74,14 @@ export type WorkerRead = (path: string, offset: number, signal: AbortSignal) => 
 /** Only the host's built-in read can receive a nested call. Fail closed if its
  * origin or availability changes. Discard errors and nontext results entirely. */
 export function permissionReader(pi: Pick<ExtensionAPI, 'getAllTools'>, ctx: ExtensionContext, cwd = ctx.cwd): WorkerRead {
-	const nested = ctx as unknown as Partial<NestedContext>;
 	const root = realpathSync(cwd);
-	const check = () => {
-		const tool = pi.getAllTools().find(t => t.name === 'read');
-		if (tool?.sourceInfo?.source !== 'builtin' || !nested.executeTool || !nested.tools?.some(t => t.name === 'read')) {
-			throw Error('Delegation requires Pi nested tool permissions and the built-in read tool. Continue directly.');
-		}
-	};
-	check();
+	builtin(pi, ctx, 'read');
 	return async (path, offset, signal) => {
 		signal.throwIfAborted();
-		check();
+		const nested = builtin(pi, ctx, 'read');
 		const file = localTextFile(root, workspacePath(path));
 		if (!Number.isSafeInteger(offset) || offset < 1) throw Error('Invalid read offset');
-		const reply = await nested.executeTool!('read', { path: file.absolute, offset, limit: 150 }, { signal });
+		const reply = await nested.executeTool('read', { path: file.absolute, offset, limit: 150 }, { signal });
 		signal.throwIfAborted();
 		if (reply.isError || localTextFile(root, path).stamp !== file.stamp || reply.result.content.some(c => c.type !== 'text')) {
 			throw Error('Worker read denied or file changed');

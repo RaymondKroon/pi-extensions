@@ -194,8 +194,7 @@ export function createWorkspace(agentDir: string, base: Base, scope: Scope) {
 
 /** Only already-integrated siblings may be dirty. Exact byte equality matters
  * even when a Git ignore rule or skip-worktree bit would hide a change. */
-export function checkCandidate(candidate: Candidate, integrated: Change[] = []) {
-	const { base, inputs } = candidate;
+function checkCheckout(base: Base, integrated: Change[]) {
 	const { cwd, root, prefix, head, branch } = base;
 	if (realpathSync(cwd) !== cwd || git(root, ['rev-parse', 'HEAD']).trim() !== head || git(root, ['rev-parse', '--abbrev-ref', 'HEAD']).trim() !== branch) {
 		throw Error('Git base changed');
@@ -204,6 +203,11 @@ export function checkCandidate(candidate: Candidate, integrated: Change[] = []) 
 	const status = git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none']).split('\0').filter(Boolean);
 	if (status.length !== allowed.size || status.some(row => !allowed.has(row))) throw Error('Checkout changed; discard candidate');
 	for (const { path, after } of integrated) if (textFile(cwd, path) !== after) throw Error('Integrated work changed');
+}
+
+export function checkCandidate(candidate: Candidate, integrated: Change[] = []) {
+	const { base: { cwd, root }, inputs } = candidate;
+	checkCheckout(candidate.base, integrated);
 	for (const [path, before] of inputs) {
 		if (textFile(cwd, path) !== before) throw Error('Candidate input changed');
 		if (before === undefined && git(cwd, ['check-ignore', '--no-index', '--', path])) throw Error('Output is now ignored');
@@ -211,10 +215,14 @@ export function checkCandidate(candidate: Candidate, integrated: Change[] = []) 
 	git(root, ['apply', '--check', '--whitespace=nowarn', '-'], candidate.patch);
 }
 
-export function applyCandidate(candidate: Candidate, integrated: Change[] = []) {
-	checkCandidate(candidate, integrated);
-	git(candidate.base.root, ['apply', '--whitespace=nowarn', '-'], candidate.patch);
-	for (const { path, after } of candidate.changes) {
-		if (textFile(candidate.base.cwd, path) !== after) throw Error('Applied bytes changed. Inspect checkout and keep the task open.');
+/** Verify the result of the host's permission-checked edit. Ralph itself
+ * never uses Git or filesystem writes to modify the user's checkout. */
+export function checkApplied(candidate: Candidate, integrated: Change[]) {
+	const changed = new Map(candidate.changes.map(c => [c.path, c.after]));
+	checkCheckout(candidate.base, [...integrated, ...candidate.changes]);
+	for (const [path, before] of candidate.inputs) {
+		if (textFile(candidate.base.cwd, path) !== (changed.get(path) ?? before)) {
+			throw Error('Applied bytes changed. Inspect checkout and keep the task open.');
+		}
 	}
 }
