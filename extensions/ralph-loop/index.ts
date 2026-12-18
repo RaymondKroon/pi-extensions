@@ -44,6 +44,7 @@ import { renderPrompt } from './prompt-template.ts';
 import { createDraftPreview, createGoalReview, type ReviewChoice } from './goal-review.ts';
 import { contextMeter, createRalphHome, type RalphDashboard, type RalphHome } from './ralph-home.ts';
 import { createRalphSettings } from './ralph-settings.ts';
+import { changeWorkerSetting, isWorkerSetting, loadWorkerSettings, saveWorkerSettings, workerItems, workerSettings } from './delegation-settings.ts';
 import type { RalphViewTheme } from './view-kit.ts';
 import { RALPH_COMMANDS, RALPH_COMMAND_SUMMARY } from './ralph-commands.ts';
 
@@ -2131,6 +2132,7 @@ export default function (pi: ExtensionAPI) {
 		return `Goal draft (not started). ${pausedForDraft() ? 'Auto work is paused. Do not continue the backlog. ' : ''}${guidance}\n\n${goalDraft.body}`;
 	};
 	let config = defaultConfig();
+	let workers = workerSettings();
 	let dndOverride: boolean | undefined;
 	const effectiveDndMode = () => dndOverride ?? config.dndMode;
 	let autoOverride: AutoMode | undefined;
@@ -4213,6 +4215,12 @@ export default function (pi: ExtensionAPI) {
 		runAbortedByUser = false;
 		runSignal = undefined;
 		config = defaultConfig();
+		workers = workerSettings();
+		try {
+			workers = loadWorkerSettings(getAgentDir(), ctx.cwd);
+		} catch (error) {
+			ctx.ui.notify(`Ralph delegation disabled: ${error}`, 'warning');
+		}
 		configFromDefaults = false;
 		let hasSessionConfig = false;
 		// Only the last state entry matters: remember it and normalize once
@@ -5649,6 +5657,7 @@ export default function (pi: ExtensionAPI) {
 					return undefined;
 				}, done)
 			},
+			...workerItems(ctx, workers, numericSettingSubmenu)
 		];
 
 		return (theme: RalphViewTheme, onClose: () => void, requestRender: () => void, height: () => number) =>
@@ -5656,11 +5665,24 @@ export default function (pi: ExtensionAPI) {
 				items,
 				theme,
 				(id, value) => {
+					if (isWorkerSetting(id)) {
+						try {
+							const next = changeWorkerSetting(workers, id, value);
+							saveWorkerSettings(getAgentDir(), ctx.cwd, next);
+							workers = next;
+							ctx.ui.notify('Worker settings saved for this directory.', 'info');
+						} catch (error) {
+							const previous = workerItems(ctx, workers, numericSettingSubmenu).find(item => item.id === id);
+							if (previous) items.find(item => item.id === id)!.currentValue = previous.currentValue;
+							ctx.ui.notify(`Could not save worker settings: ${error}`, 'error');
+						}
+						return;
+					}
 					if (id === 'scope') {
 						scope = value === 'global defaults' ? 'defaults' : 'directory';
 						// Show the selected source's values in the other rows.
 						for (const item of items) {
-							if (item.id !== 'scope') item.currentValue = displayValue(item.id, sourceConfig());
+							if (item.id !== 'scope' && !isWorkerSetting(item.id)) item.currentValue = displayValue(item.id, sourceConfig());
 						}
 						return;
 					}

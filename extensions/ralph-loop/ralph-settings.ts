@@ -7,6 +7,7 @@ const groups = [
 	{ name: 'Loop', ids: ['autoMode', 'dndMode', 'commitPolicy', 'maxIterations', 'maxStalledIterations'] },
 	{ name: 'Context', ids: ['contextThreshold', 'checkpointCapChars', 'compactionMode', 'finishUpWorkToolLimit'] },
 	{ name: 'Cycling', ids: ['cycleOnTasks', 'cycleOnGoal', 'cycleOnAuto'] },
+	{ name: 'Workers', ids: ['worker.'] },
 	{ name: 'Rollover', ids: ['rolloverEnabled', 'rolloverMaxMB', 'rolloverMaxMessages'] }
 ];
 
@@ -33,7 +34,8 @@ export function createRalphSettings(
 		};
 	}
 	const lists = groups.map(({ ids }) => {
-		const rows = ids.length ? items.filter(item => item.id === 'scope' || ids.includes(item.id)) : items;
+		const rows = ids[0] === 'worker.' ? items.filter(item => item.id.startsWith('worker.'))
+			: ids.length ? items.filter(item => item.id === 'scope' || ids.includes(item.id)) : items;
 		return new SettingsList(rows, Math.max(2, height() - 8), getSettingsListTheme(), onChange, onClose);
 	});
 	return {

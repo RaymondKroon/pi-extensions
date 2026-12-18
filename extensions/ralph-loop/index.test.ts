@@ -580,6 +580,25 @@ async function openLoopSettings(fake: ReturnType<typeof createFakePi>, ui: FakeC
 	return view;
 }
 
+test('Workers tab saves user grants separately from directory and global loop settings', async () => {
+	const { loadWorkerSettings } = await import('./delegation-settings.ts');
+	const { fake, ui } = await freshLoop();
+	const view = await openLoopSettings(fake, ui);
+	view.handleInput('\r'); // Save to global defaults
+	for (let i = 0; i < 3; i++) view.handleInput('\t');
+	expect(view.render(130).join(' ')).toContain('[Workers]');
+	const down = () => view.handleInput('\x1b[B');
+	view.handleInput('\r');
+	down();
+	view.handleInput('\r');
+	down(); down();
+	view.handleInput('\r');
+	view.handleInput('\x7f');
+	view.handleInput('5');
+	view.handleInput('\r');
+	expect(loadWorkerSettings(agentDir, dir)).toMatchObject({ enabled: true, parallel: true, patches: false, maxAgents: 5 });
+});
+
 describe('commit policy', () => {
 	test('new configs group tasks into milestones and flush verified work before stopping', async () => {
 		const { fake, call, state } = await freshLoop();
