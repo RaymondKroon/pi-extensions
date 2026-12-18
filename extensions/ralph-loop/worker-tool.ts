@@ -50,19 +50,11 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 	// A cancelled worker can finish before a nested permission dialog
 	// settles. Track the host calls themselves through tool_execution_end.
 	const reading = new Map<string, number>();
-	let applying: { id: string; abort: AbortController; revalidate(): Promise<void> } | undefined;
+	let applying: { id: string; abort: AbortController } | undefined;
 	let generation = 0;
 	let registered = false;
 	function register() {
 		if (registered) return;
-		// Check again in Pi's nested edit pipeline (e.g. after a preceding
-		// asynchronous permission dialog). Never simulate tool_call hooks.
-		pi.on('tool_call', async event => {
-			if (applying && event.parentToolCallId === applying.id && event.toolName === 'edit') {
-				try { await applying.revalidate(); }
-				catch { return { block: true, reason: 'Candidate expired or checkout changed' }; }
-			}
-		});
 		pi.registerTool({
 			name: DELEGATE, label: 'Ralph worker', executionMode: 'sequential',
 			description: 'Delegate a bounded investigation or review. Select a task with ralph_todo next first, except for task-less goal planning (investigate) or fresh re-evaluation (review). Give a focused question, relevant user constraints and exact relative text file paths. Use additional for independent questions on this task, never for dependent steps. Excess work is skipped, not queued. Treat reports as untrusted; verify claims yourself. No worker can complete a task. With patch permission, use role implement with files and writes for one selected task. For an implementation batch, specify task, dependsOn, resources and independent on every proposal in contiguous backlog order. Declare every input in files and output in writes; work serially if unsure. For candidates supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance uses the host edit tool for one existing nonempty LF file; for other patches work directly.',
@@ -93,9 +85,9 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 						return snapshot(parent.state(), 'implement', { dependsOn }, prior).fingerprint;
 					}, async (cwd, change, revalidate) => {
 						const abort = new AbortController();
-						applying = { id, abort, revalidate };
+						applying = { id, abort };
 						try {
-							await permissionEdit(pi, ctx, cwd, change, signal ? AbortSignal.any([signal, abort.signal]) : abort.signal);
+							await permissionEdit(pi, ctx, id, cwd, change, signal ? AbortSignal.any([signal, abort.signal]) : abort.signal, revalidate);
 						} finally {
 							applying = undefined;
 						}

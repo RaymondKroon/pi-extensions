@@ -105,7 +105,7 @@ for (const conflict of [false, true]) test(`Pi edit distinguishes transient trun
 		const file = join(cwd, 'app.ts');
 		const change = { path: 'app.ts', before: 'original', after: 'proposed' };
 		writeFileSync(file, change.before);
-		const pi = { getAllTools: () => [{ name: 'edit', sourceInfo: { source: 'builtin' } }] };
+		const pi = { getAllTools: () => [{ name: 'edit', sourceInfo: { source: 'builtin' } }], on: () => () => {} };
 		const ctx = {
 			cwd, tools: [{ name: 'edit' }],
 			executeTool: async (_name: string, _args: unknown, { signal }: { signal: AbortSignal }) => {
@@ -123,7 +123,7 @@ for (const conflict of [false, true]) test(`Pi edit distinguishes transient trun
 				return { isError: false };
 			}
 		};
-		const operation = permissionEdit(pi as never, ctx as never, cwd, change, signal);
+		const operation = permissionEdit(pi as never, ctx as never, 'call', cwd, change, signal, () => {});
 		if (conflict) await expect(operation).rejects.toThrow('Host edit denied');
 		else await operation;
 		expect(readFileSync(file, 'utf8')).toBe(conflict ? 'original plus user changes' : change.after);

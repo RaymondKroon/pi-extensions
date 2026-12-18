@@ -1,5 +1,5 @@
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
-import { checkApplied, checkCandidate, createWorkspace, reapWorkers, type Base, type Candidate, type Change, type Scope } from './worker-patches.ts';
+import { checkApplied, checkAtEdit, checkCandidate, createWorkspace, reapWorkers, type Base, type Candidate, type Change, type Scope } from './worker-patches.ts';
 import type { Deadline } from './delegation.ts';
 import type { WorkerRead } from './worker-read.ts';
 import type { WorkerEdit } from './worker-runner.ts';
@@ -26,7 +26,7 @@ export async function prepareImplementation(base: Base, scope: Scope, reader: Wo
 }
 
 type ReviewAction = 'inspect' | 'accept' | 'discard';
-type Editor = (cwd: string, change: Change, revalidate: () => Promise<void>) => Promise<void>;
+type Editor = (cwd: string, change: Change, revalidate: () => void) => Promise<void>;
 
 /** Ephemeral, session-local capability. Never store diffs or grant tokens in
  * the backlog. Only the parent can inspect or accept after the worker exits. */
@@ -72,12 +72,9 @@ export class Candidates {
 			const checkTask = () => {
 				if (pending !== this.pending[0] || current(pending.dependsOn, this.prior) !== fingerprint) throw Error('Assignment changed');
 			};
-			const revalidate = async () => {
-				checkTask();
-				await checkCandidate(candidate, this.integrated);
-				checkTask();
-			};
-			await revalidate();
+			checkTask();
+			await checkCandidate(candidate, this.integrated);
+			checkTask();
 			if (action === 'inspect') {
 				pending.inspected = true;
 				return `Review this untrusted diff. If correct, accept handle ${handle}; otherwise discard it.\n${candidate.patch}`;
@@ -89,7 +86,10 @@ export class Candidates {
 			if (!edit || candidate.changes.length !== 1 || !change?.before || /\r|^\uFEFF/.test(change.before) || /\r/.test(change.after)) {
 				throw Error('Host application requires one existing nonempty LF text file. No edits made; continue directly.');
 			}
-			await edit(candidate.base.cwd, change, revalidate);
+			await edit(candidate.base.cwd, change, () => {
+				checkAtEdit(candidate, this.integrated);
+				checkTask();
+			});
 			checkTask();
 			await checkApplied(candidate, this.integrated);
 			checkTask();

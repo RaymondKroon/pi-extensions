@@ -151,7 +151,7 @@ test('integrate in order against previous verified bytes; refuse drift without t
 	await expect(store.review('inspect', second.handle, () => 'task2')).rejects.toThrow('order');
 	await store.review('inspect', first.handle, () => 'task1');
 	await store.review('accept', first.handle, () => 'task1', async (cwd, change, revalidate) => {
-		await revalidate();
+		revalidate();
 		writeFileSync(join(cwd, change.path), change.after);
 	});
 	await store.review('inspect', second.handle, (_, prior) => {

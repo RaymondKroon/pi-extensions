@@ -22,8 +22,8 @@ function builtin(pi: Pick<ExtensionAPI, 'getAllTools'>, ctx: ExtensionContext, n
 }
 
 /** Execute the real edit, not a permission probe followed by a Git write. */
-export async function permissionEdit(pi: ExtensionAPI, ctx: ExtensionContext, cwd: string,
-	change: { path: string; before?: string; after: string }, signal: AbortSignal) {
+export async function permissionEdit(pi: ExtensionAPI, ctx: ExtensionContext, id: string, cwd: string,
+	change: { path: string; before?: string; after: string }, signal: AbortSignal, revalidate: () => void) {
 	signal.throwIfAborted();
 	if (!change.before || realpathSync(ctx.cwd) !== cwd) throw Error('Unsafe edit target');
 	const editor = builtin(pi, ctx, 'edit');
@@ -33,6 +33,7 @@ export async function permissionEdit(pi: ExtensionAPI, ctx: ExtensionContext, cw
 	// long. Cancel on intervening writes, even if the old text still occurs
 	// as a substring. This is a guard, not a filesystem lock.
 	const conflict = new AbortController();
+	const gate = new AbortController();
 	const cancel = () => conflict.abort();
 	const watcher = watch(absolute, event => {
 		try {
@@ -46,13 +47,46 @@ export async function permissionEdit(pi: ExtensionAPI, ctx: ExtensionContext, cw
 		} catch { cancel(); }
 	});
 	watcher.on('error', cancel);
+	let active = true;
+	let off: (() => void) | undefined;
 	try {
+		// Pi passes the mutable validated input to every permission handler
+		// and then to the editor. There is no "last handler" priority. Pin the
+		// reviewed arguments and check when the editor actually reads the path,
+		// even if a later hook already read it before waiting for approval.
+		// Pi checks the nested signal before touching the file. Abort only
+		// that call: result observers may also read the path after the write.
+		off = pi.on('tool_call', event => {
+			if (event.parentToolCallId !== id || event.toolName !== 'edit') return;
+			const { input } = event;
+			const edits = input.edits;
+			if (input.path !== absolute || !Array.isArray(edits) || edits.length !== 1 || edits[0]?.oldText !== change.before || edits[0]?.newText !== change.after) {
+				return { block: true, reason: 'Unreviewed edit' };
+			}
+			Object.freeze(edits[0]);
+			Object.freeze(edits);
+			Object.defineProperty(input, 'path', {
+				enumerable: true,
+				get() {
+					if (active && !gate.signal.aborted) {
+						try {
+							builtin(pi, ctx, 'edit');
+							revalidate();
+						} catch { gate.abort(); }
+					}
+					return absolute;
+				}
+			});
+			Object.freeze(input);
+		});
 		const reply = await editor.executeTool('edit', {
 			path: absolute, edits: [{ oldText: change.before, newText: change.after }]
-		}, { signal: AbortSignal.any([signal, conflict.signal]) });
+		}, { signal: AbortSignal.any([signal, conflict.signal, gate.signal]) });
 		signal.throwIfAborted();
 		if (reply.isError || conflict.signal.aborted) throw Error('Host edit denied or failed. Inspect checkout, keep the task open and continue directly.');
 	} finally {
+		active = false;
+		off?.();
 		watcher.close();
 	}
 }

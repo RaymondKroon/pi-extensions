@@ -525,7 +525,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect(git('status', '--porcelain')).toBe('');
 	});
 
-	test('parallel implementation batch integrates verified siblings in backlog order, skips a dependent third task', async () => {
+	for (const drift of [false, true]) test(`parallel implementation integrates in backlog order, skips a dependent task (sibling drift: ${drift})`, async () => {
 		const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
 		git('init', '-q');
 		for (const name of ['a','b']) await writeFile(join(projectDir, name), `${name}=1\n`);
@@ -555,10 +555,17 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			toolCallResponder('bash', { command: "grep 'a=2' a", timeout: 5 }, 'check_a'), complete('1'),
 			toolCallResponder('ralph_todo', { action: 'next' }, 'next2'),
 			review('inspect', 1), review('accept', 1),
-			toolCallResponder('bash', { command: "grep 'a=2' a && grep 'b=2' b", timeout: 5 }, 'check_both'), complete('2'),
-			textResponder('Verified both.')
+			...(drift ? [] : [toolCallResponder('bash', { command: "grep 'a=2' a && grep 'b=2' b", timeout: 5 }, 'check_both'), complete('2')]),
+			textResponder(drift ? 'Stopping.' : 'Verified both.')
 		]);
-		const sess = await workerSession({ patches: true, parallel: true }, { commitPolicy: 'manual', cycleOn: 'budget', finishUpWorkToolLimit: 1 });
+		const sess = await workerSession({ patches: true, parallel: true }, { commitPolicy: 'manual', cycleOn: 'budget', finishUpWorkToolLimit: 1 }, api => {
+			(api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI).on('tool_call', async event => {
+				if (drift && event.toolName === 'edit' && event.parentToolCallId === 'accept_1') {
+					// Git still reports exactly the expected dirty path.
+					await writeFile(join(projectDir, 'a'), 'user revision\n');
+				}
+			});
+		});
 		await sess.prompt('/ralph start');
 		await waitFor(() => endpoint!.requests.length >= 9, 'batch results', 3000);
 		const reports = requestText(endpoint.requests[8]!);
@@ -569,22 +576,29 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			expect(messages).toContain(messages.includes('Bump a') ? 'Task one' : 'Task two');
 			expect(messages).not.toContain(messages.includes('Bump a') ? 'Task two' : 'Task one');
 		}
-		await waitFor(() => endpoint!.requests.length >= 18, 'integrated siblings', 3500);
-		expect(requestText(endpoint.requests[17]!).match(/Applied and checked candidate bytes/g)).toHaveLength(2);
-		expect(git('diff')).toContain('+a=2');
-		expect(git('diff')).toContain('+b=2');
+		const count = drift ? 16 : 18;
+		await waitFor(() => endpoint!.requests.length >= count, 'integrated siblings', 3500);
+		const result = requestText(endpoint.requests[count - 1]!);
+		expect(result.match(/Applied and checked candidate bytes/g)).toHaveLength(drift ? 1 : 2);
+		if (drift) expect(result).toContain('Host edit denied');
+		expect(await readFile(join(projectDir, 'a'), 'utf8')).toBe(drift ? 'user revision\n' : 'a=2\n');
+		expect(await readFile(join(projectDir, 'b'), 'utf8')).toBe(drift ? 'b=1\n' : 'b=2\n');
 		expect(git('diff','--cached')).toBe('');
 		expect(await readdir(join(agentDir, 'ralph', 'worktrees'))).toEqual([]);
 		await sess.prompt('/ralph stop');
 	}, 12000);
 
-	for (const scenario of ['read only', 'revoked', 'denied', 'new file', 'multiple files', 'drift']) {
+	const duringEdit = ['denied', 'drift', 'input drift', 'branch switch', 'task update', 'cancel', 'edit mutation', 'late revocation'];
+	for (const scenario of ['read only', 'revoked', 'new file', 'multiple files', ...duringEdit]) {
 		test(`patch acceptance fails closed: ${scenario}`, async () => {
 			const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
 			const file = join(projectDir, 'app.ts');
+			const dep = join(projectDir, 'input.ts');
+			const todoPath = join(agentDir, 'ralph', 'e2e-session.db');
 			git('init', '-q');
 			await writeFile(file, 'original\n');
-			git('add', 'app.ts');
+			await writeFile(dep, 'input\n');
+			git('add', 'app.ts', 'input.ts');
 			git('-c', 'user.name=Tester', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base');
 			await writeFile(join(projectDir, '.git', 'info', 'exclude'), '.pi/\n');
 			const writes = scenario === 'new file' ? ['new.ts'] : scenario === 'multiple files' ? ['app.ts', 'new.ts'] : ['app.ts'];
@@ -594,7 +608,8 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			};
 			const script = [
 				toolCallResponder('ralph_todo', { action: 'next' }, 'next'),
-				toolCallResponder('ralph_delegate', { role: 'implement', files: ['app.ts'], writes, question: 'Edit output.' }, 'patch'),
+				toolCallResponder('ralph_delegate', { role: 'implement', files: ['app.ts', 'input.ts'], writes, question: 'Edit output.' }, 'patch'),
+				toolCallResponder('read', { path: 'input.ts' }, 'read_input'),
 				toolCallResponder('read', { path: 'app.ts' }, 'read'),
 				...writes.map(path => toolCallResponder('edit', { path, oldText: path === 'app.ts' ? 'original' : '', newText: 'proposed' }, 'edit_' + path)),
 				textResponder(JSON.stringify({ answer: 'Proposed', evidence: writes, gaps: [], blocked: false })),
@@ -604,24 +619,44 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			const attempts: unknown[] = [];
 			const revoke = () => session!.setActiveToolsByName(session!.getActiveToolNames().filter(t => !['bash','edit','write'].includes(t)));
 			const sess = await workerSession({ patches: true }, {}, api => {
-				(api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI).on('tool_call', async event => {
+				(api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI).on('tool_call', async (event, ctx) => {
 					if (scenario === 'revoked' && event.toolCallId === 'accept') revoke();
 					if (event.toolName === 'edit' || event.toolName === 'write') {
 						attempts.push({ parent: event.parentToolCallId, tool: event.toolName, path: event.input.path });
 						if (scenario === 'drift') await writeFile(file, 'original\nuser additions\n');
+						else if (scenario === 'input drift') await writeFile(dep, 'changed by user\n');
+						else if (scenario === 'branch switch') git('switch', '-qc', 'other');
+						else if (scenario === 'late revocation') revoke();
+						else if (scenario === 'task update') {
+							const backlog = Backlog.open(todoPath);
+							backlog.updateTask('1', { body: 'revised' });
+							backlog.save(todoPath);
+						} else if (scenario === 'cancel') ctx.abort();
+						else if (scenario === 'edit mutation' && Array.isArray(event.input.edits)) event.input.edits[0].newText = 'unreviewed';
 						else return { block: true, reason: 'PRIVATE_DENIAL' };
 					}
 				});
 			});
 			if (scenario === 'read only') revoke();
 			await sess.prompt('/ralph start');
-			await waitFor(() => endpoint!.requests.length >= script.length, 'accept result', 3500);
-			const parent = requestText(endpoint.requests[script.length - 1]!);
-			expect(parent).toContain('Review this untrusted diff');
-			expect(parent).toMatch(/Host edit denied|requires Pi nested|Host application requires/);
-			expect(parent).not.toContain('PRIVATE_DENIAL');
-			expect(attempts).toEqual(['denied','drift'].includes(scenario) ? [{ parent: 'accept', tool: 'edit', path: file }] : []);
+			if (scenario === 'cancel') {
+				await waitFor(() => attempts.length > 0, 'edit cancellation', 3500);
+				await sess.waitForIdle();
+				expect(endpoint.requests).toHaveLength(script.length - 1);
+			} else {
+				await waitFor(() => endpoint!.requests.length >= script.length, 'accept result', 3500);
+				const parent = requestText(endpoint.requests[script.length - 1]!);
+				expect(parent).toContain('Review this untrusted diff');
+				expect(parent).toMatch(/Host edit denied|requires Pi nested|Host application requires/);
+				expect(parent).not.toContain('PRIVATE_DENIAL');
+			}
+			expect(attempts).toEqual(duringEdit.includes(scenario) ? [{ parent: 'accept', tool: 'edit', path: file }] : []);
 			expect(await readFile(file, 'utf8')).toBe(scenario === 'drift' ? 'original\nuser additions\n' : 'original\n');
+			expect(await readFile(dep, 'utf8')).toBe(scenario === 'input drift' ? 'changed by user\n' : 'input\n');
+			if (scenario === 'branch switch') expect(git('branch', '--show-current').trim()).toBe('other');
+			const task = Backlog.open(todoPath).listTasks()[0]!;
+			expect(task.done).toBeFalse();
+			if (scenario === 'task update') expect(task.body).toBe('revised');
 			expect(await readdir(projectDir)).not.toContain('new.ts');
 			expect(git('diff', '--cached')).toBe('');
 			await sess.prompt('/ralph stop');

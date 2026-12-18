@@ -1,5 +1,5 @@
 import type { Deadline } from './delegation.ts';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { devNull } from 'node:os';
@@ -13,18 +13,26 @@ const maxPatch = 16_000;
 // No shell, inherited repository redirects, external diff, global templates,
 // hooks, or edits to the parent's index. Only the private repository borrows
 // objects; it has its own refs, config, worktree registration and index.
-async function git(cwd: string, args: string[], deadline?: Deadline, input?: string, objects?: string) {
-	deadline?.check();
+function gitCommand(cwd: string, args: string[], objects?: string) {
 	const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
 	// check-ignore does not accept pathspec magic, including --literal-pathspecs.
 	const literal = args[0] === 'check-ignore' ? [] : ['--literal-pathspecs'];
-	const output = await new Promise<string>((resolve, reject) => {
-		const child = execFile('git', [...literal, '-c', `core.hooksPath=${devNull}`, '-c', 'core.fsmonitor=false',
-			'-c', 'core.autocrlf=false', '-c', 'core.quotePath=true', ...args], {
+	return {
+		argv: [...literal, '-c', `core.hooksPath=${devNull}`, '-c', 'core.fsmonitor=false',
+			'-c', 'core.autocrlf=false', '-c', 'core.quotePath=true', ...args],
+		options: {
 			cwd, encoding: 'utf8', maxBuffer: 2 * 1024 * 1024, timeout: 5000, killSignal: 'SIGKILL',
 			env: { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: devNull, GIT_OPTIONAL_LOCKS: '0',
 				...(objects ? { GIT_ALTERNATE_OBJECT_DIRECTORIES: objects } : {}) }
-		}, (error, stdout) => {
+		} as const
+	};
+}
+
+async function git(cwd: string, args: string[], deadline?: Deadline, input?: string, objects?: string) {
+	deadline?.check();
+	const { argv, options } = gitCommand(cwd, args, objects);
+	const output = await new Promise<string>((resolve, reject) => {
+		const child = execFile('git', argv, options, (error, stdout) => {
 			deadline?.signal.removeEventListener('abort', stop);
 			if (!error) resolve(stdout);
 			else if (args[0] === 'check-ignore' && error.code === 1) resolve('');
@@ -81,7 +89,7 @@ export async function checkout(cwd: string, deadline?: Deadline) {
 	const prefix = relative(root, cwd).split(sep).join('/');
 	const head = (await git(root, ['rev-parse', '--verify', 'HEAD'], deadline)).trim();
 	const branch = (await git(root, ['rev-parse', '--abbrev-ref', 'HEAD'], deadline)).trim();
-	const status = await git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'], deadline);
+	const status = await git(root, statusArgs, deadline);
 	if (status) throw Error('Implementation requires a clean Git checkout; do not stash or reset, continue directly');
 	return { cwd, root, prefix, head, branch };
 }
@@ -208,17 +216,35 @@ export async function createWorkspace(agentDir: string, base: Base, scope: Scope
 	return { close, edit, candidate, isolated, inputs };
 }
 
+const identityArgs = ['rev-parse', '--show-toplevel', 'HEAD', '--abbrev-ref', 'HEAD'];
+const statusArgs = ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'];
+
 /** Only already-integrated siblings may be dirty. Exact byte equality matters
  * even when a Git ignore rule or skip-worktree bit would hide a change. */
-async function checkCheckout(base: Base, integrated: Change[], deadline?: Deadline) {
+function verifyCheckout(base: Base, integrated: Change[], identity: string, porcelain: string) {
 	const { cwd, root, prefix, head, branch } = base;
-	if (realpathSync(cwd) !== cwd || (await git(root, ['rev-parse', 'HEAD'], deadline)).trim() !== head || (await git(root, ['rev-parse', '--abbrev-ref', 'HEAD'], deadline)).trim() !== branch) {
-		throw Error('Git base changed');
-	}
+	if (realpathSync(cwd) !== cwd || identity !== `${root}\n${head}\n${branch}\n`) throw Error('Git base changed');
 	const allowed = new Set(integrated.map(c => `${c.before === undefined ? '??' : ' M'} ${prefix ? prefix + '/' : ''}${c.path}`));
-	const status = (await git(root, ['status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'], deadline)).split('\0').filter(Boolean);
+	const status = porcelain.split('\0').filter(Boolean);
 	if (status.length !== allowed.size || status.some(row => !allowed.has(row))) throw Error('Checkout changed; discard candidate');
 	for (const { path, after } of integrated) if (textFile(cwd, path) !== after) throw Error('Integrated work changed');
+}
+
+async function checkCheckout(base: Base, integrated: Change[], deadline?: Deadline) {
+	verifyCheckout(base, integrated, await git(base.root, identityArgs, deadline), await git(base.root, statusArgs, deadline));
+}
+
+// The editor consumes its arguments synchronously after Pi's permission
+// handlers. This last fence cannot yield; normal worker Git stays async.
+export function checkAtEdit({ base, inputs }: Candidate, integrated: Change[]) {
+	function run(args: string[]) {
+		const { argv, options } = gitCommand(base.root, args);
+		return execFileSync('git', argv, { ...options, stdio: 'pipe' });
+	}
+	verifyCheckout(base, integrated, run(identityArgs), run(statusArgs));
+	for (const [path, before] of inputs) {
+		if (textFile(base.cwd, path) !== before) throw Error('Candidate input changed');
+	}
 }
 
 export async function checkCandidate(candidate: Candidate, integrated: Change[] = [], deadline?: Deadline) {
