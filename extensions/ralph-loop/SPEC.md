@@ -254,7 +254,7 @@ Ralph decision workflow.
 ### Delegation (opt-in addendum)
 
 - The [worker design](docs/subagent-design.md) defines dispatch, limits, isolation, recovery, staged verification and measurements. See [the tool reference](docs/ralph-backlog.md#delegation-ralph_delegate-opt-in) for configuration and usage.
-- Keep existing task, auto and goal modes. A user grant outside the checkout enables `ralph_delegate`. Patch production and parallel workers each need a separate opt-in. No grant means no delegation in the active tool set or prompts.
+- Keep existing task, auto and goal modes. A session-only user grant through the Workers tab enables `ralph_delegate`. Patch production and parallel workers each need a separate opt-in. No grant means no delegation in the active tool set or prompts.
 - Only the parent owns task selection and completion, verification, decisions, commits, context policy and goal claims. Only the user approves. `maxIterations` counts parent contexts, not worker launches. Worker activity alone is not progress. Enforce per-task/phase launch limits, a per-session concurrency cap and per-worker deadlines, not a financial or token budget.
 - Worker contexts cannot recurse, run shell commands or modify parent state. Permissions fail closed. Implementation batches check declared dependencies and conflicts, isolate changes and require ordered inspection, explicit parent acceptance and integrated verification. Unused candidates expire at interruptions; preserve applied edits and open work.
 

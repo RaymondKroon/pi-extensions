@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { stripVTControlCharacters } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initTheme } from '@earendil-works/pi-coding-agent';
@@ -582,11 +583,25 @@ async function openLoopSettings(fake: ReturnType<typeof createFakePi>, ui: FakeC
 
 describe('delegation lifecycle', () => {
 	const params = { role: 'investigate', files: ['app.ts'], question: 'Find main' };
+	async function enable(fake: ReturnType<typeof createFakePi>, ui: FakeCtx, parallel = false) {
+		const view = await openLoopSettings(fake, ui);
+		const down = () => view.handleInput('\x1b[B');
+		for (let i = 0; i < 3; i++) view.handleInput('\t');
+		view.handleInput('\r');
+		down();
+		if (parallel) view.handleInput('\r');
+		down(); down(); down();
+		view.handleInput('\r');
+		view.handleInput('\x7f');
+		view.handleInput(parallel ? '2' : '1');
+		view.handleInput('\r');
+		view.handleInput('\x1b');
+	}
+
 	async function workerLoop(parallel = false, goal?: string) {
-		const { saveWorkerSettings, workerSettings } = await import('./delegation-settings.ts');
-		saveWorkerSettings(agentDir, dir, workerSettings({ enabled: true, parallel, maxDelegationsPerTask: parallel ? 2 : 1 }));
 		const loop = await freshLoop(goal, goal !== undefined);
 		const { fake, ui } = loop;
+		await enable(fake, ui, parallel);
 		Object.assign(fake.pi, { getAllTools: () => [{ name: 'read', sourceInfo: { source: 'builtin' } }] });
 		let resolve!: (value: unknown) => void;
 		const pending = new Promise(done => { resolve = done; });
@@ -682,7 +697,10 @@ describe('delegation lifecycle', () => {
 		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
 		expect(signal()?.aborted).toBeTrue();
 		expect(await result).toContain('cancelled');
+		expect(fake.pi.getActiveTools()).not.toContain('ralph_delegate');
+		await expect(call(params, 'ralph_delegate')).rejects.toThrow('disabled');
 		if (lastState(fake)?.paused) await fake.commands.get('ralph')!.handler('resume', ui.ctx);
+		await enable(fake, ui);
 		await expect(call(params, 'ralph_delegate')).rejects.toThrow('limit');
 	});
 
@@ -721,8 +739,7 @@ describe('delegation lifecycle', () => {
 	});
 });
 
-test('Workers tab saves user grants separately from directory and global loop settings', async () => {
-	const { loadWorkerSettings } = await import('./delegation-settings.ts');
+test('Workers tab applies session-only grants independently of Save to', async () => {
 	const { fake, ui } = await freshLoop();
 	const view = await openLoopSettings(fake, ui);
 	view.handleInput('\r'); // Save to global defaults
@@ -737,7 +754,15 @@ test('Workers tab saves user grants separately from directory and global loop se
 	view.handleInput('\x7f');
 	view.handleInput('5');
 	view.handleInput('\r');
-	expect(loadWorkerSettings(agentDir, dir)).toMatchObject({ enabled: true, parallel: true, patches: false, maxAgents: 5 });
+	expect(fake.pi.getActiveTools()).toContain('ralph_delegate');
+	const current = await openLoopSettings(fake, ui);
+	for (let i = 0; i < 3; i++) current.handleInput('\t');
+	const rows = stripVTControlCharacters(current.render(130).join('\n'));
+	expect(rows).toMatch(/Parallel workers\s+enabled/);
+	expect(rows).toMatch(/Allow candidate patches\s+disabled/);
+	expect(rows).toMatch(/Maximum workers\s+5/);
+	await fake.fire('session_start', ui.ctx, { reason: 'new' });
+	expect(fake.pi.getActiveTools()).not.toContain('ralph_delegate');
 });
 
 describe('commit policy', () => {

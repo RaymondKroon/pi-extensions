@@ -1,9 +1,5 @@
 import { expect, test } from 'bun:test';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { execFileSync } from 'node:child_process';
-import { join } from 'node:path';
-import { loadWorkerSettings, resolveWorkerModel, saveWorkerSettings, workerSettings } from './delegation-settings.ts';
+import { resolveWorkerModel, workerSettings } from './delegation-settings.ts';
 
 test('disabled, serial, bounded defaults and invalid values fail closed', () => {
 	expect(workerSettings()).toMatchObject({ enabled: false, patches: false, parallel: false, maxAgents: 3,
@@ -12,29 +8,6 @@ test('disabled, serial, bounded defaults and invalid values fail closed', () => 
 		{ maxAgentRuntimeSeconds: Infinity }, { maxDelegationsPerTask: null }, { models: { implement: { model: 'bad' } } }]) {
 		expect(() => workerSettings(v)).toThrow();
 	}
-});
-
-test('permission grants are per canonical workspace, outside project control', () => {
-	const root = mkdtempSync(join(tmpdir(), 'workers-'));
-	try {
-		const cwd = join(root, 'project');
-		const other = join(root, 'other');
-		const agent = join(root, 'agent');
-		for (const d of [cwd, other, agent]) mkdirSync(d);
-		const config = workerSettings({ enabled: true, parallel: true });
-		writeFileSync(join(cwd, 'ralph-loop.json'), JSON.stringify(config));
-		expect(loadWorkerSettings(agent, cwd).enabled).toBeFalse();
-		expect(() => saveWorkerSettings(cwd, cwd, config)).toThrow('outside');
-		execFileSync('git', ['init', '-q'], { cwd });
-		const nested = join(cwd, 'nested');
-		mkdirSync(nested);
-		expect(() => saveWorkerSettings(cwd, nested, config)).toThrow('outside');
-		saveWorkerSettings(agent, cwd, config);
-		expect(loadWorkerSettings(agent, other).enabled).toBeFalse();
-		expect(loadWorkerSettings(agent, cwd)).toEqual(config);
-		symlinkSync(join(agent, 'ralph'), join(other, 'ralph'));
-		expect(() => loadWorkerSettings(other, cwd)).toThrow('Unsafe');
-	} finally { rmSync(root, { force: true, recursive: true }); }
 });
 
 test('role model selection resolves fresh from Pi and rejects unavailable or unsupported overrides', () => {

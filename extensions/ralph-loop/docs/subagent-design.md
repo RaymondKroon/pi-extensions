@@ -28,23 +28,7 @@ parent → inspect → accept or discard → verify in checkout → complete →
 
 ## Settings, models and resource limits
 
-`delegation-settings.ts` stores a user grant under `<agent dir>/ralph/workers-<SHA256 of canonical cwd>.json`, outside the repository. No project settings, general defaults or saved session entry can enable workers. Use the **Workers** tab in `/ralph config`. Missing settings default to off. Bad values fail closed. For example, the following grant permits two concurrent readers, not edits:
-
-```json
-{
-  "enabled": true,
-  "parallel": true,
-  "patches": false,
-  "maxAgents": 2,
-  "maxDelegationsPerTask": 3,
-  "maxAgentRuntimeSeconds": 300,
-  "models": {
-    "investigate": {"model":"inherit","thinking":"low"},
-    "review": {"model":"inherit","thinking":"inherit"},
-    "implement": {"model":"inherit","thinking":"inherit"}
-  }
-}
-```
+Only interaction with the **Workers** tab in the Pi TUI's `/ralph config` changes the in-memory settings. For two readers, enable Delegate work and Parallel workers, set Maximum workers to 2, and leave Allow candidate patches off. No worker setting is loaded from disk, even from the agent directory: projects and models can write files there. Legacy `workers-*.json` files are ignored. All grants, limits and model selections reset to defaults (delegation off) on session start, including resume from disk, reload and rollover. Same-session context cuts keep them. Pi, the UI, loaded extensions and the host runtime must be trusted; Ralph does not sandbox a compromised host or a parent with arbitrary code execution.
 
 All models and thinking levels inherit by default. Override with a `provider/model` in the scoped Pi registry. Models resolve once per dispatch; neither worker nor caller can set a provider or override policy via tool parameters. Authentication belongs to Pi. An unavailable model, unsupported thinking level or missing reader reports failure rather than forcing a fallback. Model selection authorizes data transmission to that provider, including a different provider if explicitly selected.
 
@@ -66,7 +50,7 @@ Paths are explicit, relative, printable ASCII and reject hidden segments, traver
 
 `worker-patches.ts` requires clean Git status, records checkout identity, branch and HEAD, and creates a private bare repository plus detached worktree under the agent directory. It references the base object database for reading; refs, worktree registration and index are private. It materializes only declared, regular, byte-identical UTF-8 files from that revision (up to 256 KiB per file). No project checkout hooks, smudge checkout, test commands, package installs or worker commits. Unsupported repositories, encodings, paths or permissions require direct work.
 
-The host prepares the workspace; the model reads original files through the same Pi permission checks as read-only workers. Existing files must be read before editing. The only edit operation replaces one unique exact match in a declared output or creates a new file. Edits are not visible through subsequent base-file reads. The worker cannot delete, rename, change permissions or stage user files. The host checks the resulting paths and bytes, generates a diff of at most 16,000 bytes and proves it reproduces the intended bytes in a private index. Temporary trees are removed in `finally`. On startup with patch permission and before new work, recover only marked dead-process directories in private storage. Do not prune worktrees in the user's repository.
+The host prepares the workspace; the model reads original files through the same Pi permission checks as read-only workers. Existing files must be read before editing. The only edit operation replaces one unique exact match in a declared output or creates a new file. Edits are not visible through subsequent base-file reads. The worker cannot delete, rename, change permissions or stage user files. The host checks the resulting paths and bytes, generates a diff of at most 16,000 bytes and proves it reproduces the intended bytes in a private index. Temporary trees are removed in `finally`. Before new implementation work, recover only marked dead-process directories in private storage. Do not prune worktrees in the user's repository.
 
 `worker-candidates.ts` stores candidates in memory only. Inspect the complete diff before accepting its opaque handle. Before inspection and application revalidate the assignment, base, declared inputs, integrated siblings and status; run `git apply --check` before unstaged application and verify applied bytes. Never reset, stash or roll back user edits. Rejected, stale and conflicting candidates cannot mark work done. Verify actual behaviour in the integrated checkout with parent tools and record the outcome in the normal task completion note. These notes are self-reported, not machine verification receipts. On failure keep the task open, checkpoint and resolve directly. A handoff loses unused handles, not applied work.
 

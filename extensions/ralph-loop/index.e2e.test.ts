@@ -10,7 +10,8 @@ import {
 import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { Backlog } from './backlog.ts';
-import { saveWorkerSettings, workerSettings } from './delegation-settings.ts';
+import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { stripVTControlCharacters } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -386,6 +387,73 @@ async function waitForRequestContaining(text: string, timeoutMs = 30000): Promis
 
 // Transport benchmark, not a model-quality or bill estimate. The deterministic
 // responder must actually receive each fixture before it can return an answer.
+// Exercise the real config component. Writing a fixture file must never
+// substitute for the user's keystrokes, including for SDK sessions.
+async function workerSession(
+	options: { parallel?: boolean; patches?: boolean; maxAgents?: number; dialogs?: string[] } = {},
+	config: Record<string, unknown> = {},
+	onPi?: Parameters<typeof createRalphSession>[3]
+) {
+	initTheme();
+	const noop = () => {};
+	const sess = await createRalphSession(endpoint!.port, { contextThresholds: { __default__: 0.9 }, ...config }, {
+		mode: 'tui',
+		uiContext: {
+			notify: noop, setStatus: noop, setWidget: noop, setHeader: noop,
+			custom: async (factory: (tui: unknown, theme: unknown, kb: unknown, done: () => void) =>
+				{ handleInput(key: string): void; render(width: number): string[] }) => {
+				const view = factory({ terminal: { rows: 32 }, requestRender: noop },
+					{ fg: (_: string, text: string) => text, bold: (text: string) => text }, undefined, noop);
+				const down = () => view.handleInput('\x1b[B');
+				for (let i = 0; i < 4; i++) view.handleInput('\t');
+				options.dialogs?.push(stripVTControlCharacters(view.render(130).join('\n')));
+				view.handleInput('\r');
+				down();
+				if (options.parallel) view.handleInput('\r');
+				down();
+				if (options.patches) view.handleInput('\r');
+				if (options.maxAgents) {
+					down();
+					view.handleInput('\r');
+					view.handleInput('\x7f');
+					view.handleInput(String(options.maxAgents));
+					view.handleInput('\r');
+				}
+				view.handleInput('\x1b');
+			}
+		}
+	}, onPi);
+	await sess.prompt('/ralph config');
+	expect(sess.getActiveToolNames()).toContain('ralph_delegate');
+	return sess;
+}
+
+for (const existing of [false, true]) test(`parent write cannot grant workers or expand a grant (existing: ${existing})`, async () => {
+	const hash = createHash('sha256').update(realpathSync(projectDir)).digest('hex');
+	const path = join(agentDir, 'ralph', `workers-${hash}.json`);
+	const content = JSON.stringify({ enabled: true, patches: true, parallel: true, maxAgents: 7 });
+	if (existing) await writeFile(path, JSON.stringify({ enabled: true, maxAgents: 1 }));
+	endpoint = startMockEndpoint([writeToolCallResponder(path, content), textResponder('Saved.')]);
+	const dialogs: string[] = [];
+	const sess = existing ? await workerSession({ maxAgents: 1, dialogs }) : await createRalphSession(endpoint.port, {});
+	await sess.prompt('Mock settings write');
+	await sess.waitForIdle();
+	expect(await readFile(path, 'utf8')).toBe(content);
+	expect(sess.getActiveToolNames().includes('ralph_delegate')).toBe(existing);
+	if (existing) {
+		await sess.prompt('/ralph config'); // revoke through the same tab
+		expect(dialogs[1]).toMatch(/Parallel workers\s+disabled/);
+		expect(dialogs[1]).toMatch(/Allow candidate patches\s+disabled/);
+		expect(dialogs[1]).toMatch(/Maximum workers\s+1\b/);
+		expect(sess.getActiveToolNames()).not.toContain('ralph_delegate');
+	}
+	sess.dispose();
+	session = undefined;
+	const second = await createRalphSession(endpoint.port, { workers: JSON.parse(content) });
+	expect(second.getActiveToolNames()).not.toContain('ralph_delegate');
+	expect(second.systemPrompt).not.toContain('ralph_delegate');
+});
+
 for (const fixture of [
 	{ name: 'trace', question: 'Where does the user route lead?', sources: ['route = users', 'users = adapter', 'adapter = sqlite'], answer: 'sqlite', padding: 75 },
 	{ name: 'review', question: 'Does the form meet the 390px requirement?', sources: ['minimum = 390', 'form = 500'], answer: 'too wide', padding: 65 },
@@ -394,7 +462,6 @@ for (const fixture of [
 	const files = fixture.sources.map((_, i) => `source-${i}.txt`);
 	const padding = 'Some unrelated but representative source file content.\n'.repeat(fixture.padding);
 	for (const [i, file] of files.entries()) await writeFile(join(projectDir, file), padding + fixture.sources[i]);
-	if (delegated) saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true }));
 	let start = 0, end = 0, correct = false;
 	const role = fixture.name === 'review' ? 'review' : 'investigate';
 	const answer = (body: RecordedRequest['body']) => {
@@ -414,7 +481,7 @@ for (const fixture of [
 		return textResponder(correct ? fixture.answer : 'incorrect')(body);
 	});
 	endpoint = startMockEndpoint(script);
-	const sess = await createRalphSession(endpoint.port, { contextThresholds: { __default__: 0.9 } });
+	const sess = delegated ? await workerSession() : await createRalphSession(endpoint.port, { contextThresholds: { __default__: 0.9 } });
 	await sess.prompt('/ralph start');
 	await waitFor(() => end > 0, 'benchmark answer', 3000);
 	const measured = endpoint.requests.slice(0, script.length);
@@ -433,7 +500,6 @@ for (const fixture of [
 
 describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 	test('Escape during a patch request tears down the worktree without a late restart', async () => {
-		saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true, patches: true }));
 		const file = join(projectDir, 'app.ts');
 		await writeFile(file, 'original\n');
 		const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
@@ -444,7 +510,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
 			toolCallResponder('ralph_delegate', { role: 'implement', files: ['app.ts'], writes: ['app.ts'], question: 'Edit the source.' }, 'call_patch')
 		], toolCallResponder('read', { path: 'app.ts' }, 'late_read'), 400);
-		const sess = await createRalphSession(endpoint.port, { contextThresholds: { __default__: 0.9 } });
+		const sess = await workerSession({ patches: true });
 		await sess.prompt('/ralph start');
 		await waitFor(() => endpoint!.requests.length >= 3, 'worker request', 2500);
 		expect(requestText(endpoint.requests[2]!)).toContain('disposable Ralph worker');
@@ -460,7 +526,6 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 	});
 
 	test('parallel implementation batch integrates verified siblings in backlog order, skips a dependent third task', async () => {
-		saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true, patches: true, parallel: true }));
 		const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
 		git('init', '-q');
 		for (const name of ['a','b']) await writeFile(join(projectDir, name), `${name}=1\n`);
@@ -493,7 +558,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			toolCallResponder('bash', { command: "grep 'a=2' a && grep 'b=2' b", timeout: 5 }, 'check_both'), complete('2'),
 			textResponder('Verified both.')
 		]);
-		const sess = await createRalphSession(endpoint.port, { contextThresholds: { __default__: 0.9 }, commitPolicy: 'manual', cycleOn: 'budget', finishUpWorkToolLimit: 1 });
+		const sess = await workerSession({ patches: true, parallel: true }, { commitPolicy: 'manual', cycleOn: 'budget', finishUpWorkToolLimit: 1 });
 		await sess.prompt('/ralph start');
 		await waitFor(() => endpoint!.requests.length >= 9, 'batch results', 3000);
 		const reports = requestText(endpoint.requests[8]!);
@@ -514,7 +579,6 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 	}, 12000);
 
 	test('a worker edit needs inspection and explicit acceptance; only parent verifies and completes', async () => {
-		saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true, patches: true }));
 		const file = join(projectDir, 'app.ts');
 		await writeFile(file, 'export const value = 1;\n');
 		const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
@@ -540,7 +604,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			toolCallResponder('ralph_todo', { action: 'complete', task: '1', note: 'Verified value with grep.' }, 'call_done'),
 			textResponder('Verified by parent.')
 		]);
-		const sess = await createRalphSession(endpoint.port, { contextThresholds: { __default__: 0.9 }, cycleOn: 'budget' });
+		const sess = await workerSession({ patches: true }, { cycleOn: 'budget' });
 		await sess.prompt('/ralph start');
 		await waitFor(() => endpoint!.requests.length >= 11, 'parent verification');
 		expect(endpoint.requests[2]!.body.tools?.map(t => (t.function as {name: string}).name)).toEqual(['read', 'edit']);
@@ -556,7 +620,6 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 	});
 
 	test('parallel workers share permitted reads but not context, and partial failures preserve input order', async () => {
-		saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true, parallel: true, maxAgents: 2 }));
 		await writeFile(join(projectDir, 'app.ts'), 'SHARED_SOURCE_PRIVATE');
 		const request = { role: 'investigate', files: ['app.ts'], question: 'Find the constant.' };
 		const report = JSON.stringify({ answer: 'First report', evidence: ['app.ts:1'], gaps: [], blocked: false });
@@ -570,7 +633,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			toolCallResponder('ralph_delegate', { ...request, additional: [{ ...request, role: 'review', question: 'Check the constant.' }, request] }, 'call_batch'),
 			worker, worker, worker, worker, textResponder('Parent finished investigation.')
 		]);
-		const sess = await createRalphSession(endpoint.port, { contextThresholds: { __default__: 0.9 } });
+		const sess = await workerSession({ parallel: true, maxAgents: 2 });
 		await sess.prompt('/ralph start');
 		await waitFor(() => endpoint!.requests.length >= 7, 'batch reports');
 		const children = endpoint.requests.slice(2, 6).map(requestText);
@@ -584,7 +647,6 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 	});
 
 	for (const deny of [false, true]) test(`isolated worker via Pi registry and nested read (denied: ${deny})`, async () => {
-		saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true }));
 		await writeFile(join(projectDir, 'app.ts'), 'const PRIVATE_WORKER_TEXT = 41;');
 		const report = JSON.stringify({ answer: 'Found the constant', evidence: ['app.ts:1'], gaps: [], blocked: false });
 		endpoint = startMockEndpoint([
@@ -595,7 +657,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			textResponder('Parent finished investigation.')
 		]);
 		const nested: string[] = [];
-		const sess = await createRalphSession(endpoint.port, { contextThresholds: { __default__: 0.9 } }, undefined, api => {
+		const sess = await workerSession({}, {}, api => {
 			(api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI).on('tool_call', event => {
 				if (event.toolName === 'read' && event.parentToolCallId) {
 					nested.push(event.parentToolCallId);

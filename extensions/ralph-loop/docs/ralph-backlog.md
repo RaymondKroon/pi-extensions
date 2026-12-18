@@ -376,7 +376,7 @@ suspends the automatic context-budget intercept).
 
 ## Delegation (`ralph_delegate`, opt-in)
 
-**Setup:** In `/ralph config`, Tab to **Workers**. Enable **Delegate work** for this directory only. This permits extra calls to the selected models and sends them the assignment, goal/task constraints and requested file content. Choose directories and models you trust. **Parallel workers** and **Allow candidate patches** are separate opt-ins. All three switches default off. These controls ignore the configuration's “Save to” scope: the user grant is outside the checkout and never imported from a project or a session.
+**Setup:** In `/ralph config`, Tab to **Workers**. Enable **Delegate work** for this Pi session only. This permits extra calls to the selected models and sends them the assignment, goal/task constraints and requested file content. Choose directories and models you trust. **Parallel workers** and **Allow candidate patches** are separate opt-ins. All three switches default off. These controls ignore the configuration's “Save to” scope: they live only in memory. Reconfigure after starting, resuming a saved session, reloading extensions or rolling over to another session. Ordinary context cuts and `/ralph pause` do not reset them. No file (including older `workers-*.json` files) grants permission.
 
 | Worker control | Default | Effect |
 | --- | --- | --- |

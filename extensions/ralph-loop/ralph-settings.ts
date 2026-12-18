@@ -43,7 +43,7 @@ export function createRalphSettings(
 			const tabs = groups.map(({ name }, i) => i === tab ? theme.fg('accent', `[${name}]`) : theme.fg('dim', name)).join('  ');
 			const hint = theme.fg('dim', 'Tab: group  ');
 			const nav = visibleWidth(hint + tabs) <= width ? tabs : `[${groups[tab]!.name}]  ${tab + 1}/${groups.length}`;
-			const header = theme.bold('Ralph configuration') + theme.fg('dim', '  ·  Changes save immediately');
+			const header = theme.bold('Ralph configuration') + theme.fg('dim', '  ·  Changes apply immediately');
 			const lines = [header, editing ? '' : hint + nav, '', ...lists[tab]!.render(Math.max(8, width))];
 			return lines.map(line => truncateToWidth(line, width, '…'));
 		},

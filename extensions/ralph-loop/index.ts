@@ -46,9 +46,8 @@ import { contextMeter, createRalphHome, type RalphDashboard, type RalphHome } fr
 import { createRalphSettings } from './ralph-settings.ts';
 import { createWorkerTool, DELEGATE } from './worker-tool.ts';
 import { canDelegate } from './worker-assignment.ts';
-import { reapWorkers } from './worker-patches.ts';
 import type { LaunchCounts } from './delegation.ts';
-import { changeWorkerSetting, isWorkerSetting, loadWorkerSettings, saveWorkerSettings, workerItems, workerSettings } from './delegation-settings.ts';
+import { changeWorkerSetting, isWorkerSetting, workerItems, workerSettings } from './delegation-settings.ts';
 import type { RalphViewTheme } from './view-kit.ts';
 import { RALPH_COMMANDS, RALPH_COMMAND_SUMMARY } from './ralph-commands.ts';
 
@@ -4234,14 +4233,9 @@ export default function (pi: ExtensionAPI) {
 		runAbortedByUser = false;
 		runSignal = undefined;
 		config = defaultConfig();
+		// Even agent-directory files and saved sessions can be model-written.
+		// Only the live config UI can authorize workers in this session.
 		workers = workerSettings();
-		try {
-			workers = loadWorkerSettings(getAgentDir(), ctx.cwd);
-			if (workers.enabled && workers.patches) reapWorkers(getAgentDir(), repoRoot(ctx.cwd) ?? ctx.cwd);
-		} catch (error) {
-			workers = workerSettings();
-			ctx.ui.notify(`Ralph delegation disabled: ${error}`, 'warning');
-		}
 		configFromDefaults = false;
 		let hasSessionConfig = false;
 		// Only the last state entry matters: remember it and normalize once
@@ -5690,15 +5684,14 @@ export default function (pi: ExtensionAPI) {
 					if (isWorkerSetting(id)) {
 						try {
 							const next = changeWorkerSetting(workers, id, value);
-							saveWorkerSettings(getAgentDir(), ctx.cwd, next);
 							if (!next.enabled || (workers.patches && !next.patches)) workerTool.cancel();
 							workers = next;
 							syncToolActivation();
-							ctx.ui.notify('Worker settings saved for this directory.', 'info');
+							ctx.ui.notify('Worker settings updated for this session only.', 'info');
 						} catch (error) {
 							const previous = workerItems(ctx, workers, numericSettingSubmenu).find(item => item.id === id);
 							if (previous) items.find(item => item.id === id)!.currentValue = previous.currentValue;
-							ctx.ui.notify(`Could not save worker settings: ${error}`, 'error');
+							ctx.ui.notify(`Could not change worker settings: ${error}`, 'error');
 						}
 						return;
 					}

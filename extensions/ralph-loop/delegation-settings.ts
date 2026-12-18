@@ -1,7 +1,3 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { join, relative, sep } from 'node:path';
-import { repoRoot } from './verification.ts';
 import { clampThinkingLevel, getSupportedThinkingLevels, type ModelThinkingLevel } from '@earendil-works/pi-ai';
 import { getSelectListTheme, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { SelectList, type SettingItem } from '@earendil-works/pi-tui';
@@ -49,42 +45,6 @@ export function workerSettings(value: unknown = {}): DelegationSettings {
 	return config;
 }
 
-// Permissions are never merged with defaults, project files or restored session entries.
-// Bind them to the exact canonical directory, not every checkout on this machine.
-function settingsPath(agentDir: string, cwd: string, create: boolean) {
-	const root = realpathSync(cwd);
-	const dir = join(realpathSync(agentDir), 'ralph');
-	const file = join(dir, `workers-${createHash('sha256').update(root).digest('hex')}.json`);
-	// No Git subprocess on startup for workspaces without a grant file.
-	if (!create && !lstatSync(file).isFile()) throw Error('Unsafe worker settings file');
-	const rel = relative(repoRoot(root) ?? root, dir);
-	if (rel !== '..' && !rel.startsWith(`..${sep}`)) throw Error('Worker settings must live outside the workspace');
-	if (create) mkdirSync(dir, { recursive: true, mode: 0o700 });
-	if (!lstatSync(dir).isDirectory()) throw Error('Unsafe worker settings directory');
-	return file;
-}
-
-export function loadWorkerSettings(agentDir: string, cwd: string) {
-	try {
-		const file = settingsPath(agentDir, cwd, false);
-		return workerSettings(JSON.parse(readFileSync(file, 'utf8')));
-	} catch (error) {
-		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return workerSettings();
-		throw error;
-	}
-}
-
-export function saveWorkerSettings(agentDir: string, cwd: string, settings: DelegationSettings) {
-	const file = settingsPath(agentDir, cwd, true);
-	const tmp = `${file}.${randomUUID()}.tmp`;
-	try {
-		writeFileSync(tmp, JSON.stringify(workerSettings(settings), null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-		renameSync(tmp, file);
-	} finally {
-		rmSync(tmp, { force: true });
-	}
-}
-
 type ModelContext = Pick<ExtensionContext, 'model' | 'modelRegistry' | 'thinkingLevel' | 'scopedModels'>;
 const modelKey = (m: NonNullable<ModelContext['model']>) => `${m.provider}/${m.id}`;
 function available(ctx: ModelContext) {
@@ -117,7 +77,7 @@ export function changeWorkerSetting(settings: DelegationSettings, id: string, va
 
 type NumberMenu = (label: string, current: string, validate: (v: string) => string | undefined, done: (value?: string) => void) => ReturnType<NonNullable<SettingItem['submenu']>>;
 export function workerItems(ctx: ExtensionContext, settings: DelegationSettings, numeric: NumberMenu): SettingItem[] {
-	const description = 'Worker permission for this directory only, independent of Save to. ';
+	const description = 'This session only; resets on reload or rollover. ';
 	return [
 		...keys(flags).map(key => ({
 			id: prefix + key, label: flags[key], description: description + ({
