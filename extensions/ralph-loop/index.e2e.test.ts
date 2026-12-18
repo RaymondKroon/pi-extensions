@@ -384,6 +384,34 @@ async function waitForRequestContaining(text: string, timeoutMs = 30000): Promis
 // ---------------------------------------------------------------------------
 
 describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
+	test('parallel workers share permitted reads but not context, and partial failures preserve input order', async () => {
+		saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true, parallel: true, maxAgents: 2 }));
+		await writeFile(join(projectDir, 'app.ts'), 'SHARED_SOURCE_PRIVATE');
+		const request = { role: 'investigate', files: ['app.ts'], question: 'Find the constant.' };
+		const report = JSON.stringify({ answer: 'First report', evidence: ['app.ts:1'], gaps: [], blocked: false });
+		const worker: ScriptedResponder = body => {
+			const text = JSON.stringify(body.messages);
+			if (!text.includes('SHARED_SOURCE_PRIVATE')) return toolCallResponder('read', { path: 'app.ts' }, 'call_shared')(body);
+			return textResponder(text.includes('Find the constant.') ? report : 'invalid report')(body);
+		};
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
+			toolCallResponder('ralph_delegate', { ...request, additional: [{ ...request, role: 'review', question: 'Check the constant.' }, request] }, 'call_batch'),
+			worker, worker, worker, worker, textResponder('Parent finished investigation.')
+		]);
+		const sess = await createRalphSession(endpoint.port, { contextThresholds: { __default__: 0.9 } });
+		await sess.prompt('/ralph start');
+		await waitFor(() => endpoint!.requests.length >= 7, 'batch reports');
+		const children = endpoint.requests.slice(2, 6).map(requestText);
+		expect(children.filter(t => t.includes('SHARED_SOURCE_PRIVATE'))).toHaveLength(2);
+		expect(children.filter(t => t.includes('Find the constant.'))).toHaveLength(2);
+		expect(children.filter(t => t.includes('Check the constant.'))).toHaveLength(2);
+		const parent = requestText(endpoint.requests[6]!);
+		expect(parent).toMatch(/First report.*Invalid worker report.*3\. skipped.*capacity/);
+		expect(parent).not.toContain('SHARED_SOURCE_PRIVATE');
+		await sess.prompt('/ralph stop');
+	});
+
 	for (const deny of [false, true]) test(`isolated worker via Pi registry and nested read (denied: ${deny})`, async () => {
 		saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true }));
 		await writeFile(join(projectDir, 'app.ts'), 'const PRIVATE_WORKER_TEXT = 41;');

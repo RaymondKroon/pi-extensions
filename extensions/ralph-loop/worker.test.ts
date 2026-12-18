@@ -98,6 +98,34 @@ test('permission reader refuses old Pi, replacement tools, aliases, sensitive fi
 	} finally { rmSync(cwd, { force: true, recursive: true }); }
 });
 
+test('changing concurrency limits governs starts, never evicts or refunds admitted workers', () => {
+	const pool = new WorkerPool();
+	const settings = workerSettings({ enabled: true, parallel: true, maxAgents: 2 });
+	let counts: LaunchCounts = {};
+	const start = (key = 'task:1') => pool.reserve(settings, key, counts, next => { counts = next; });
+	const a = start(), b = start();
+	expect(pool.active).toBe(2);
+	expect(() => start('task:2')).toThrow('capacity');
+	settings.maxAgents = 1;
+	a.release();
+	expect(b.signal.aborted).toBeFalse();
+	expect(() => start()).toThrow('capacity');
+	settings.maxAgents = 3;
+	settings.parallel = false;
+	expect(() => start()).toThrow('capacity');
+	settings.parallel = true;
+	const c = start();
+	expect(() => start()).toThrow('limit');
+	const d = start('task:2');
+	expect(counts).toEqual({ 'task:1': 3, 'task:2': 1 });
+	pool.cancel();
+	for (const slot of [b, c, d]) {
+		expect(slot.signal.aborted).toBeTrue();
+		slot.release();
+	}
+	expect(pool.active).toBe(0);
+});
+
 test('reserve before dispatch, release on failure, retain task and phase charges across contexts', () => {
 	const pool = new WorkerPool();
 	const settings = workerSettings({ enabled: true, maxDelegationsPerTask: 1 });

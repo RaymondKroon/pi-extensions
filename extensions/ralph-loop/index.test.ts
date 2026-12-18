@@ -582,9 +582,9 @@ async function openLoopSettings(fake: ReturnType<typeof createFakePi>, ui: FakeC
 
 describe('delegation lifecycle', () => {
 	const params = { role: 'investigate', files: ['app.ts'], question: 'Find main' };
-	async function workerLoop() {
+	async function workerLoop(parallel = false) {
 		const { saveWorkerSettings, workerSettings } = await import('./delegation-settings.ts');
-		saveWorkerSettings(agentDir, dir, workerSettings({ enabled: true, maxDelegationsPerTask: 1 }));
+		saveWorkerSettings(agentDir, dir, workerSettings({ enabled: true, parallel, maxDelegationsPerTask: parallel ? 2 : 1 }));
 		const loop = await freshLoop();
 		const { fake, ui } = loop;
 		Object.assign(fake.pi, { getAllTools: () => [{ name: 'read', sourceInfo: { source: 'builtin' } }] });
@@ -602,6 +602,22 @@ describe('delegation lifecycle', () => {
 		const reply = () => resolve({ stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ answer: 'stale answer', evidence: [], gaps: [], blocked: false }) }] });
 		return { ...loop, reply, signal: () => workerSignal };
 	}
+
+	test('concurrent siblings charge before the first reply, cancellation discards even a finished sibling', async () => {
+		const { fake, ui, call, state } = await workerLoop(true);
+		const replies: ((value: unknown) => void)[] = [];
+		Object.assign(ui.ctx.modelRegistry, { streamSimple: () => ({ result: () => new Promise(resolve => replies.push(resolve)) }) });
+		await call({ action: 'next' });
+		const result = call({ ...params, additional: [params, params] }, 'ralph_delegate');
+		expect(replies).toHaveLength(2);
+		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 2 } });
+		replies[0]!({ stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ answer: 'early answer', evidence: [], gaps: [], blocked: false }) }] });
+		await flush();
+		await fake.commands.get('ralph')!.handler('pause', ui.ctx);
+		const output = await result;
+		expect(output).not.toContain('early answer');
+		expect(output).toMatch(/stale[\s\S]*cancelled[\s\S]*3\. skipped.*limit/);
+	});
 
 	test('disabled sessions do not register or prompt for workers', async () => {
 		const { fake } = await freshLoop();
