@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
+import { repoRoot } from './verification.ts';
 import { clampThinkingLevel, getSupportedThinkingLevels, type ModelThinkingLevel } from '@earendil-works/pi-ai';
 import { getSelectListTheme, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { SelectList, type SettingItem } from '@earendil-works/pi-tui';
@@ -53,17 +54,19 @@ export function workerSettings(value: unknown = {}): DelegationSettings {
 function settingsPath(agentDir: string, cwd: string, create: boolean) {
 	const root = realpathSync(cwd);
 	const dir = join(realpathSync(agentDir), 'ralph');
-	const rel = relative(root, dir);
+	const file = join(dir, `workers-${createHash('sha256').update(root).digest('hex')}.json`);
+	// No Git subprocess on startup for workspaces without a grant file.
+	if (!create && !lstatSync(file).isFile()) throw Error('Unsafe worker settings file');
+	const rel = relative(repoRoot(root) ?? root, dir);
 	if (rel !== '..' && !rel.startsWith(`..${sep}`)) throw Error('Worker settings must live outside the workspace');
 	if (create) mkdirSync(dir, { recursive: true, mode: 0o700 });
 	if (!lstatSync(dir).isDirectory()) throw Error('Unsafe worker settings directory');
-	return join(dir, `workers-${createHash('sha256').update(root).digest('hex')}.json`);
+	return file;
 }
 
 export function loadWorkerSettings(agentDir: string, cwd: string) {
 	try {
 		const file = settingsPath(agentDir, cwd, false);
-		if (!lstatSync(file).isFile()) throw Error('Unsafe worker settings file');
 		return workerSettings(JSON.parse(readFileSync(file, 'utf8')));
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === 'ENOENT') return workerSettings();

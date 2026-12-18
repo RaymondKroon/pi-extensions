@@ -46,6 +46,7 @@ import { contextMeter, createRalphHome, type RalphDashboard, type RalphHome } fr
 import { createRalphSettings } from './ralph-settings.ts';
 import { createWorkerTool, DELEGATE } from './worker-tool.ts';
 import { canDelegate } from './worker-assignment.ts';
+import { reapWorkers } from './worker-patches.ts';
 import type { LaunchCounts } from './delegation.ts';
 import { changeWorkerSetting, isWorkerSetting, loadWorkerSettings, saveWorkerSettings, workerItems, workerSettings } from './delegation-settings.ts';
 import type { RalphViewTheme } from './view-kit.ts';
@@ -4236,7 +4237,9 @@ export default function (pi: ExtensionAPI) {
 		workers = workerSettings();
 		try {
 			workers = loadWorkerSettings(getAgentDir(), ctx.cwd);
+			if (workers.enabled && workers.patches) reapWorkers(getAgentDir(), repoRoot(ctx.cwd) ?? ctx.cwd);
 		} catch (error) {
+			workers = workerSettings();
 			ctx.ui.notify(`Ralph delegation disabled: ${error}`, 'warning');
 		}
 		configFromDefaults = false;

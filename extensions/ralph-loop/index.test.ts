@@ -582,10 +582,10 @@ async function openLoopSettings(fake: ReturnType<typeof createFakePi>, ui: FakeC
 
 describe('delegation lifecycle', () => {
 	const params = { role: 'investigate', files: ['app.ts'], question: 'Find main' };
-	async function workerLoop(parallel = false) {
+	async function workerLoop(parallel = false, goal?: string) {
 		const { saveWorkerSettings, workerSettings } = await import('./delegation-settings.ts');
 		saveWorkerSettings(agentDir, dir, workerSettings({ enabled: true, parallel, maxDelegationsPerTask: parallel ? 2 : 1 }));
-		const loop = await freshLoop();
+		const loop = await freshLoop(goal, goal !== undefined);
 		const { fake, ui } = loop;
 		Object.assign(fake.pi, { getAllTools: () => [{ name: 'read', sourceInfo: { source: 'builtin' } }] });
 		let resolve!: (value: unknown) => void;
@@ -645,6 +645,58 @@ describe('delegation lifecycle', () => {
 		expect(answer).not.toContain('stale answer');
 		expect(state()).toMatchObject({ iteration: 1, workerLaunches: { 'task:1': 1 } });
 		await expect(call(params, 'ralph_delegate')).rejects.toThrow('limit');
+	});
+
+	for (const review of [false, true]) test(`taskless goal work is phase-gated, bounded and cannot claim the goal (review: ${review})`, async () => {
+		const goal = '# ralph v2\n\nG "Build a menu" open\n' + (review ? '\nT 1 - "Render menu"\nD 1\n' : '');
+		const { call, reply, state } = await workerLoop(false, goal);
+		const request = { ...params, role: review ? 'review' : 'investigate' };
+		await expect(call({ ...request, role: review ? 'investigate' : 'review' }, 'ralph_delegate')).rejects.toThrow('Select');
+		const run = call(request, 'ralph_delegate');
+		reply();
+		expect(await run).toContain('reported');
+		await expect(call(request, 'ralph_delegate')).rejects.toThrow('limit');
+		expect(state()).toMatchObject({ iteration: 1, workerLaunches: { [review ? 're-evaluation' : 'planning']: 1 } });
+		expect(readBacklog().goal()).toMatchObject({ status: 'open', checkpoint: null });
+	});
+
+	test('worker launches survive rollover, never reset stalls or create an iteration or a checkpoint', async () => {
+		const { call, state, reply, fake, ui } = await workerLoop();
+		await call({ action: 'next' });
+		const before = state() as Record<string, unknown>;
+		const result = call(params, 'ralph_delegate');
+		reply();
+		expect(await result).toContain('reported');
+		expect(state()).toEqual({ ...before, workerLaunches: { 'task:1': 1 } });
+		expect(readBacklog().listTasks()[0]?.checkpoint).toBeNull();
+		await runRollover(fake, ui, '--now');
+		const entry = ui.branchEntries.find(e => (e as { customType?: string }).customType === 'ralph-loop-state');
+		expect(entry).toMatchObject({ data: { iteration: 2, workerLaunches: { 'task:1': 1 } } });
+	});
+
+	test('reload cancels in-flight work, restores its charge and cannot relaunch implicitly', async () => {
+		const { fake, ui, call, signal } = await workerLoop();
+		await call({ action: 'next' });
+		const result = call(params, 'ralph_delegate');
+		ui.branchEntries.push(...fake.entries);
+		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+		expect(signal()?.aborted).toBeTrue();
+		expect(await result).toContain('cancelled');
+		if (lastState(fake)?.paused) await fake.commands.get('ralph')!.handler('resume', ui.ctx);
+		await expect(call(params, 'ralph_delegate')).rejects.toThrow('limit');
+	});
+
+	test('parent abort propagates through the tool signal and does not request another turn', async () => {
+		const { fake, ui, call, signal } = await workerLoop();
+		await call({ action: 'next' });
+		const parent = new AbortController();
+		const tool = fake.tools.get('ralph_delegate') as { execute(...args: unknown[]): Promise<{ content: {text:string}[] }> };
+		const before = fake.userMessages.length;
+		const result = tool.execute('delegation', params, parent.signal, undefined, ui.ctx);
+		parent.abort();
+		expect(signal()?.aborted).toBeTrue();
+		expect((await result).content[0]?.text).toContain('cancelled');
+		expect(fake.userMessages).toHaveLength(before);
 	});
 
 	for (const action of ['pause', 'stop', 'shutdown', 'decision', 'handoff', 'disable']) test(`${action} fences late reports without a worker wakeup`, async () => {

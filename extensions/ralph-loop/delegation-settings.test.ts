@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { loadWorkerSettings, resolveWorkerModel, saveWorkerSettings, workerSettings } from './delegation-settings.ts';
 
@@ -24,6 +25,10 @@ test('permission grants are per canonical workspace, outside project control', (
 		writeFileSync(join(cwd, 'ralph-loop.json'), JSON.stringify(config));
 		expect(loadWorkerSettings(agent, cwd).enabled).toBeFalse();
 		expect(() => saveWorkerSettings(cwd, cwd, config)).toThrow('outside');
+		execFileSync('git', ['init', '-q'], { cwd });
+		const nested = join(cwd, 'nested');
+		mkdirSync(nested);
+		expect(() => saveWorkerSettings(cwd, nested, config)).toThrow('outside');
 		saveWorkerSettings(agent, cwd, config);
 		expect(loadWorkerSettings(agent, other).enabled).toBeFalse();
 		expect(loadWorkerSettings(agent, cwd)).toEqual(config);

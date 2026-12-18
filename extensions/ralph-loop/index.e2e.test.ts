@@ -384,7 +384,81 @@ async function waitForRequestContaining(text: string, timeoutMs = 30000): Promis
 // Tests
 // ---------------------------------------------------------------------------
 
+// Transport benchmark, not a model-quality or bill estimate. The deterministic
+// responder must actually receive each fixture before it can return an answer.
+for (const fixture of [
+	{ name: 'trace', question: 'Where does the user route lead?', sources: ['route = users', 'users = adapter', 'adapter = sqlite'], answer: 'sqlite', padding: 75 },
+	{ name: 'review', question: 'Does the form meet the 390px requirement?', sources: ['minimum = 390', 'form = 500'], answer: 'too wide', padding: 65 },
+	{ name: 'lookup', question: 'What is the limit?', sources: ['limit = 42'], answer: '42', padding: 0 }
+]) for (const delegated of [false, true]) test(`worker transport benchmark ${fixture.name} ${delegated ? 'delegated' : 'direct'}`, async () => {
+	const files = fixture.sources.map((_, i) => `source-${i}.txt`);
+	const padding = 'Some unrelated but representative source file content.\n'.repeat(fixture.padding);
+	for (const [i, file] of files.entries()) await writeFile(join(projectDir, file), padding + fixture.sources[i]);
+	if (delegated) saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true }));
+	let start = 0, end = 0, correct = false;
+	const role = fixture.name === 'review' ? 'review' : 'investigate';
+	const answer = (body: RecordedRequest['body']) => {
+		const messages = JSON.stringify(body.messages);
+		return fixture.sources.every(s => messages.includes(s)) ? fixture.answer : 'missing evidence';
+	};
+	const script: ScriptedResponder[] = [body => {
+		start = performance.now();
+		return toolCallResponder('ralph_todo', { action: 'next' }, 'call_next')(body);
+	}];
+	if (delegated) script.push(toolCallResponder('ralph_delegate', { role, question: fixture.question, files }, 'call_worker'));
+	for (const [i, path] of files.entries()) script.push(toolCallResponder('read', { path }, `call_read_${i}`));
+	if (delegated) script.push(body => textResponder(JSON.stringify({ answer: answer(body), evidence: files, gaps: [], blocked: false }))(body));
+	script.push(body => {
+		end = performance.now();
+		correct = delegated ? JSON.stringify(body.messages?.at(-1)).includes(fixture.answer) : answer(body) === fixture.answer;
+		return textResponder(correct ? fixture.answer : 'incorrect')(body);
+	});
+	endpoint = startMockEndpoint(script);
+	const sess = await createRalphSession(endpoint.port, { contextThresholds: { __default__: 0.9 } });
+	await sess.prompt('/ralph start');
+	await waitFor(() => end > 0, 'benchmark answer', 3000);
+	const measured = endpoint.requests.slice(0, script.length);
+	const growth = Buffer.byteLength(requestText(measured.at(-1)!)) - Buffer.byteLength(requestText(measured[0]!));
+	const bytes = measured.reduce((n, r) => n + Buffer.byteLength(JSON.stringify(r.body)), 0);
+	expect(correct).toBeTrue();
+	expect(measured.some(r => requestText(r).includes('fresh iteration of the Ralph loop'))).toBeFalse();
+	if (delegated) {
+		expect(requestText(measured.at(-1)!)).toContain(`${110 * (files.length + 1)} tokens`);
+		expect(requestText(measured.at(-1)!)).not.toContain('Some unrelated');
+	}
+	if (process.env.RALPH_BENCH) console.log({ fixture: fixture.name, delegated, growth, bytes, requests: measured.length,
+		syntheticTokens: measured.length * 110, ms: Math.round(end - start), correct });
+	await sess.prompt('/ralph stop');
+});
+
 describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
+	test('Escape during a patch request tears down the worktree without a late restart', async () => {
+		saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true, patches: true }));
+		const file = join(projectDir, 'app.ts');
+		await writeFile(file, 'original\n');
+		const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
+		git('init', '-q'); git('add', 'app.ts');
+		git('-c', 'user.name=Tester', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base');
+		await writeFile(join(projectDir, '.git', 'info', 'exclude'), '.pi/\n');
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
+			toolCallResponder('ralph_delegate', { role: 'implement', files: ['app.ts'], writes: ['app.ts'], question: 'Edit the source.' }, 'call_patch')
+		], toolCallResponder('read', { path: 'app.ts' }, 'late_read'), 400);
+		const sess = await createRalphSession(endpoint.port, { contextThresholds: { __default__: 0.9 } });
+		await sess.prompt('/ralph start');
+		await waitFor(() => endpoint!.requests.length >= 3, 'worker request', 2500);
+		expect(requestText(endpoint.requests[2]!)).toContain('disposable Ralph worker');
+		const trees = join(agentDir, 'ralph', 'worktrees');
+		expect(await readdir(trees)).toHaveLength(1);
+		await sess.abort();
+		await sess.waitForIdle();
+		await new Promise(resolve => setTimeout(resolve, 500));
+		expect(endpoint.requests).toHaveLength(3);
+		expect(await readdir(trees)).toEqual([]);
+		expect(await readFile(file, 'utf8')).toBe('original\n');
+		expect(git('status', '--porcelain')).toBe('');
+	});
+
 	test('parallel implementation batch integrates verified siblings in backlog order, skips a dependent third task', async () => {
 		saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true, patches: true, parallel: true }));
 		const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
