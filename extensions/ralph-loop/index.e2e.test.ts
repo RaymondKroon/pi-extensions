@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import {
 	createAgentSession,
+	createCodemodeExtension,
 	DefaultResourceLoader,
 	initTheme,
 	ModelRuntime,
@@ -270,7 +271,8 @@ async function createRalphSession(
 	config: Record<string, unknown>,
 	bindings?: Record<string, unknown>,
 	onPi?: (pi: { events: { emit: (channel: string, data: unknown) => void } }) => void,
-	flags?: { goal?: string; context?: string; cycle?: string }
+	flags?: { goal?: string; context?: string; cycle?: string },
+	codemode?: 'on' | 'only'
 ) {
 	await writeFile(join(projectDir, '.pi', 'ralph-loop.json'), `${JSON.stringify(config, null, '\t')}\n`);
 
@@ -279,6 +281,7 @@ async function createRalphSession(
 		agentDir,
 		additionalExtensionPaths: [RALPH_EXTENSION],
 		extensionFactories: [
+			...(codemode ? [createCodemodeExtension({ mode: codemode })] : []),
 			(pi) => {
 			onPi?.(pi as { events: { emit: (channel: string, data: unknown) => void } });
 				pi.registerProvider('ralph-mock', {
@@ -390,7 +393,7 @@ async function waitForRequestContaining(text: string, timeoutMs = 30000): Promis
 // Exercise the real config component. Writing a fixture file must never
 // substitute for the user's keystrokes, including for SDK sessions.
 async function workerSession(
-	options: { parallel?: boolean; patches?: boolean; maxAgents?: number; dialogs?: string[] } = {},
+	options: { parallel?: boolean; patches?: boolean; maxAgents?: number; dialogs?: string[]; codemode?: 'on' | 'only' } = {},
 	config: Record<string, unknown> = {},
 	onPi?: Parameters<typeof createRalphSession>[3]
 ) {
@@ -422,7 +425,7 @@ async function workerSession(
 				view.handleInput('\x1b');
 			}
 		}
-	}, onPi);
+	}, onPi, undefined, options.codemode);
 	await sess.prompt('/ralph config');
 	expect(sess.getActiveToolNames()).toContain('ralph_delegate');
 	return sess;
@@ -765,6 +768,57 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			const last = requestText(endpoint.requests[script.length - 1]!);
 			if (kind !== 'control') expect(last).toContain(kind === 'denied' ? 'access denied' : 'reported');
 			if (kind === 'parent work') {
+				await waitFor(() => endpoint!.requests.length > script.length, 'parent cycle', 2000);
+				expect(lastUserText(endpoint.requests[script.length]!.body)).toContain('Finish up now');
+			} else {
+				expect(endpoint.requests).toHaveLength(script.length);
+			}
+		});
+	}
+
+	for (const kind of ['blocked', 'control only', 'mixed', 'computation', 'script error', 'direct', 'disabled']) {
+		test(`Pi codemode cannot orchestrate workers or earn a worker-only continuation: ${kind}`, async () => {
+			await writeFile(join(agentDir, 'ralph', 'e2e-session.ralph'), RALPH_GOAL_ONLY + '\nT 1 - "Check the form"\n');
+			await writeFile(join(projectDir, 'form.ts'), 'const width = 320;');
+			const assignment = { role: 'investigate', question: 'Find width', files: ['form.ts'] };
+			const script = [toolCallResponder('ralph_todo', { action: 'next' }, 'next')];
+			if (kind === 'direct') {
+				script.push(toolCallResponder('ralph_delegate', assignment, 'worker'),
+					toolCallResponder('read', { path: 'form.ts' }, 'read'),
+					textResponder(JSON.stringify({ answer: '320', evidence: ['form.ts'], gaps: [], blocked: false })));
+			} else {
+				const prefix = kind === 'mixed' ? 'text(await tools.read({path: "form.ts"}));'
+					: kind === 'control only' ? 'text(await tools.ralph_todo({action: "next"}));' : '';
+				const code = kind === 'computation' ? 'return 16 * 20;'
+					: kind === 'script error' ? 'throw Error("parent error");'
+					: `${prefix}return await tools.ralph_delegate(${JSON.stringify(assignment)});`;
+				script.push(toolCallResponder('codemode', { code }, 'wrapper'));
+			}
+			script.push(textResponder('Stopped here.'));
+			endpoint = startMockEndpoint(script, textResponder('No progress.'));
+			const config = { cycleOn: 'task', contextThresholds: { __default__: 0.9 } };
+			const sess = kind === 'disabled'
+				? await createRalphSession(endpoint.port, config, undefined, undefined, undefined, 'on')
+				: await workerSession({ codemode: kind === 'direct' ? 'only' : 'on' }, config);
+			sess.setActiveToolsByName([...sess.getActiveToolNames(), 'codemode']);
+			await sess.prompt('/ralph start --goal');
+			await waitFor(() => endpoint!.requests.length >= script.length, 'codemode result', 3500);
+			await sess.waitForIdle();
+			const last = JSON.stringify(endpoint.requests[script.length - 1]!.body.messages?.at(-1));
+			const declared = endpoint.requests[0]!.body.tools?.map(t => (t.function as { name: string }).name);
+			expect(declared?.includes('ralph_delegate')).toBe(kind !== 'disabled');
+			expect(sess.getCallableToolNames()).not.toContain('ralph_delegate');
+			expect(endpoint.requests.filter(req => requestText(req).includes('disposable Ralph worker'))).toHaveLength(kind === 'direct' ? 2 : 0);
+			if (kind === 'direct') expect(last).toContain('reported');
+			else if (kind === 'computation') expect(last).toContain('320');
+			else if (kind === 'script error') expect(last).toContain('parent error');
+			else {
+				expect(last).toContain('Script failed');
+				expect(last).toContain('tools.ralph_delegate does not exist');
+				if (kind === 'control only') expect(last).toContain('Check the form');
+			}
+			if (kind === 'mixed' || kind === 'computation' || kind === 'script error' || kind === 'disabled') {
+				if (kind === 'mixed') expect(last).toContain('const width = 320;');
 				await waitFor(() => endpoint!.requests.length > script.length, 'parent cycle', 2000);
 				expect(lastUserText(endpoint.requests[script.length]!.body)).toContain('Finish up now');
 			} else {

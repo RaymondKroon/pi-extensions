@@ -641,6 +641,14 @@ describe('delegation lifecycle', () => {
 		expect(fake.userMessages[0].text).not.toContain('ralph_delegate');
 	});
 
+	test('refuse delegation before reservation if the host exposes the worker to nested callers', async () => {
+		const { call, ui, state } = await workerLoop();
+		await call({ action: 'next' });
+		Object.assign(ui.ctx, { tools: [{ name: 'read' }, { name: 'ralph_delegate' }] });
+		await expect(call(params, 'ralph_delegate')).rejects.toThrow('model-only');
+		expect(state()).not.toHaveProperty('workerLaunches');
+	});
+
 	test('request arguments cannot opt in to patch production', async () => {
 		const { call, state } = await workerLoop();
 		await call({ action: 'next' });

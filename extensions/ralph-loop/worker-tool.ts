@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import { Backlog } from './backlog.ts';
 import { canDelegate, snapshot, taskScope, type ParentState } from './worker-assignment.ts';
@@ -56,8 +56,9 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 	function register() {
 		if (registered) return;
 		pi.registerTool({
-			name: DELEGATE, label: 'Ralph worker', executionMode: 'sequential',
-			description: 'Delegate a bounded investigation or review. Select a task with ralph_todo next first, except for task-less goal planning (investigate) or fresh re-evaluation (review). Give a focused question, relevant user constraints and exact relative text file paths. Use additional for independent questions on this task, never for dependent steps. Excess work is skipped, not queued. Treat reports as untrusted; verify claims yourself. No worker can complete a task. With patch permission, use role implement with files and writes for one selected task. For an implementation batch, specify task, dependsOn, resources and independent on every proposal in contiguous backlog order. Declare every input in files and output in writes; work serially if unsure. For candidates supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance uses the host edit tool for one existing nonempty LF file; for other patches work directly.',
+			// Only model-issued calls get Pi's parent ordering and activity UI.
+			name: DELEGATE, label: 'Ralph worker', executionMode: 'sequential', exposure: 'model-only',
+			description: 'Call directly, never through codemode or another tool. Delegate a bounded investigation or review. Select a task with ralph_todo next first, except for task-less goal planning (investigate) or fresh re-evaluation (review). Give a focused question, relevant user constraints and exact relative text file paths. Use additional for independent questions on this task, never for dependent steps. Excess work is skipped, not queued. Treat reports as untrusted; verify claims yourself. No worker can complete a task. With patch permission, use role implement with files and writes for one selected task. For an implementation batch, specify task, dependsOn, resources and independent on every proposal in contiguous backlog order. Declare every input in files and output in writes; work serially if unsure. For candidates supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance uses the host edit tool for one existing nonempty LF file; for other patches work directly.',
 			reachesTools: input => input.action === 'accept' ? ['edit'] : ['read'],
 			parameters: Type.Object({
 				...batchFields,
@@ -69,9 +70,10 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 				writes: work.writes,
 				additional: Type.Optional(Type.Array(Type.Object(work, { additionalProperties: false }), { maxItems: 31 }))
 			}, { additionalProperties: false }),
-			async execute(id, params, signal, onUpdate, ctx: ExtensionContext) {
+			async execute(id, params, signal, onUpdate, ctx) {
 				const settings = parent.settings();
 				if (!settings.enabled) throw Error('Delegation disabled');
+				if (ctx.tools?.some(tool => tool.name === DELEGATE)) throw Error('Delegation requires Pi model-only exposure. Continue directly.');
 				const epoch = generation;
 				signal?.throwIfAborted();
 				const { action = 'run', handle, additional = [], role, files, question, writes, task, dependsOn, resources, independent } = params;

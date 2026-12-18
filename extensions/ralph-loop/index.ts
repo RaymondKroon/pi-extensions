@@ -2184,11 +2184,10 @@ export default function (pi: ExtensionAPI) {
 	// model), not a never-completing task, so the iteration-ended cycle must
 	// not fire for it (session 01a0c340: 20+ empty iterations cycled forever).
 	let runSawWorkToolCall = false;
-	// Count of non-ralph tool calls in the current run (runSawWorkToolCall is
-	// its boolean shadow): the loop-escape settle fallback compares it against
-	// the count at detection time to tell a disputed detection (the model kept
-	// doing work after the intercept) from an ignored one (it only talked back
-	// or kept thinking).
+	// Count actual non-ralph calls, including failed script attempts, for
+	// the recording watchdog and loop escape. The settle fallback compares
+	// it with the count at detection time to tell a disputed detection
+	// (continued work) from an ignored one (only talk or thinking).
 	let runWorkToolCallCount = 0;
 	// Human input can make a model answer and stop instead of resuming work
 	// (session 01a1cb75). Give that stop one same-context continuation, not an
@@ -4611,7 +4610,16 @@ export default function (pi: ExtensionAPI) {
 		if (workerTool.ownsCall((event as { parentToolCallId?: string }).parentToolCallId)) return;
 		const toolName = (event as { toolName?: string }).toolName;
 		if (toolName && toolName !== DELEGATE && !RALPH_TOOL_NAMES.includes(toolName)) {
-			runSawWorkToolCall = true;
+			// A model-only tool isn't in the codemode sandbox. A failed
+			// lookup has no nested tool event, just a script diagnostic. Don't
+			// reward it with a continuation. Real parent calls count in their
+			// own right; the script still consumes the watchdog allowance.
+			const failedWorkerLookup = workers.enabled && toolName === 'codemode' && event.isError &&
+				!event.result?.usage && Array.isArray(event.result?.details?.calls) &&
+				event.result.details.calls.every((call: { name: string }) => RALPH_TOOL_NAMES.includes(call.name)) &&
+				Array.isArray(event.result.content) && event.result.content.some((part: { text?: string }) =>
+					part.text?.includes(`TypeError: tools.${DELEGATE} does not exist.`));
+			if (!failedWorkerLookup) runSawWorkToolCall = true;
 			runWorkToolCallCount++;
 			// Finish-up watchdog: the model must stop working once the
 			// recording prompt is delivered. Work calls within the allowance

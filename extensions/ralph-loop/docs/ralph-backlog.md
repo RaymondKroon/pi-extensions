@@ -387,7 +387,7 @@ suspends the automatic context-budget intercept).
 
 Lowering the cap limits future starts. Turning delegation off cancels workers and expires pending patches. Turning patch permission off also cancels the current batch. Model changes affect new launches only. Usage and cost estimates are informational, **not** spending limits. A `?` or `cost unknown` means missing or ambiguous provider data.
 
-Use Pi with nested tool permission checks (tested with 1.10.0) and its built-in `read` active. Older Pi versions or replacement readers can run the normal loop but cannot delegate safely. If unavailable, over the limit or unsure of independence, work directly. Never change permissions, stash, reset or commit user work to enable delegation.
+Use Pi with model-only tool exposure, nested permission checks (tested with 1.10.0) and its built-in `read` active. Call `ralph_delegate` directly, even in codemode-only sessions. Scripts and other tools cannot call it. Use `additional` for parallel work, not a wrapper. Older Pi versions or replacement readers can run the normal loop but cannot delegate safely. If unavailable, over the limit or unsure of independence, work directly. Never change permissions, stash, reset or commit user work to enable delegation.
 
 ### Investigate or review
 
