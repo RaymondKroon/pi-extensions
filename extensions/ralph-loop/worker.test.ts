@@ -1,11 +1,11 @@
 import { expect, test } from 'bun:test';
-import { linkSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, watch, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Context } from '@earendil-works/pi-ai';
 import { WorkerPool, type LaunchCounts } from './delegation.ts';
 import { workerSettings } from './delegation-settings.ts';
-import { permissionReader, workspacePath } from './worker-read.ts';
+import { permissionEdit, permissionReader, workspacePath } from './worker-read.ts';
 import { assignmentText, runWorker, type Assignment, type Selection } from './worker-runner.ts';
 
 const assignment: Assignment = { role: 'investigate', files: ['app.ts'], question: 'Where is main?', constraints: 'Read only.' };
@@ -96,6 +96,37 @@ test('permission reader refuses old Pi, replacement tools, aliases, sensitive fi
 		linkSync(file, join(cwd, 'second'));
 		await expect(read('second', 1, signal)).rejects.toThrow('Unsafe');
 		expect(reads).toBe(3);
+	} finally { rmSync(cwd, { force: true, recursive: true }); }
+});
+
+for (const conflict of [false, true]) test(`Pi edit distinguishes transient truncation from an intervening edit: ${conflict}`, async () => {
+	const cwd = mkdtempSync(join(tmpdir(), 'worker-edit-'));
+	try {
+		const file = join(cwd, 'app.ts');
+		const change = { path: 'app.ts', before: 'original', after: 'proposed' };
+		writeFileSync(file, change.before);
+		const pi = { getAllTools: () => [{ name: 'edit', sourceInfo: { source: 'builtin' } }] };
+		const ctx = {
+			cwd, tools: [{ name: 'edit' }],
+			executeTool: async (_name: string, _args: unknown, { signal }: { signal: AbortSignal }) => {
+				// Deliver the filesystem notification before writing the final
+				// bytes, as Node can do between open('w') and write().
+				await new Promise<void>(resolve => {
+					const observer = watch(file, () => {
+						observer.close();
+						setImmediate(resolve);
+					});
+					writeFileSync(file, conflict ? 'original plus user changes' : '');
+				});
+				if (signal.aborted) return { isError: true };
+				writeFileSync(file, change.after);
+				return { isError: false };
+			}
+		};
+		const operation = permissionEdit(pi as never, ctx as never, cwd, change, signal);
+		if (conflict) await expect(operation).rejects.toThrow('Host edit denied');
+		else await operation;
+		expect(readFileSync(file, 'utf8')).toBe(conflict ? 'original plus user changes' : change.after);
 	} finally { rmSync(cwd, { force: true, recursive: true }); }
 });
 

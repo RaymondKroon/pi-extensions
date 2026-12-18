@@ -66,6 +66,12 @@ Only budget cycling and non-task commit policies permit parallel implementation.
 
 Stopping, pausing, a pending decision, a handoff, shutdown, reload, disabling delegation or revoking patch permission invalidate the batch generation, cancel active workers and clear pending candidates. Escape propagates through the tool signal. Late replies cannot wake the loop. Use the ordinary parent checkpoint to preserve verified findings, not raw reports. The parent remains responsible for decision/DND policy and verification. Worker cancellation does not grant permission to continue an interrupted parent turn.
 
+## Verification results
+
+- `bun test .`: 705 passed across 13 files, including mock-provider Pi sessions, permissions, cancellation, deadline and temporary Git tests. TypeScript 5.9.3 `--strict --skipLibCheck --noEmit --allowImportingTsExtensions --moduleResolution bundler --module esnext --target es2023 index.ts` passed. The optional additional `--noUncheckedIndexedAccess` flag still reports the same 42 existing diagnostics in `backlog.ts` and `index.ts` as before the review fixes.
+- In a temporary Git repository with 16 implementation workers, 15 shared inputs and a one-second timeout, all 16 mock requests began 631–674 ms after reservation. Separate fake-clock tests forced expiry during setup, model calls, candidate construction and delivery.
+- On Node 24.18.0, Pi 1.10's built-in editor completed 50/50 temporary-file edits through the permission adapter, including its truncate/write sequence. In a separate 50 runs with a user addition injected before the edit, all were blocked and the additions survived. This is not a guarantee of atomicity against concurrent filesystem writers.
+
 ## Reproducible transport benchmark
 
 Run `RALPH_BENCH=1 bun test index.e2e.test.ts -t 'worker transport benchmark'`. The local OpenAI-compatible endpoint drives a real Pi session, scripting the same fixture reads directly or through one worker. It returns an expected answer only after seeing every required source fragment. All six cases delivered the expected answer with zero context cuts. The following is one local run, not a latency or quality prediction.

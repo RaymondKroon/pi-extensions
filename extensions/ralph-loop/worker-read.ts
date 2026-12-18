@@ -28,6 +28,7 @@ export async function permissionEdit(pi: ExtensionAPI, ctx: ExtensionContext, cw
 	if (!change.before || realpathSync(ctx.cwd) !== cwd) throw Error('Unsafe edit target');
 	const editor = builtin(pi, ctx, 'edit');
 	const { absolute, stamp } = localTextFile(cwd, workspacePath(change.path));
+	if (!readFileSync(absolute).equals(Buffer.from(change.before))) throw Error('Candidate input changed');
 	// A later permission handler may hold the call open for arbitrarily
 	// long. Cancel on intervening writes, even if the old text still occurs
 	// as a substring. This is a guard, not a filesystem lock.
@@ -35,8 +36,13 @@ export async function permissionEdit(pi: ExtensionAPI, ctx: ExtensionContext, cw
 	const cancel = () => conflict.abort();
 	const watcher = watch(absolute, event => {
 		try {
-			if (event === 'rename' || (localTextFile(cwd, change.path).stamp !== stamp &&
-				!readFileSync(absolute).equals(Buffer.from(change.after)))) cancel();
+			if (event === 'rename') return cancel();
+			if (localTextFile(cwd, change.path).stamp === stamp) return;
+			// Node may notify between Pi opening with 'w' and writing.
+			// An empty file can't match our nonempty original; the host edit
+			// and subsequent exact byte check still have to succeed.
+			const content = readFileSync(absolute);
+			if (content.length && !content.equals(Buffer.from(change.after))) cancel();
 		} catch { cancel(); }
 	});
 	watcher.on('error', cancel);
@@ -45,7 +51,7 @@ export async function permissionEdit(pi: ExtensionAPI, ctx: ExtensionContext, cw
 			path: absolute, edits: [{ oldText: change.before, newText: change.after }]
 		}, { signal: AbortSignal.any([signal, conflict.signal]) });
 		signal.throwIfAborted();
-		if (reply.isError) throw Error('Host edit denied or failed. Inspect checkout, keep the task open and continue directly.');
+		if (reply.isError || conflict.signal.aborted) throw Error('Host edit denied or failed. Inspect checkout, keep the task open and continue directly.');
 	} finally {
 		watcher.close();
 	}
