@@ -115,13 +115,18 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 					}
 				}
 				const hostRead = permissionReader(pi, ctx, id);
+				// Keep the reader's tool_call fence attached for the whole
+				// delegate call: workers issue reads one after another, and
+				// detaching after the first settles would leave every later
+				// nested read unpinned against argument mutation. Only the
+				// call's finally (or a cancellation ending it) detaches it.
 				const read = Object.assign(async (path: string, offset: number, signal: AbortSignal) => {
 					reading.set(id, (reading.get(id) ?? 0) + 1);
 					try { return await hostRead(path, offset, signal); }
 					finally {
 						const remaining = reading.get(id)! - 1;
 						if (remaining) reading.set(id, remaining);
-						else { reading.delete(id); hostRead.close(); }
+						else reading.delete(id);
 					}
 				}, { close: () => hostRead.close() });
 				const jobs = new Map<number, Job>();
