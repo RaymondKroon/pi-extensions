@@ -42,7 +42,9 @@ All models and thinking levels inherit by default. Override with a `provider/mod
 
 `worker-runner.ts` calls `ctx.modelRegistry.streamSimple` with an explicit tool list. No shell, browser, network tools, backlog access, recursive calls or project code execution. `worker-read.ts` requires Pi's nested tool API and an active built-in `read`, rejects replaced readers and runs each read through `ctx.executeTool` under normal parent permission hooks. Pre-1.10 hosts without this API can run Ralph but cannot delegate. A denied read fails that assignment. No direct read fallback. The parent must locate files first; workers do not search or enumerate directories independently.
 
-Paths are explicit, relative, printable ASCII and reject hidden segments, traversal, ambiguous separators, common secret names and certain non-text formats. Reject symlinks, hard links and oversized inputs. Check file identity before and after the nested call. Limit a read to 150 lines and about 8,000 characters. These restrictions are not a secret scanner or an OS sandbox. A permitted source file could contain secrets. Trust the parent, host extensions and local filesystem; do not enable this on a hostile, concurrently manipulated filesystem. Only delegate material the chosen model may receive.
+Pi 1.10's `tool_call` handlers share one mutable input, which Pi does not re-validate after the handlers run. A registered fence pins the reviewed `path`, `offset` and `limit` on that input: an earlier handler that rewrites the arguments is blocked before the built-in read runs, and a later handler cannot unpick the properties (a sloppy rewrite fails silently, a strict one throws and the host fails the call). Each pinned access re-verifies the active built-in reader and file identity, aborting only that call. Nested reads serialize, so the in-flight event is the only candidate the fence can match. Delivery fails closed on a blocked or thrown hook, a lost reader, a changed file stamp or nontext content.
+
+Paths are explicit, relative, printable ASCII and reject hidden segments, traversal, ambiguous separators, common secret names and certain non-text formats. Reject symlinks, hard links and oversized inputs. Check file identity before and after the nested call and on every pinned input access. Limit a read to 150 lines and about 8,000 characters. These restrictions are not a secret scanner or an OS sandbox. A permitted source file could contain secrets. Trust the parent, host extensions and local filesystem; do not enable this on a hostile, concurrently manipulated filesystem. Only delegate material the chosen model may receive.
 
 `worker-tool.ts` exposes one sequential, model-only parent tool. Pi keeps it visible even in codemode-only sessions and excludes it from `ctx.executeTool`. If the host still lists the worker as callable, Ralph refuses before reservation. Parallelism is internal to the batch. Pi 1.10 reports a script lookup of `tools.ralph_delegate` as a missing member, not as a nested call. With delegation enabled, that diagnostic alone earns no continuation. Actual parent reads, computations and watchdog accounting still apply.
 
@@ -74,7 +76,7 @@ Stopping, pausing, a pending decision, a handoff, shutdown, reload, disabling de
 
 ## Verification results
 
-- `bun test .`: 724 passed across 13 files, including mock-provider Pi sessions, codemode exposure and clean stops, task and prerequisite replacement, permission-time checkout drift, cancellation, deadline and temporary Git tests. TypeScript 5.9.3 `--strict --skipLibCheck --noEmit --allowImportingTsExtensions --moduleResolution bundler --module esnext --target es2023 index.ts` passed. The optional additional `--noUncheckedIndexedAccess` flag still reports the same 42 existing diagnostics in `backlog.ts` and `index.ts` as before the review fixes.
+- `bun test .`: 728 passed across 13 files, including mock-provider Pi sessions, codemode exposure and clean stops, task and prerequisite replacement, permission-time checkout drift, cancellation, deadline and temporary Git tests, plus nested-read fence regressions: argument redirection, mid-flight reader revocation and one tampered read among concurrent shared reads. TypeScript 5.9.3 `--strict --skipLibCheck --noEmit --allowImportingTsExtensions --moduleResolution bundler --module esnext --target es2023 index.ts` passed. The optional additional `--noUncheckedIndexedAccess` flag still reports the same 42 existing diagnostics in `backlog.ts` and `index.ts` as before the review fixes.
 - With Pi 1.10 codemode enabled, a rejected worker lookup plus a clean stop made three parent requests and no worker requests. A direct investigation in codemode-only mode made three parent and two worker requests. Neither case triggered a recording turn. A script that also read a parent file did trigger one.
 - In a temporary Git repository with 16 implementation workers, 15 shared inputs and a one-second timeout, all 16 mock requests began 631–674 ms after reservation. Separate fake-clock tests forced expiry during setup, model calls, candidate construction and delivery.
 - On Node 24.18.0, Pi 1.10's built-in editor with a simulated permission hook completed 50/50 temporary-file edits through the permission adapter, including its truncate/write sequence. In a separate 50 runs with a user addition injected before the edit, all were blocked and the additions survived. This is not a guarantee of atomicity against concurrent filesystem writers.
@@ -85,11 +87,11 @@ Run `RALPH_BENCH=1 bun test index.e2e.test.ts -t 'worker transport benchmark'`. 
 
 | Fixture | Mode | Parent message growth (bytes) | All request bodies (bytes) | Requests | Synthetic tokens | Elapsed (ms) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Three-file route trace | direct | 13,529 | 105,543 | 5 | 550 | 60 |
-| Three-file route trace | worker | 795 | 89,464 | 7 | 770 | 41 |
-| Missed width requirement | direct | 7,971 | 74,725 | 4 | 440 | 19 |
-| Missed width requirement | worker | 762 | 73,131 | 6 | 660 | 23 |
+| Three-file route trace | direct | 13,529 | 105,543 | 5 | 550 | 71 |
+| Three-file route trace | worker | 795 | 89,464 | 7 | 770 | 44 |
+| Missed width requirement | direct | 7,971 | 74,725 | 4 | 440 | 30 |
+| Missed width requirement | worker | 762 | 73,131 | 6 | 660 | 28 |
 | Trivial lookup | direct | 461 | 47,507 | 3 | 330 | 13 |
-| Trivial lookup | worker | 709 | 60,356 | 5 | 550 | 18 |
+| Trivial lookup | worker | 709 | 60,356 | 5 | 550 | 23 |
 
 Parent growth is the serialized message byte difference between first and last parent requests, not a tokenizer estimate. Total request bytes include schemas, repeated context and all worker calls. Time runs from the first mock request to receipt of the final parent request. The mock reports 100 input + 10 output tokens on every call regardless of content, so synthetic totals test accounting only. Delegation reduced parent growth for larger fixtures but added two requests and made the trivial lookup worse. Real reasoning quality, wall-clock speedups, caching, pricing, billed tokens, remote cancellation and model-specific tool behaviour remain unmeasured.

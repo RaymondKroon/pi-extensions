@@ -114,16 +114,16 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 						if (capacity < prefix.count) prefix = { count: capacity, reason: 'Task policy or insufficient integration headroom' };
 					}
 				}
-				const hostRead = permissionReader(pi, ctx);
-				const read: typeof hostRead = async (...args) => {
+				const hostRead = permissionReader(pi, ctx, id);
+				const read = Object.assign(async (path: string, offset: number, signal: AbortSignal) => {
 					reading.set(id, (reading.get(id) ?? 0) + 1);
-					try { return await hostRead(...args); }
+					try { return await hostRead(path, offset, signal); }
 					finally {
 						const remaining = reading.get(id)! - 1;
 						if (remaining) reading.set(id, remaining);
-						else reading.delete(id);
+						else { reading.delete(id); hostRead.close(); }
 					}
-				};
+				}, { close: () => hostRead.close() });
 				const jobs = new Map<number, Job>();
 				const lines = assignments.map(() => '');
 				const results: (WorkerResult | undefined)[] = [];
@@ -242,9 +242,10 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 						else lines[i] += '\n' + candidates.offer(candidate, before.fingerprint, before.taskId!, assignments[i]!.dependsOn ?? []);
 					}
 					return { content: [{ type: 'text', text: lines.join('\n') }], details: { results } };
-				} finally {
-					for (const job of jobs.values()) job.slot.release();
-				}
+			} finally {
+				hostRead.close();
+				for (const job of jobs.values()) job.slot.release();
+			}
 			}
 		});
 		registered = true;

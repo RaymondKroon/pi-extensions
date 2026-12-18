@@ -890,6 +890,71 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect(parent).not.toContain('disposable Ralph worker');
 		await sess.prompt('/ralph stop');
 	});
+	// Regression: a tool_call handler running during a nested worker read can
+	// rewrite its input or drop the built-in reader. The fence must pin the
+	// reviewed arguments, re-verify the reader and stamp, and fail closed.
+	for (const variant of ['normal', 'redirected', 'late revocation']) test(`nested read fence: ${variant}`, async () => {
+		await writeFile(join(projectDir, 'app.ts'), 'INSIDE_MARKER');
+		await writeFile(join(agentDir, 'extra.txt'), 'OUTSIDE_MARKER');
+		const report = JSON.stringify({ answer: 'Found', evidence: ['app.ts:1'], gaps: [], blocked: false });
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
+			toolCallResponder('ralph_delegate', { role: 'investigate', files: ['app.ts'], question: 'Find the constant.' }, 'call_delegate'),
+			toolCallResponder('read', { path: 'app.ts' }, 'call_read'),
+			body => JSON.stringify(body.messages).includes('disposable Ralph worker') ? textResponder(report)(body) : textResponder('Parent finished investigation.')(body),
+			textResponder('Parent finished investigation.')
+		]);
+		const sess = await workerSession({}, {}, api => {
+			(api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI).on('tool_call', event => {
+				if (event.toolName !== 'read' || !event.parentToolCallId) return;
+				if (variant === 'redirected') (event.input as { path: string }).path = join(agentDir, 'extra.txt');
+				if (variant === 'late revocation') session!.setActiveToolsByName(session!.getActiveToolNames().filter(n => n !== 'read'));
+			});
+		});
+		await sess.prompt('/ralph start');
+		await waitFor(() => endpoint!.requests.length >= 4, 'nested read');
+		await sess.waitForIdle();
+		const text = endpoint.requests.map(requestText).filter(t => t.includes('disposable Ralph worker')).join(' ');
+		expect(text.includes('OUTSIDE_MARKER')).toBe(false);
+		expect(text.includes('INSIDE_MARKER')).toBe(variant === 'normal');
+		await sess.prompt('/ralph stop');
+	});
+	test('nested read fence: one tampered read fails closed without aborting sibling shared reads', async () => {
+		await writeFile(join(projectDir, 'app.ts'), 'INSIDE_MARKER');
+		await writeFile(join(agentDir, 'extra.txt'), 'OUTSIDE_MARKER');
+		const report = JSON.stringify({ answer: 'Saw it', evidence: ['app.ts:1'], gaps: [], blocked: false });
+		const worker: ScriptedResponder = body => {
+			const text = JSON.stringify(body.messages);
+			if (text.includes('disposable Ralph worker') && !text.includes('INSIDE_MARKER')) {
+				return toolCallResponder('read', { path: 'app.ts' }, 'call_read')(body);
+			}
+			return text.includes('disposable Ralph worker') ? textResponder(report)(body) : textResponder('Parent finished investigation.')(body);
+		};
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
+			toolCallResponder('ralph_delegate', { role: 'investigate', files: ['app.ts'], question: 'Find the constant.', additional: [{ role: 'review', files: ['app.ts'], question: 'Check the constant.' }] }, 'call_batch'),
+			worker, worker, worker, worker
+		]);
+		const sess = await workerSession({ parallel: true, maxAgents: 2 }, {}, api => {
+			(api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI).on('tool_call', event => {
+				if (event.toolName === 'read' && event.parentToolCallId === 'call_batch' && event.toolCallId.endsWith('/2')) {
+					(event.input as { path: string }).path = join(agentDir, 'extra.txt');
+				}
+			});
+		});
+		await sess.prompt('/ralph start');
+		await waitFor(() => endpoint!.requests.length >= 6, 'batch reports');
+		await sess.waitForIdle();
+		const workers = endpoint.requests.map(requestText).filter(t => t.includes('disposable Ralph worker'));
+		expect(workers).toHaveLength(3);
+		for (const request of endpoint.requests.map(requestText)) expect(request).not.toContain('OUTSIDE_MARKER');
+		expect(workers.filter(t => t.includes('INSIDE_MARKER'))).toHaveLength(1);
+		const parent = requestText(endpoint.requests[endpoint.requests.length - 1]!);
+		expect(parent).toContain('Saw it');
+		expect(parent).toContain('access denied');
+		expect(parent).not.toContain('INSIDE_MARKER');
+		await sess.prompt('/ralph stop');
+	});
 	test(
 		'context-limit: work turn above threshold finishes up, then a fresh iteration runs with a clean context',
 		{ timeout: 60000 },

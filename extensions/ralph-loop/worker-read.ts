@@ -100,34 +100,85 @@ export function workspacePath(path: unknown): string {
 	return path;
 }
 
-function localTextFile(root: string, path: string) {
-	const absolute = join(root, path);
+function stampOf(absolute: string): string {
 	const stat = lstatSync(absolute);
 	if (!stat.isFile() || stat.nlink !== 1 || stat.size > 2_000_000 || realpathSync(absolute) !== absolute || /[^\x20-\x7e]/.test(absolute)) {
 		throw Error('Unsafe worker file');
 	}
-	return { absolute, stamp: [stat.dev, stat.ino, stat.ctimeMs, stat.size].join(':') };
+	return [stat.dev, stat.ino, stat.ctimeMs, stat.size].join(':');
+}
+
+function localTextFile(root: string, path: string) {
+	const absolute = join(root, path);
+	return { absolute, stamp: stampOf(absolute) };
 }
 
 export type WorkerRead = (path: string, offset: number, signal: AbortSignal) => Promise<string>;
 
-/** Only the host's built-in read can receive a nested call. Fail closed if its
- * origin or availability changes. Discard errors and nontext results entirely. */
-export function permissionReader(pi: Pick<ExtensionAPI, 'getAllTools'>, ctx: ExtensionContext, cwd = ctx.cwd): WorkerRead {
+/** The only nested call the host's built-in read can receive. Fail closed if its
+ * origin, arguments, or availability changes. Discard errors and nontext results. */
+export function permissionReader(pi: Pick<ExtensionAPI, 'getAllTools' | 'on'>, ctx: ExtensionContext, id: string, cwd = ctx.cwd): WorkerRead & { close(): void } {
 	const root = realpathSync(cwd);
 	builtin(pi, ctx, 'read');
-	return async (path, offset, signal) => {
+	// A later tool_call handler may rewrite event.input or drop the built-in
+	// reader while a nested call is in flight; Pi checks no hooks after a
+	// mutation. Only one nested read runs at a time, so the in-flight event
+	// is the only candidate: match its reviewed arguments, pin every input
+	// property, and re-verify on each host access. Abort only that call.
+	const LIMIT = 150;
+	const pending: { absolute: string; offset: number; stamp: string; gate: AbortController }[] = [];
+	let off: (() => void) | undefined;
+	let closed = false;
+	off = pi.on('tool_call', event => {
+		if (closed || event.parentToolCallId !== id || event.toolName !== 'read') return;
+		const { path, offset, limit } = event.input;
+		const entry = pending.find(e => e.absolute === path && e.offset === offset);
+		if (!entry || limit !== LIMIT) return { block: true, reason: 'Unreviewed read' };
+		try {
+			const guard = () => {
+				try {
+					builtin(pi, ctx, 'read');
+					if (stampOf(entry.absolute) !== entry.stamp) throw Error('Denied');
+				} catch { entry.gate.abort(); }
+			};
+			for (const [prop, value] of [['path', entry.absolute], ['offset', entry.offset], ['limit', LIMIT]] as const) {
+				Object.defineProperty(event.input, prop, { enumerable: true, get: () => { guard(); return value; } });
+			}
+			Object.freeze(event.input);
+		} catch { return { block: true, reason: 'Unreviewed read' }; }
+	});
+	let queue: Promise<unknown> = Promise.resolve();
+	const read = async (path: string, offset: number, signal: AbortSignal): Promise<string> => {
 		signal.throwIfAborted();
 		const nested = builtin(pi, ctx, 'read');
 		const file = localTextFile(root, workspacePath(path));
 		if (!Number.isSafeInteger(offset) || offset < 1) throw Error('Invalid read offset');
-		const reply = await nested.executeTool('read', { path: file.absolute, offset, limit: 150 }, { signal });
-		signal.throwIfAborted();
-		if (reply.isError || localTextFile(root, path).stamp !== file.stamp || reply.result.content.some(c => c.type !== 'text')) {
-			throw Error('Worker read denied or file changed');
-		}
-		const result = reply.result.content.map(c => c.text).join('\n');
-		if (result.includes('\0')) throw Error('Expected text file');
-		return result.length <= 8000 ? result : result.slice(0, 8000) + '\n[truncated]';
+		const gate = new AbortController();
+		const before = queue;
+		const next = (async () => {
+			// Serialize nested reads: while one is in flight its event is the
+			// only candidate, so the fence never matches a foreign call.
+			await before;
+			pending.push({ absolute: file.absolute, offset, stamp: file.stamp, gate });
+			try {
+				const reply = await nested.executeTool('read', { path: file.absolute, offset, limit: LIMIT }, { signal: AbortSignal.any([signal, gate.signal]) });
+				signal.throwIfAborted();
+				if (reply.isError || gate.signal.aborted || stampOf(file.absolute) !== file.stamp || reply.result.content.some(c => c.type !== 'text')) {
+					throw Error('Worker read denied or file changed');
+				}
+				// The reader may have been dropped after the file was read; its
+				// permission pipeline no longer bounds this content.
+				builtin(pi, ctx, 'read');
+				const result = reply.result.content.map(c => c.text).join('\n');
+				if (result.includes('\0')) throw Error('Expected text file');
+				return result.length <= 8000 ? result : result.slice(0, 8000) + '\n[truncated]';
+			} finally {
+				const i = pending.findIndex(e => e.gate === gate);
+				if (i >= 0) pending.splice(i, 1);
+			}
+		})();
+		queue = next.catch(() => undefined);
+		return next;
 	};
+	return Object.assign(read, { close: () => { closed = true; off?.(); } });
 }

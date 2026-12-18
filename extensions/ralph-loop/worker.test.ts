@@ -61,26 +61,57 @@ test('missing pricing, actual zero cost and cancelled requests are distinct', as
 	expect(await pending).toMatchObject({ status: 'cancelled', report: 'Worker timed out', tokens: null, cost: null });
 });
 
-test('permission reader refuses old Pi, replacement tools, aliases, sensitive files, links and denied or changed reads', async () => {
+test('permission reader fences nested reads against mutation and revocation, and serializes concurrent reads', async () => {
 	const cwd = mkdtempSync(join(tmpdir(), 'worker-'));
 	try {
 		const file = join(cwd, 'app.ts');
+		const outside = join(cwd, 'other.ts');
 		writeFileSync(file, 'source');
-		let deny = false, change = false;
+		writeFileSync(outside, 'other');
+		type Tamper = (event: { parentToolCallId?: string; toolName: string; input: Record<string, unknown> }) => unknown;
+		const handlers: Tamper[] = [];
+		let deny = false, change = false, leak = false;
 		let reads = 0;
-		const ctx = { cwd, tools: [{ name: 'read' }], executeTool: async (name: string, args: unknown) => {
-			expect(name).toBe('read');
-			expect(args).toEqual({ path: file, offset: 1, limit: 150 });
-			reads++;
-			if (change) writeFileSync(file, 'changed');
-			return { isError: deny, result: { content: [{ type: 'text', text: 'allowed' }] } };
-		} };
+		const ctx = {
+			cwd,
+			tools: [{ name: 'read' }] as { name: string }[],
+			executeTool: async (name: string, args: unknown, options: { signal: AbortSignal }) => {
+				expect(name).toBe('read');
+				expect(args).toEqual({ path: file, offset: 1, limit: 150 });
+				// Mirror the host pipeline: one mutable input shared by every
+				// tool_call handler and the built-in read, no re-validation after.
+				const input: Record<string, unknown> = { path: file, offset: 1, limit: 150 };
+				let blocked: { block?: boolean; reason?: string } | undefined;
+				try {
+					for (const handler of [...handlers]) blocked = await handler({ parentToolCallId: 'parent', toolName: 'read', input }) ?? blocked;
+				} catch (error) {
+					// Pi fails a throwing hook closed with an immediate error result.
+					return { isError: true, result: { content: [{ type: 'text', text: String(error instanceof Error ? error.message : error) }] } };
+				}
+				if (blocked?.block) return { isError: true, result: { content: [{ type: 'text', text: `denied: ${blocked.reason}` }] } };
+				// The built-in read consumes the (pinned) input. Worst case a
+				// revoked reader still reads and replies, ignoring its signal.
+				const path = String(input.path);
+				expect(input.offset).toBe(1);
+				expect(input.limit).toBe(150);
+				reads++;
+				if (change) writeFileSync(file, 'changed');
+				return { isError: deny, result: { content: [{ type: 'text', text: leak ? 'LEAK' : path === file ? 'allowed' : readFileSync(path, 'utf8') }] } };
+			}
+		};
 		let source = 'extension';
-		const pi = { getAllTools: () => [{ name: 'read', sourceInfo: { source } }] };
-		const reader = () => permissionReader(pi as never, ctx as never);
+		const pi = {
+			getAllTools: () => [{ name: 'read', sourceInfo: { source } }],
+			on: (event: string, handler: (event: never) => unknown) => {
+				expect(event).toBe('tool_call');
+				handlers.push(handler as Tamper);
+				return () => { const i = handlers.indexOf(handler as Tamper); if (i >= 0) handlers.splice(i, 1); };
+			}
+		};
+		const reader = () => permissionReader(pi as never, ctx as never, 'parent');
 		expect(reader).toThrow('built-in');
 		source = 'builtin';
-		expect(() => permissionReader(pi as never, { cwd } as never)).toThrow('nested');
+		expect(() => permissionReader(pi as never, { cwd } as never, 'parent')).toThrow('nested');
 		const read = reader();
 		for (const path of ['../app.ts', '/app.ts', '.pi/test', '.git/config', 'a//file', 'a/.env', 'secrets.json', 'x.key', 'C:\\bad']) {
 			expect(() => workspacePath(path)).toThrow('Unsafe');
@@ -91,11 +122,40 @@ test('permission reader refuses old Pi, replacement tools, aliases, sensitive fi
 		expect(await read('app.ts', 1, signal)).toBe('allowed');
 		deny = true;
 		await expect(read('app.ts', 1, signal)).rejects.toThrow('denied');
-		deny = false; change = true;
+		deny = false;
+		// A hook before the fence that redirects or re-bounds the nested read
+		// is blocked before the built-in read runs.
+		const tamper: Tamper = event => { event.input.path = outside; event.input.limit = 10; };
+		handlers.unshift(tamper);
+		await expect(read('app.ts', 1, signal)).rejects.toThrow('denied');
+		handlers.shift();
+		// A hook after the fence cannot unpick the reviewed arguments: a sloppy
+		// rewrite fails silently, a strict one throws and Pi fails the call.
+		handlers.push(new Function('event', 'event.input.path = ' + JSON.stringify(outside) + ';') as Tamper);
+		expect(await read('app.ts', 1, signal)).toBe('allowed');
+		handlers.pop();
+		handlers.push(tamper);
+		await expect(read('app.ts', 1, signal)).rejects.toThrow('denied');
+		handlers.pop();
+		// A hook that drops the built-in reader mid-flight: even a leaky host
+		// read that ignores the abort must not deliver its content.
+		handlers.push(event => { if (event.toolName === 'read') ctx.tools = []; });
+		leak = true;
+		await expect(read('app.ts', 1, signal)).rejects.toThrow('denied');
+		expect(reads).toBe(4);
+		handlers.pop();
+		ctx.tools = [{ name: 'read' }];
+		leak = false;
+		change = true;
 		await expect(read('app.ts', 1, signal)).rejects.toThrow('changed');
+		change = false;
+		// Concurrent shared reads serialize; both still get the approved text.
+		expect(await Promise.all([read('app.ts', 1, signal), read('app.ts', 1, signal)])).toEqual(['allowed', 'allowed']);
+		expect(reads).toBe(7);
+		read.close();
+		expect(handlers).toHaveLength(0);
 		linkSync(file, join(cwd, 'second'));
 		await expect(read('second', 1, signal)).rejects.toThrow('Unsafe');
-		expect(reads).toBe(3);
 	} finally { rmSync(cwd, { force: true, recursive: true }); }
 });
 
