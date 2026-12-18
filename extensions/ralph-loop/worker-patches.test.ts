@@ -60,15 +60,15 @@ test('candidate handles expire on discard, stale selection and checkout drift; n
 	worker.close();
 	const store = new Candidates();
 	const current = () => 'task:1';
-	store.offer(patch, current());
+	store.offer(patch, current(), 1, []);
 	expect(() => store.review('inspect', 'unknown', current)).toThrow('expired');
 	expect(store.review('discard', patch.handle, current)).toContain('discarded');
 	expect(() => store.review('accept', patch.handle, current)).toThrow('expired');
-	store.offer(patch, current());
+	store.offer(patch, current(), 1, []);
 	expect(store.review('inspect', patch.handle, current)).toContain('value = 2;');
 	expect(() => store.review('accept', patch.handle, () => 'task:2')).toThrow('Assignment changed');
 	expect(store.available).toBeFalse();
-	store.offer(patch, current());
+	store.offer(patch, current(), 1, []);
 	store.review('inspect', patch.handle, current);
 	writeFileSync(file('unrelated'), 'changed since review');
 	expect(() => store.review('accept', patch.handle, current)).toThrow('changed');
@@ -129,6 +129,29 @@ test('symlinks are refused, failed preparation cleans up and hooks never run', (
 	expect(readdirSync(join(agent, 'ralph', 'worktrees'))).toEqual([]);
 	expect(existsSync(join(dir, 'ran'))).toBeFalse();
 	expect(readFileSync(target, 'utf8')).toBe('private');
+});
+
+test('integrate in order against previous verified bytes; refuse drift without touching user edits', () => {
+	const a = open(), b = createWorkspace(agent, checkout(cwd), { files: ['unrelated'], writes: ['unrelated'] });
+	a.edit('app.ts', '1;', '2;');
+	b.edit('unrelated', 'private', 'revised');
+	const first = a.candidate(), second = b.candidate();
+	a.close(); b.close();
+	const store = new Candidates();
+	store.offer(first, 'task1', 42, []);
+	store.offer(second, 'task2', 17, []);
+	expect(() => store.review('inspect', second.handle, () => 'task2')).toThrow('order');
+	store.review('inspect', first.handle, () => 'task1');
+	store.review('accept', first.handle, () => 'task1');
+	store.review('inspect', second.handle, (_, prior) => {
+		expect(prior).toEqual([42]);
+		return 'task2';
+	});
+	writeFileSync(file(), 'intervening edit');
+	expect(() => store.review('accept', second.handle, () => 'task2')).toThrow('Integrated work changed');
+	expect(readFileSync(file(), 'utf8')).toBe('intervening edit');
+	expect(readFileSync(file('unrelated'), 'utf8')).toBe('private');
+	expect(store.available).toBeFalse();
 });
 
 test('crash recovery reaps only dead marked worker directories', () => {

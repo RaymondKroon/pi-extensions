@@ -1,10 +1,9 @@
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
-import { applyCandidate, checkCandidate, checkout, createWorkspace, reapWorkers, type Candidate, type Scope } from './worker-patches.ts';
+import { applyCandidate, checkCandidate, createWorkspace, reapWorkers, type Base, type Candidate, type Change, type Scope } from './worker-patches.ts';
 import type { WorkerRead } from './worker-read.ts';
 import type { WorkerEdit } from './worker-runner.ts';
 
-export function prepareImplementation(cwd: string, scope: Scope, reader: WorkerRead) {
-	const base = checkout(cwd);
+export function prepareImplementation(base: Base, scope: Scope, reader: WorkerRead) {
 	const agent = getAgentDir();
 	reapWorkers(agent, base.root);
 	const workspace = createWorkspace(agent, base, scope);
@@ -28,40 +27,61 @@ export type ReviewAction = 'inspect' | 'accept' | 'discard';
 
 /** Ephemeral, session-local capability. Never store diffs or grant tokens in
  * the backlog. Only the parent can inspect or accept after the worker exits. */
+interface Pending {
+	candidate: Candidate;
+	fingerprint: string;
+	taskId: number;
+	dependsOn: string[];
+	inspected: boolean;
+}
+
 export class Candidates {
-	private pending?: { candidate: Candidate; fingerprint: string; inspected: boolean };
+	private pending: Pending[] = [];
+	private integrated: Change[] = [];
+	private prior: number[] = [];
 
-	get available() { return !!this.pending; }
-	clear() { this.pending = undefined; }
+	get available() { return this.pending.length > 0; }
+	clear() {
+		this.pending = [];
+		this.integrated = [];
+		this.prior = [];
+	}
 
-	offer(candidate: Candidate, fingerprint: string) {
+	offer(candidate: Candidate, fingerprint: string, taskId: number, dependsOn: string[]) {
 		checkCandidate(candidate);
-		this.pending = { candidate, fingerprint, inspected: false };
+		this.pending.push({ candidate, fingerprint, taskId, dependsOn, inspected: false });
 		return `Candidate ${candidate.handle} (${candidate.changes.map(c => c.path).join(', ')}). No checkout changes. Use action inspect with this handle, then explicitly accept or discard.`;
 	}
 
-	review(action: ReviewAction, handle: string, current: () => string) {
-		const pending = this.pending;
-		if (!pending || pending.candidate.handle !== handle) throw Error('Unknown or expired candidate; continue directly');
-		const { candidate, fingerprint } = pending;
+	review(action: ReviewAction, handle: string, current: (dependsOn: string[], prior: number[]) => string) {
+		const pending = this.pending[0];
+		if (!pending || !this.pending.some(item => item.candidate.handle === handle)) throw Error('Unknown or expired candidate; continue directly');
 		if (action === 'discard') {
 			this.clear();
-			return 'Candidate discarded. The task is still open.';
+			return 'Remaining candidates discarded. Unfinished tasks are still open.';
 		}
+		if (pending.candidate.handle !== handle) throw Error('Inspect and integrate in backlog order');
+		const { candidate, fingerprint } = pending;
 		if (action === 'accept' && !pending.inspected) throw Error('Inspect the diff before accepting');
-		pending.inspected = false;
 		try {
-			if (current() !== fingerprint) throw Error('Assignment changed');
+			if (current(pending.dependsOn, this.prior) !== fingerprint) throw Error('Assignment changed');
 			if (action === 'inspect') {
-				checkCandidate(candidate);
+				checkCandidate(candidate, this.integrated);
 				pending.inspected = true;
 				return `Review this untrusted diff. If correct, accept handle ${handle}; otherwise discard it.\n${candidate.patch}`;
 			}
 			if (action !== 'accept') throw Error('Unknown review action');
-			applyCandidate(candidate);
-			return `Applied and checked candidate bytes, unstaged. Task still open. Run relevant checks in the integrated checkout now. Only complete with a verification note after they pass. On failure keep the task open, checkpoint and fix directly. Follow the parent commit policy.`;
-		} finally {
-			if (action !== 'inspect' || !pending.inspected) this.clear();
+			applyCandidate(candidate, this.integrated);
+			this.pending.shift();
+			this.prior.push(pending.taskId);
+			this.integrated.push(...candidate.changes);
+			const next = this.pending[0];
+			if (!next) this.clear();
+			return 'Applied and checked candidate bytes, unstaged. Task still open. Run relevant checks in the integrated checkout now. Only complete with a verification note after they pass. On failure keep the task open, checkpoint and fix directly. Follow the parent commit policy.' +
+				(next ? ` After completion, use ralph_todo next, then inspect ${next.candidate.handle}. Discard remaining candidates if checks fail or the base changes.` : ' Run the combined regression checks before finishing.');
+		} catch (error) {
+			this.clear();
+			throw error;
 		}
 	}
 }

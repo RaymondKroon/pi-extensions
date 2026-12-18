@@ -385,6 +385,60 @@ async function waitForRequestContaining(text: string, timeoutMs = 30000): Promis
 // ---------------------------------------------------------------------------
 
 describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
+	test('parallel implementation batch integrates verified siblings in backlog order, skips a dependent third task', async () => {
+		saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true, patches: true, parallel: true }));
+		const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
+		git('init', '-q');
+		for (const name of ['a','b']) await writeFile(join(projectDir, name), `${name}=1\n`);
+		git('add', 'a', 'b');
+		git('-c', 'user.name=Tester', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base');
+		await writeFile(join(projectDir, '.git', 'info', 'exclude'), '.pi/\n');
+		const proposal = (task: string, file: string) => ({
+			role: 'implement', task, question: `Bump ${file}`, files: [file], writes: [file], independent: 'Different package', resources: [], dependsOn: [] as string[]
+		});
+		const worker: ScriptedResponder = body => {
+			const text = JSON.stringify(body.messages);
+			const path = text.includes('Bump a') ? 'a' : 'b';
+			if (text.includes('Applied to the private candidate')) return textResponder(JSON.stringify({ answer: `Changed ${path}`, evidence: [path], gaps: [], blocked: false }))(body);
+			if (text.includes(`${path}=1`)) return toolCallResponder('edit', { path, oldText: '=1', newText: '=2' }, `edit_${path}`)(body);
+			return toolCallResponder('read', { path }, `read_${path}`)(body);
+		};
+		const review = (action: string, index: number): ScriptedResponder => body => {
+			const handles = [...JSON.stringify(body.messages).matchAll(/Candidate ([\da-f-]{36})/g)];
+			return toolCallResponder('ralph_delegate', { action, handle: handles[index]?.[1] ?? 'missing' }, `${action}_${index}`)(body);
+		};
+		const complete = (task: string) => toolCallResponder('ralph_todo', { action: 'complete', task, note: 'Verified with grep' }, `done_${task}`);
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_todo', { action: 'next' }, 'next1'),
+			toolCallResponder('ralph_delegate', { ...proposal('1', 'a'), additional: [proposal('2', 'b'), { ...proposal('3','c'), dependsOn: ['1'] }] }, 'batch'),
+			...Array<ScriptedResponder>(6).fill(worker),
+			review('inspect', 0), review('accept', 0),
+			toolCallResponder('bash', { command: "grep 'a=2' a", timeout: 5 }, 'check_a'), complete('1'),
+			toolCallResponder('ralph_todo', { action: 'next' }, 'next2'),
+			review('inspect', 1), review('accept', 1),
+			toolCallResponder('bash', { command: "grep 'a=2' a && grep 'b=2' b", timeout: 5 }, 'check_both'), complete('2'),
+			textResponder('Verified both.')
+		]);
+		const sess = await createRalphSession(endpoint.port, { contextThresholds: { __default__: 0.9 }, commitPolicy: 'manual', cycleOn: 'budget', finishUpWorkToolLimit: 1 });
+		await sess.prompt('/ralph start');
+		await waitFor(() => endpoint!.requests.length >= 9, 'batch results', 3000);
+		const reports = requestText(endpoint.requests[8]!);
+		expect(reports).toContain('Waiting for #1');
+		expect(reports.match(/Candidate [\da-f-]{36}/g)).toHaveLength(2);
+		for (const request of endpoint.requests.slice(2, 8)) {
+			const messages = requestText(request);
+			expect(messages).toContain(messages.includes('Bump a') ? 'Task one' : 'Task two');
+			expect(messages).not.toContain(messages.includes('Bump a') ? 'Task two' : 'Task one');
+		}
+		await waitFor(() => endpoint!.requests.length >= 18, 'integrated siblings', 3500);
+		expect(requestText(endpoint.requests[17]!).match(/Applied and checked candidate bytes/g)).toHaveLength(2);
+		expect(git('diff')).toContain('+a=2');
+		expect(git('diff')).toContain('+b=2');
+		expect(git('diff','--cached')).toBe('');
+		expect(await readdir(join(agentDir, 'ralph', 'worktrees'))).toEqual([]);
+		await sess.prompt('/ralph stop');
+	}, 12000);
+
 	test('a worker edit needs inspection and explicit acceptance; only parent verifies and completes', async () => {
 		saveWorkerSettings(agentDir, projectDir, workerSettings({ enabled: true, patches: true }));
 		const file = join(projectDir, 'app.ts');
