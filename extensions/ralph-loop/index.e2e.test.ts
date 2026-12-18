@@ -669,6 +669,34 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await sess.prompt('/ralph stop');
 	});
 
+	for (const kind of ['control', 'denied', 'reported', 'parent work']) {
+		test(`only parent work can continue a clean goal stop: ${kind}`, async () => {
+			await writeFile(join(agentDir, 'ralph', 'e2e-session.ralph'), RALPH_GOAL_ONLY + '\nT 1 - "Check the form"\n');
+			await writeFile(join(projectDir, 'form.ts'), 'const width = 320;');
+			const script = [toolCallResponder('ralph_todo', { action: 'next' }, 'next')];
+			if (kind !== 'control') {
+				script.push(toolCallResponder('ralph_delegate', { role: 'investigate', question: 'Find width', files: ['form.ts'] }, 'find'));
+				script.push(toolCallResponder('read', { path: kind === 'denied' ? 'unassigned.ts' : 'form.ts' }, 'read'));
+				if (kind !== 'denied') script.push(textResponder(JSON.stringify({ answer: '320', evidence: ['form.ts'], gaps: [], blocked: false })));
+			}
+			if (kind === 'parent work') script.push(toolCallResponder('read', { path: 'form.ts' }, 'parent_read'));
+			script.push(textResponder('Stopped here.'));
+			endpoint = startMockEndpoint(script, textResponder('No progress.'));
+			const sess = await workerSession({}, { cycleOn: 'task', maxStalledIterations: 3 });
+			await sess.prompt('/ralph start --goal');
+			await waitFor(() => endpoint!.requests.length >= script.length, 'clean stop', 3000);
+			await sess.waitForIdle();
+			const last = requestText(endpoint.requests[script.length - 1]!);
+			if (kind !== 'control') expect(last).toContain(kind === 'denied' ? 'access denied' : 'reported');
+			if (kind === 'parent work') {
+				await waitFor(() => endpoint!.requests.length > script.length, 'parent cycle', 2000);
+				expect(lastUserText(endpoint.requests[script.length]!.body)).toContain('Finish up now');
+			} else {
+				expect(endpoint.requests).toHaveLength(script.length);
+			}
+		});
+	}
+
 	test('parallel workers share permitted reads but not context, and partial failures preserve input order', async () => {
 		await writeFile(join(projectDir, 'app.ts'), 'SHARED_SOURCE_PRIVATE');
 		const request = { role: 'investigate', files: ['app.ts'], question: 'Find the constant.' };

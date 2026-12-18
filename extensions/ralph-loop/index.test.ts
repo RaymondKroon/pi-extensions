@@ -704,6 +704,37 @@ describe('delegation lifecycle', () => {
 		await expect(call(params, 'ralph_delegate')).rejects.toThrow('limit');
 	});
 
+	test('a late nested read and the worker itself cannot defeat loop escape', async () => {
+		const { fake, ui, call, settle, state } = await workerLoop();
+		await call({ action: 'next' });
+		await writeFile(join(dir, 'app.ts'), 'original');
+		let release!: () => void;
+		const pending = new Promise<void>(resolve => { release = resolve; });
+		let started = false;
+		Object.assign(ui.ctx.modelRegistry, { streamSimple: () => ({ result: async () => ({
+			stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'read', name: 'read', arguments: { path: 'app.ts' } }]
+		}) }) });
+		Object.assign(ui.ctx, { executeTool: async () => {
+			started = true;
+			await pending;
+			await fake.fire('tool_execution_end', ui.ctx, { parentToolCallId: 'delegation', toolName: 'read' });
+			return { isError: true };
+		} });
+		const parent = new AbortController();
+		const tool = fake.tools.get('ralph_delegate') as { execute(...args: unknown[]): Promise<unknown> };
+		const run = tool.execute('delegation', params, parent.signal, undefined, ui.ctx);
+		await flush();
+		expect(started).toBeTrue();
+		parent.abort();
+		await run;
+		fake.fireEvent('loop-police:detection', { event: 'stagnation' });
+		await fake.fire('tool_execution_end', ui.ctx, { toolName: 'ralph_delegate' });
+		release();
+		await flush();
+		await settle();
+		expect(state()).toMatchObject({ cycleReason: 'loop-escape', cycleQueued: true });
+	});
+
 	test('parent abort propagates through the tool signal and does not request another turn', async () => {
 		const { fake, ui, call, signal } = await workerLoop();
 		await call({ action: 'next' });
@@ -9764,6 +9795,7 @@ describe('ralph-loop extension (finish-up watchdog)', () => {
 		// many times as it needs: none of them advances the watchdog.
 		for (let i = 0; i < 10; i++) {
 			await fake.fire('tool_execution_end', fakeCtx.ctx, { toolName: 'ralph_todo' });
+			await fake.fire('tool_execution_end', fakeCtx.ctx, { toolName: 'ralph_delegate' });
 		}
 		expect(fake.userMessages.length).toBe(steered);
 		expect(fakeCtx.abortCalls.value).toBe(0);

@@ -48,7 +48,9 @@ interface Parent {
 export function createWorkerTool(pi: ExtensionAPI, parent: Parent) {
 	const pool = new WorkerPool();
 	const candidates = new Candidates();
-	const running = new Set<string>();
+	// A cancelled worker can finish before a nested permission dialog
+	// settles. Track the host calls themselves through tool_execution_end.
+	const reading = new Map<string, number>();
 	let applying: { id: string; abort: AbortController; revalidate(): void } | undefined;
 	let generation = 0;
 	let registered = false;
@@ -120,12 +122,20 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent) {
 					}
 					if (prefix.count) base = checkout(ctx.cwd);
 				}
-				const read = permissionReader(pi, ctx);
+				const hostRead = permissionReader(pi, ctx);
+				const read: typeof hostRead = async (...args) => {
+					reading.set(id, (reading.get(id) ?? 0) + 1);
+					try { return await hostRead(...args); }
+					finally {
+						const remaining = reading.get(id)! - 1;
+						if (remaining) reading.set(id, remaining);
+						else reading.delete(id);
+					}
+				};
 				const jobs = new Map<number, Job>();
 				const lines = assignments.map(() => '');
 				const results: (WorkerResult | undefined)[] = [];
 				const start = Date.now();
-				running.add(id);
 				try {
 					// No await during admission. Each successful reservation updates the
 					// durable count before the next sibling can observe the same key.
@@ -219,12 +229,15 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent) {
 					}
 					return { content: [{ type: 'text', text: lines.join('\n') }], details: { results } };
 				} finally {
-					running.delete(id);
 					for (const job of jobs.values()) job.slot.release();
 				}
 			}
 		});
 		registered = true;
 	}
-	return { register, cancel: () => { generation++; applying?.abort.abort(); pool.cancel(); candidates.clear(); }, ownsCall: (id?: string) => !!id && running.has(id) };
+	return {
+		register,
+		cancel: () => { generation++; applying?.abort.abort(); pool.cancel(); candidates.clear(); },
+		ownsCall: (id?: string) => id !== undefined && (reading.has(id) || applying?.id === id)
+	};
 }

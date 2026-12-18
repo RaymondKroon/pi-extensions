@@ -4610,7 +4610,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on('tool_execution_end', (event, ctx) => {
 		if (workerTool.ownsCall((event as { parentToolCallId?: string }).parentToolCallId)) return;
 		const toolName = (event as { toolName?: string }).toolName;
-		if (toolName && !RALPH_TOOL_NAMES.includes(toolName)) {
+		if (toolName && toolName !== DELEGATE && !RALPH_TOOL_NAMES.includes(toolName)) {
 			runSawWorkToolCall = true;
 			runWorkToolCallCount++;
 			// Finish-up watchdog: the model must stop working once the
