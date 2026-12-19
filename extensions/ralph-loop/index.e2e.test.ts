@@ -604,7 +604,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await sess.prompt('/ralph stop');
 	}, 12000);
 
-	const duringEdit = ['denied', 'drift', 'input drift', 'branch switch', 'task update', 'cancel', 'edit mutation', 'late revocation'];
+	const duringEdit = ['denied', 'drift', 'input drift', 'branch switch', 'task update', 'cancel', 'edit mutation', 'late revocation', 'failure after write'];
 	for (const scenario of ['read only', 'revoked', 'new file', 'multiple files', ...duringEdit]) {
 		test(`patch acceptance fails closed: ${scenario}`, async () => {
 			const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
@@ -618,9 +618,9 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			git('-c', 'user.name=Tester', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base');
 			await writeFile(join(projectDir, '.git', 'info', 'exclude'), '.pi/\n');
 			const writes = scenario === 'new file' ? ['new.ts'] : scenario === 'multiple files' ? ['app.ts', 'new.ts'] : ['app.ts'];
-			const review = (action: string): ScriptedResponder => body => {
+			const review = (action: string, id = action): ScriptedResponder => body => {
 				const handle = JSON.stringify(body.messages).match(/Candidate ([\da-f-]{36})/)?.[1] ?? 'missing';
-				return toolCallResponder('ralph_delegate', { action, handle }, action)(body);
+				return toolCallResponder('ralph_delegate', { action, handle }, id)(body);
 			};
 			const script = [
 				toolCallResponder('ralph_todo', { action: 'next' }, 'next'),
@@ -629,13 +629,19 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 				toolCallResponder('read', { path: 'app.ts' }, 'read'),
 				...writes.map(path => toolCallResponder('edit', { path, oldText: path === 'app.ts' ? 'original' : '', newText: 'proposed' }, 'edit_' + path)),
 				textResponder(JSON.stringify({ answer: 'Proposed', evidence: writes, gaps: [], blocked: false })),
-				review('inspect'), review('accept'), textResponder('Stopping.')
+				review('inspect'), review('accept'), ...(scenario === 'failure after write' ? [review('accept', 'retry_accept')] : []), textResponder('Stopping.')
 			];
 			endpoint = startMockEndpoint(script);
 			const attempts: unknown[] = [];
 			const revoke = () => session!.setActiveToolsByName(session!.getActiveToolNames().filter(t => !['bash','edit','write'].includes(t)));
 			const sess = await workerSession({ patches: true }, {}, api => {
-				(api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI).on('tool_call', async (event, ctx) => {
+				const host = api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI;
+				host.on('tool_result', event => {
+					if (scenario === 'failure after write' && event.toolName === 'edit' && event.parentToolCallId === 'accept') {
+						return { isError: true, content: [{ type: 'text', text: 'PRIVATE_DENIAL' }] };
+					}
+				});
+				host.on('tool_call', async (event, ctx) => {
 					if (scenario === 'revoked' && event.toolCallId === 'accept') revoke();
 					if (event.toolName === 'edit' || event.toolName === 'write') {
 						attempts.push({ parent: event.parentToolCallId, tool: event.toolName, path: event.input.path });
@@ -649,7 +655,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 							backlog.save(todoPath);
 						} else if (scenario === 'cancel') ctx.abort();
 						else if (scenario === 'edit mutation' && Array.isArray(event.input.edits)) event.input.edits[0].newText = 'unreviewed';
-						else return { block: true, reason: 'PRIVATE_DENIAL' };
+						else if (scenario !== 'failure after write') return { block: true, reason: 'PRIVATE_DENIAL' };
 					}
 				});
 			});
@@ -665,9 +671,14 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 				expect(parent).toContain('Review this untrusted diff');
 				expect(parent).toMatch(/Host edit denied|requires Pi nested|Host application requires/);
 				expect(parent).not.toContain('PRIVATE_DENIAL');
+				if (scenario === 'failure after write') {
+					expect(parent).toContain('Unknown or expired candidate');
+					expect(parent).not.toContain('Applied and checked candidate bytes');
+				}
 			}
 			expect(attempts).toEqual(duringEdit.includes(scenario) ? [{ parent: 'accept', tool: 'edit', path: file }] : []);
-			expect(await readFile(file, 'utf8')).toBe(scenario === 'drift' ? 'original\nuser additions\n' : 'original\n');
+			const expected = scenario === 'drift' ? 'original\nuser additions\n' : scenario === 'failure after write' ? 'proposed\n' : 'original\n';
+			expect(await readFile(file, 'utf8')).toBe(expected);
 			expect(await readFile(dep, 'utf8')).toBe(scenario === 'input drift' ? 'changed by user\n' : 'input\n');
 			if (scenario === 'branch switch') expect(git('branch', '--show-current').trim()).toBe('other');
 			const task = Backlog.open(todoPath).listTasks()[0]!;
