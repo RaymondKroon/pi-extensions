@@ -46,6 +46,7 @@ import { contextMeter, createRalphHome, type RalphDashboard, type RalphHome } fr
 import { createRalphSettings } from './ralph-settings.ts';
 import { workerView } from './worker-view.ts';
 import { WorkerPane } from './worker-zellij.ts';
+import { WorkerTranscriptPanes } from './worker-transcripts.ts';
 import { createWorkerTool, DELEGATE } from './worker-tool.ts';
 import { canDelegate } from './worker-assignment.ts';
 import type { LaunchCounts } from './delegation.ts';
@@ -2350,9 +2351,11 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	const workerPane = new WorkerPane();
+	const transcriptPanes = new WorkerTranscriptPanes();
 	const workerTool = createWorkerTool(pi, {
 		state: () => state,
 		settings: () => workers,
+		openTranscript: (id, role) => transcriptPanes.start(id, role),
 		charge: workerLaunches => {
 			if (!canDelegate(state)) throw Error('Ralph is not running');
 			persistState({ ...state, workerLaunches });
@@ -4213,11 +4216,13 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on('session_shutdown', () => {
 		workerPane.close();
+		transcriptPanes.close();
 		workerTool.cancel();
 		workerTool.monitor.clear();
 	});
 	pi.on('session_start', async (event, ctx) => {
 		workerPane.close();
+		transcriptPanes.close();
 		workerTool.cancel();
 		workerTool.monitor.clear();
 		state = undefined;
@@ -6044,7 +6049,15 @@ export default function (pi: ExtensionAPI) {
 				else if (commandArgs.length === 2 && commandArgs[1] === 'zellij') {
 					try { await workerPane.open(workerTool.monitor, () => workers); }
 					catch (error) { ctx.ui.notify(`Cannot open worker pane: ${error}`, 'warning'); }
-				} else if (commandArgs.length !== 1) ctx.ui.notify('Usage: /ralph workers [zellij]', 'warning');
+				} else if (commandArgs[1] === 'zellij' && commandArgs[2] === 'sessions' && commandArgs.length === 3) {
+					try {
+						transcriptPanes.enable(message => ctx.ui.notify(message, 'warning'));
+						ctx.ui.notify('New workers will open transcript panes, including tool inputs and file contents.', 'info');
+					} catch (error) { ctx.ui.notify(`Cannot enable worker transcripts: ${error}`, 'warning'); }
+				} else if (commandArgs[1] === 'zellij' && commandArgs[2] === 'sessions' && commandArgs[3] === 'off' && commandArgs.length === 4) {
+					transcriptPanes.close();
+					ctx.ui.notify('Worker transcript panes disabled.', 'info');
+				} else if (commandArgs.length !== 1) ctx.ui.notify('Usage: /ralph workers [zellij [sessions [off]]]', 'warning');
 				else await ctx.ui.custom<void>((tui, theme, _kb, done) => workerView(workerTool.monitor, () => workers,
 					theme, () => tui.terminal?.rows ?? 40, () => tui.requestRender(), done));
 				return;

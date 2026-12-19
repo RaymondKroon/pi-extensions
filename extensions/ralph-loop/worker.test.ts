@@ -37,6 +37,40 @@ test('isolated worker exposes only read, returns a compact validated report and 
 	expect(result.report).toContain('app.ts:1');
 });
 
+test('the opt-in worker transcript includes replies and tool results, not thinking or tool error internals', async () => {
+	const frames: string[] = [];
+	const capture = (heading: string, text?: string) => frames.push(`${heading}: ${text ?? ''}`);
+	const result = await runWorker(provider([[
+		{ type: 'thinking', thinking: 'hidden reasoning' }, { type: 'text', text: 'I will inspect main.' }, readCall()
+	], [report]]), selection, assignment, async () => 'raw file contents', budget(signal), () => {}, undefined, capture);
+	expect(frames.join('\n')).toContain('Tool call · read:');
+	expect(frames).toContain('Assistant: I will inspect main.');
+	expect(frames).toContain('read · result: raw file contents');
+	expect(frames.join('\n')).not.toContain('hidden reasoning');
+	expect(JSON.stringify(result)).not.toContain('raw file contents');
+	await runWorker(provider([[readCall()]]), selection, assignment,
+		async () => { throw Error('private tool error'); }, budget(signal), () => {}, undefined, capture);
+	expect(frames).toContain('read · failed: Worker tool or file access denied');
+	expect(frames.join('\n')).not.toContain('private tool error');
+});
+
+test('large-window workers can send more than 64 KB of context without dropping the smaller-model guard', async () => {
+	const calls = Array.from({ length: 10 }, (_, i) => ({ ...readCall(), id: `read-${i}` }));
+	for (const contextWindow of [64_000, 256_000]) {
+		const seen: Context[] = [];
+		const model = { ...selection.model, contextWindow };
+		const result = await runWorker(provider([calls, [report]], seen), { ...selection, model }, assignment,
+			async () => 'x'.repeat(8000), budget(signal), () => {});
+		if (contextWindow === 64_000) {
+			expect(result).toMatchObject({ status: 'failed', calls: 10, requests: 1 });
+			expect(result.report).toContain('Ralph limit 60928 bytes');
+		} else {
+			expect(result).toMatchObject({ status: 'reported', calls: 10, requests: 2 });
+			expect(Buffer.byteLength(JSON.stringify(seen[1]))).toBeGreaterThan(64_000);
+		}
+	}
+});
+
 test('never invoke other tools, undeclared files or leak arbitrary provider output', async () => {
 	for (const call of [readCall('ralph_delegate'), readCall('bash'), readCall('read', 'other.ts'), readCall('write')]) {
 		const result = await runWorker(provider([[call]]), selection, assignment, async () => { throw Error('unexpected'); }, budget(signal), () => {});

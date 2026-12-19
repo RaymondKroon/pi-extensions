@@ -1,5 +1,6 @@
 import type { Slot } from './delegation.ts';
 import type { Assignment, Selection, WorkerResult, WorkerUsage } from './worker-runner.ts';
+import type { WorkerTranscript } from './worker-transcripts.ts';
 
 export function usageLabel(usage: WorkerUsage) {
 	const cost = usage.cost == null ? 'cost unknown' : `~$${usage.cost.toFixed(5)}`;
@@ -37,6 +38,8 @@ export class WorkerMonitor {
 	private entries: WorkerRow[] = [];
 	private active = new Map<number, { slot: Slot; cancellable: boolean }>();
 
+	constructor(private readonly openTranscript?: (id: number, role: Assignment['role']) => WorkerTranscript | undefined) {}
+
 	clear() {
 		this.entries = [];
 		this.active.clear();
@@ -53,7 +56,13 @@ export class WorkerMonitor {
 		// individual cancellation once this worker has its own execution path.
 		const active = { slot, cancellable: false };
 		this.active.set(row.id, active);
+		const transcript = this.openTranscript?.(row.id, row.role);
+		transcript?.(`Ralph worker #${row.id} · ${row.role} ${row.task}`, row.model);
+		transcript?.('Assignment', [assignment.question, assignment.constraints,
+			`Files: ${assignment.files.join(', ')}`, ...(assignment.writes ? [`Writes: ${assignment.writes.join(', ')}`] : [])
+		].filter(Boolean).join('\n\n'));
 		return {
+			transcript,
 			progress: (usage: WorkerUsage, activity: string) => {
 				active.cancellable = true;
 				row.usage = usageLabel(usage);
@@ -74,6 +83,7 @@ export class WorkerMonitor {
 					row.usage = usageLabel(result);
 					row.report = displayReport(result.report);
 				}
+				transcript?.(`Finished · ${row.status} · ${row.usage}`, row.report);
 				let finished = 0;
 				this.entries = this.entries.filter(r => r.status === 'running' || r.status === 'waiting' || ++finished <= 32);
 			}

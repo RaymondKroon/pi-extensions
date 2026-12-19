@@ -5,6 +5,7 @@ import { Type } from 'typebox';
 import type { Deadline } from './delegation.ts';
 import type { resolveWorkerModel, Role } from './delegation-settings.ts';
 import { workspacePath, type WorkerRead } from './worker-read.ts';
+import type { WorkerTranscript } from './worker-transcripts.ts';
 
 export type Assignment = { role: Role; question: string; constraints: string; files: string[]; writes?: string[] };
 export type WorkerEdit = (path: string, oldText: string, newText: string) => void;
@@ -66,7 +67,7 @@ async function bounded<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
 export async function runWorker(
 	registry: Pick<ExtensionContext['modelRegistry'], 'streamSimple'>,
 	selection: Selection, assignment: Assignment, read: WorkerRead,
-	deadline: Deadline, progress: (usage: WorkerUsage, activity: string) => void, edit?: WorkerEdit
+	deadline: Deadline, progress: (usage: WorkerUsage, activity: string) => void, edit?: WorkerEdit, transcript?: WorkerTranscript
 ): Promise<WorkerResult> {
 	const { signal } = deadline;
 	const { model, thinking, name } = selection;
@@ -103,6 +104,7 @@ export async function runWorker(
 	let pending = false;
 	let blocked = false;
 	try {
+		transcript?.('Worker instructions', instructions);
 		const messages = await bounded(signal, runAgentLoop([
 			{ role: 'system', content: instructions, timestamp: Date.now() },
 			{ role: 'user', content: assignmentText(assignment), timestamp: Date.now() }
@@ -114,14 +116,25 @@ export async function runWorker(
 			// Stop the loop before another tool or request, even if a provider
 			// or permission hook settled after the outer cancellation race.
 			deadline.check();
-			if (event.type === 'tool_execution_end' && event.isError) {
-				blocked = true;
-				failure = 'Worker tool or file access denied';
-				throw Error(failure);
+			if (event.type === 'tool_execution_end') {
+				if (event.isError) {
+					blocked = true;
+					failure = 'Worker tool or file access denied';
+					transcript?.(`${event.toolName} · failed`, failure);
+					throw Error(failure);
+				}
+				if (transcript) {
+					const { content } = event.result as ReturnType<typeof textResult>;
+					transcript(`${event.toolName} · result`, content.filter(c => c.type === 'text').map(c => c.text).join('\n'));
+				}
 			}
 			if (event.type !== 'message_end' || event.message.role !== 'assistant') return;
 			pending = false;
 			const reply = event.message;
+			if (transcript) for (const part of reply.content) {
+				if (part.type === 'text' && part.text) transcript('Assistant', part.text);
+				if (part.type === 'toolCall') transcript(`Tool call · ${part.name}`, JSON.stringify(part.arguments, null, 2));
+			}
 			const tokens = reply.usage?.totalTokens;
 			const cost = reply.usage?.cost?.total;
 			usage.tokens = usage.tokens !== null && Number.isFinite(tokens) && tokens > 0 ? usage.tokens + tokens : null;
@@ -142,8 +155,13 @@ export async function runWorker(
 				failure = 'Worker request limit reached';
 				throw Error(failure);
 			}
-			if (Buffer.byteLength(JSON.stringify(context)) > Math.min(64_000, model.contextWindow - 3072)) {
-				failure = 'Worker context limit reached';
+			// Fit the worker's bounded reads and replies on large-window models.
+			// Keep the conservative byte-for-token check for smaller models and
+			// leave room for provider framing and the next reply.
+			const size = Buffer.byteLength(JSON.stringify(context));
+			const limit = Math.min(256_000, model.contextWindow - 3072);
+			if (size > limit) {
+				failure = `Worker context limit reached (${size} bytes, Ralph limit ${Math.max(0, limit)} bytes)`;
 				throw Error(failure);
 			}
 			failure = 'Worker request failed';
@@ -151,6 +169,7 @@ export async function runWorker(
 			pending = true;
 			progress({ ...usage, tokens: null, cost: null }, `Model request ${usage.requests}`);
 			deadline.check();
+			transcript?.(`Model request ${usage.requests}`);
 			return registry.streamSimple(model, context, {
 				signal, reasoning: thinking === 'off' ? undefined : thinking,
 				maxTokens: Math.min(model.maxTokens, 2048), maxRetries: 0

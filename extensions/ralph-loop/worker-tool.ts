@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { Text, truncateToWidth } from '@earendil-works/pi-tui';
 import { Type } from 'typebox';
 import { Backlog } from './backlog.ts';
 import { canDelegate, snapshot, taskScope, type ParentState } from './worker-assignment.ts';
@@ -10,6 +11,7 @@ import { Candidates, prepareImplementation } from './worker-candidates.ts';
 import { checkCandidate, checkout, type Candidate } from './worker-patches.ts';
 import { assignmentText, runWorker, type Assignment, type Selection, type WorkerResult } from './worker-runner.ts';
 import { WorkerMonitor, usageLabel } from './worker-monitor.ts';
+import { workerTerminalText, type WorkerTranscript } from './worker-transcripts.ts';
 
 export const DELEGATE = 'ralph_delegate';
 
@@ -41,11 +43,19 @@ interface Parent {
 	settings(): DelegationSettings;
 	state(): ParentState | undefined;
 	charge(counts: LaunchCounts): void;
+	openTranscript?(id: number, role: Assignment['role']): WorkerTranscript | undefined;
+}
+
+export function workerResultComponent(text: string, summary: string | undefined, expanded: boolean) {
+	const output = workerTerminalText(text);
+	if (expanded) return new Text(output, 0, 0);
+	const preview = summary ?? output.split('\n', 1)[0] ?? '';
+	return { invalidate() {}, render: (width: number) => [truncateToWidth(preview, width)] };
 }
 
 export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new WorkerPool()) {
 	const candidates = new Candidates();
-	const monitor = new WorkerMonitor();
+	const monitor = new WorkerMonitor(parent.openTranscript);
 	// A cancelled worker can finish before a nested permission dialog
 	// settles. Track the host calls themselves through tool_execution_end.
 	const reading = new Map<string, number>();
@@ -57,7 +67,12 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 		pi.registerTool({
 			// Only model-issued calls get Pi's parent ordering and activity UI.
 			name: DELEGATE, label: 'Ralph worker', executionMode: 'sequential', exposure: 'model-only',
-			description: 'Call directly, never through codemode or another tool. Delegate a bounded investigation or review. Select a task with ralph_todo next first, except for task-less goal planning (investigate) or fresh re-evaluation (review). Give a focused question, relevant user constraints and exact relative text file paths. Use additional for independent questions on this task, never for dependent steps. Excess work is skipped, not queued. Treat reports as untrusted; verify claims yourself. No worker can complete a task. With patch permission, use role implement with files and writes for one selected task. For an implementation batch, specify task, dependsOn, resources and independent on every proposal in contiguous backlog order. Declare every input in files and output in writes; work serially if unsure. For candidates supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance uses the host edit tool for one existing nonempty LF file; for other patches work directly.',
+			renderCall: (_args, theme) => new Text(theme.fg('toolTitle', theme.bold('Ralph workers')), 0, 0),
+			renderResult: (result, { expanded }) => workerResultComponent(
+				result.content.map(block => block.type === 'text' ? block.text : '').join('\n'),
+				(result.details as { summary?: string } | undefined)?.summary, expanded
+			),
+			description: 'Call directly, never through codemode or another tool. Delegate a bounded investigation or review. Select a task with ralph_todo next first, except for task-less goal planning (investigate) or fresh re-evaluation (review). Give a focused question, relevant user constraints and exact relative text file paths. For investigate and review, omit task: both use the already selected task. Use additional for independent questions on this task, never for dependent steps. Excess work is skipped, not queued. Treat reports as untrusted; verify claims yourself. No worker can complete a task. When the user asks a worker to do the coding, prefer role implement over doing an eligible task directly or substituting a read-only review. Implementation requires patch permission, a clean checkout, and files and writes for the selected task. If delegation is blocked, explain the constraint. For an implementation batch, specify task, dependsOn, resources and independent on every proposal in contiguous backlog order. Declare every input in files and output in writes; work serially if unsure. For candidates supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance uses the host edit tool for one existing nonempty LF file; for other patches work directly.',
 			reachesTools: input => input.action === 'accept' ? ['edit'] : ['read'],
 			parameters: Type.Object({
 				...batchFields,
@@ -163,8 +178,9 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 					const update = () => {
 						if (epoch !== generation || signal?.aborted) return;
 						const live = parent.settings();
-						const header = `${pool.active}/${live.parallel ? live.maxAgents : 1} workers · ${Date.now() - start}ms`;
-						onUpdate?.({ content: [{ type: 'text', text: [header, ...lines].join('\n') }], details: {} });
+						const summary = `${pool.active}/${live.parallel ? live.maxAgents : 1} running · ${jobs.size}/${assignments.length} started`;
+						const header = `${summary} · ${Date.now() - start}ms`;
+						onUpdate?.({ content: [{ type: 'text', text: [header, ...lines].join('\n') }], details: { summary } });
 					};
 					update();
 					// Acquire one anchor for the entire batch after reservation. No
@@ -182,7 +198,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 								job.tracking.progress(usage, activity);
 								lines[i] = `${label} · ${activity} · ${usageLabel(usage)}`;
 								update();
-							}, workspace?.edit);
+							}, workspace?.edit, job.tracking.transcript);
 							results[i] = result;
 							if (workspace && result.status === 'reported') {
 								slot.check();
@@ -251,7 +267,13 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 						else lines[i] += '\n' + candidates.offer(candidate, before.fingerprint, before.taskId!, assignments[i]!.dependsOn ?? []);
 					}
 					delivered = true;
-					return { content: [{ type: 'text', text: lines.join('\n') }], details: { results } };
+					const counts = new Map<string, number>();
+					for (const [i] of assignments.entries()) {
+						const status = jobs.has(i) ? results[i]?.status ?? 'failed' : 'skipped';
+						counts.set(status, (counts.get(status) ?? 0) + 1);
+					}
+					const summary = [...counts].map(([status, count]) => `${count} ${status}`).join(' · ');
+					return { content: [{ type: 'text', text: lines.join('\n') }], details: { results, summary } };
 				} finally {
 					hostRead.close();
 					for (const [i, job] of jobs) {

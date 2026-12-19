@@ -9,6 +9,8 @@ import { WorkerPool } from './delegation.ts';
 import { WorkerMonitor } from './worker-monitor.ts';
 import { workerView } from './worker-view.ts';
 import { WorkerPane } from './worker-zellij.ts';
+import { WorkerTranscriptPanes } from './worker-transcripts.ts';
+import { workerResultComponent } from './worker-tool.ts';
 import type { Selection } from './worker-runner.ts';
 
 const settings = () => workerSettings({ enabled: true });
@@ -76,5 +78,65 @@ test('Zellij mirror is read-only, exits on shutdown, cleans up launch failures a
 		pane.close();
 		viewer?.kill();
 		slot.release();
+	}
+});
+
+test('Pi worker results show one compact line until expanded', () => {
+	const report = 'Worker 1\nFinding: missing checked case\n\x1b[2JWorker 2';
+	for (const width of [12, 30, 80]) {
+		const lines = workerResultComponent(report, '2 reported · 1 skipped', false).render(width);
+		expect(lines).toHaveLength(1);
+		expect(visibleWidth(lines[0]!)).toBeLessThanOrEqual(width);
+		expect(lines[0]).toStartWith('2 report');
+		expect(lines[0]).not.toContain('Finding');
+	}
+	const expanded = workerResultComponent(report, '2 reported · 1 skipped', true).render(80).join('\n');
+	expect(expanded).toContain('Finding: missing checked case');
+	expect(expanded).not.toContain('\x1b[2J');
+});
+
+test('Zellij transcript opt-in streams each new worker to a separate private viewer', async () => {
+	const panes = new WorkerTranscriptPanes();
+	const monitor = new WorkerMonitor((id, role) => panes.start(id, role));
+	const pool = new WorkerPool();
+	const slots = Array.from({ length: 3 }, (_, i) => pool.reserve({ ...settings(), parallel: true }, `task-${i}`, {}, () => {}));
+	const children: { dir: string; viewer: ChildProcess; done: Promise<unknown[]>; text: string }[] = [];
+	const ready = Promise.withResolvers<void>();
+	const warnings: string[] = [];
+	try {
+		expect(monitor.start('earlier worker', assignment, selection, slots[0]!).transcript).toBeUndefined();
+		panes.enable(message => warnings.push(message), async (path, id, role) => {
+			expect(role).toBe('review');
+			const viewer = spawn('node', [join(import.meta.dirname, 'worker-transcript-pane.mjs'), path]);
+			const child = { dir: dirname(path), viewer, done: once(viewer, 'exit'), text: '' };
+			children[id - 2] = child;
+			viewer.stdout!.on('data', chunk => {
+				child.text += chunk;
+				if (children[0]?.text.includes('post-connect') && children[1]?.text.includes('Finished · reported')) ready.resolve();
+			});
+			if (id === 2) await once(viewer.stdout!, 'data').then(() => first.transcript?.('post-connect'));
+		});
+		const first = monitor.start('#1', assignment, selection, slots[1]!);
+		const second = monitor.start('#2', { ...assignment, question: 'Second assignment' }, selection, slots[2]!);
+		first.transcript?.('read · result', 'first-only\n\x1b[2J\u202eFile text');
+		second.transcript?.('read · result', 'second-only');
+		second.finish(result);
+		await ready.promise;
+		expect(children[0]!.text).toContain('first-only\n [2J File text');
+		expect(children[0]!.text).toContain('private');
+		expect(children[0]!.text).not.toMatch(/second-only|earlier worker|\x1b\[2J|\u202e/);
+		expect(children[1]!.text).toContain('Private report');
+		expect(children[1]!.text).not.toContain('first-only');
+		panes.close();
+		for (const child of children) {
+			expect((await child.done)[0]).toBe(0);
+			expect(existsSync(child.dir)).toBeFalse();
+		}
+		expect(warnings).toEqual([]);
+		expect(slots.every(slot => !slot.signal.aborted)).toBeTrue();
+	} finally {
+		panes.close();
+		for (const child of children) child?.viewer.kill();
+		for (const slot of slots) slot.release();
 	}
 });
