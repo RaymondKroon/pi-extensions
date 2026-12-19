@@ -374,6 +374,10 @@ is active yet — including right after an explicit `/ralph stop`, because the
 recorded todo is a new request that supersedes the stop (the stop only
 suspends the automatic context-budget intercept).
 
+## Configuration
+
+`/ralph config` opens on **Loop**. Use **Tab** and **Shift+Tab** to move between sections, **↑/↓** to select a setting, **Enter** to change it, and **Esc** to go back or close. **Save to** switches between local settings (directory and Git branch) and global defaults. The selected scope is shared across the persisted settings sections; **Workers** and **Models** show session-specific settings instead.
+
 ## Delegation (`ralph_delegate`, opt-in)
 
 **Setup:** In `/ralph config`, Tab to **Workers**. Enable **Delegate work** for this Pi session only. This permits extra calls to the selected models and sends them the assignment, goal/task constraints and requested file content. Choose directories and models you trust. **Parallel workers** and **Allow candidate patches** are separate opt-ins. All three switches default off. These controls ignore the configuration's “Save to” scope: they live only in memory. Reconfigure after starting, resuming a saved session, reloading extensions or rolling over to another session. Ordinary context cuts and `/ralph pause` do not reset them. No file (including older `workers-*.json` files) grants permission.
@@ -387,7 +391,7 @@ suspends the automatic context-budget intercept).
 
 Lowering the cap limits future starts. Turning delegation off cancels workers and expires pending patches. Turning patch permission off also cancels the current batch. Model changes affect new launches only. Usage and cost estimates are informational, **not** spending limits. A `?` or `cost unknown` means missing or ambiguous provider data.
 
-**Using a different parent model:** Choose the worker’s model explicitly in **Workers**, then choose its thinking level. With the updated `qwen-reasoning.ts` extension loaded, previously enabled OpenAI-compatible models offer their thinking levels immediately, even in a fresh session with another parent. No switch to the worker model is necessary. Use `/enable-qwen-reasoning` or `/disable-qwen-reasoning` on the target model to change that persistent opt-in. Role models and thinking levels are saved with the current Pi session and survive `/reload` and resume. New sessions, forks and rollover start with `inherit`. Check the restored choices before re-enabling delegation. Permissions and limits still reset on reload or resume.
+**Using a different parent model:** Choose the worker’s model explicitly in **Models**, then choose its thinking level. With the updated `qwen-reasoning.ts` extension loaded, previously enabled OpenAI-compatible models offer their thinking levels immediately, even in a fresh session with another parent. No switch to the worker model is necessary. Use `/enable-qwen-reasoning` or `/disable-qwen-reasoning` on the target model to change that persistent opt-in. Role models and thinking levels are saved with the current Pi session and survive `/reload` and resume. New sessions, forks and rollover start with `inherit`. Check the restored choices before re-enabling delegation. Permissions and limits still reset on reload or resume.
 
 **Monitor:** Run `/ralph workers` in Pi's terminal to see active workers and the last 32 completed summaries in this session. Use ↑/↓ to select, Enter for the assignment, usage and report, ↑/↓ to scroll, Esc to go back or close. During execution, press **c** then **y** to cancel just the selected worker. Cancellation does not refund a launch or pause the loop. Individual cancellation isn't available during shared setup or after a worker finishes. Closing the dashboard never stops a worker.
 
@@ -412,7 +416,7 @@ In an active loop, select work with `ralph_todo {"action":"next"}` first. Give t
 }
 ```
 
-Shared reads are fine. Without an active task, only `investigate` during empty goal planning and `review` during a fresh re-evaluation are allowed. An investigator traces how something works; a reviewer looks for counterexamples, missing tests and unmet criteria. Review is a role, not a model: it inherits the parent model by default, and **Workers** lets you choose a stronger **Review model** and thinking level without changing other roles. A review is an opinion, not verification evidence. Validate reports yourself. Workers have no shell, user decisions, commits, backlog tools or ability to launch workers. They may return gaps to the parent.
+Shared reads are fine. Without an active task, only `investigate` during empty goal planning and `review` during a fresh re-evaluation are allowed. An investigator traces how something works; a reviewer looks for counterexamples, missing tests and unmet criteria. Review is a role, not a model: it inherits the parent model by default, and **Models** lets you choose a stronger **Review model** and thinking level without changing other roles. A review is an opinion, not verification evidence. Validate reports yourself. Workers have no shell, user decisions, commits, backlog tools or ability to launch workers. They may return gaps to the parent.
 
 ### Propose and integrate patches
 

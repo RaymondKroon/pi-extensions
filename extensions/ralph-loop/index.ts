@@ -5506,9 +5506,9 @@ export default function (pi: ExtensionAPI) {
 				id: 'scope',
 				label: 'Save to',
 				description:
-					'Where changes are saved. This directory (branch): only this directory — and, in git repositories, only this branch. Global defaults: the general settings for every directory without its own setting; they also apply to this session when this directory has no setting of its own.',
-				currentValue: 'this directory (branch)',
-				values: ['this directory (branch)', 'global defaults']
+					'Local saves to this directory (and branch in Git). Global sets defaults for directories without their own settings.',
+				currentValue: 'local',
+				values: ['local', 'global']
 			},
 			{
 				id: 'contextThreshold',
@@ -5554,7 +5554,7 @@ export default function (pi: ExtensionAPI) {
 			id: 'checkpointCapChars',
 			label: 'Checkpoint note guideline',
 			description:
-				'Character guideline for checkpoint notes (re-injected into every later iteration). Over the cap, the checkpoint tool result asks the model to re-record a condensed one, and injected checkpoints are truncated with a pointer to the full note. 0 disables the feedback and the injection cap.',
+				'Cap the checkpoint preview carried into the next iteration. The full note is kept; 0 disables the cap.',
 			currentValue: String(config.checkpointCapChars),
 			submenu: (currentValue, done) =>
 				numericSettingSubmenu(
@@ -5575,7 +5575,7 @@ export default function (pi: ExtensionAPI) {
 			id: 'compactionMode',
 				label: 'Compaction mode',
 				description:
-					'Hide each finished iteration from the TUI when the loop cycles: an extension-provided compaction (no LLM call) cuts the session at the recording prompt and shows the completion summary in the compaction box. Off: finished iterations stay visible.',
+					'Replace finished iterations with a summary in the TUI. This does not need a model call.',
 				currentValue: config.compactionMode ? 'enabled' : 'disabled',
 				values: ['enabled', 'disabled']
 			},
@@ -5583,7 +5583,7 @@ export default function (pi: ExtensionAPI) {
 				id: 'finishUpWorkToolLimit',
 				label: 'Finish-up: work call limit',
 				description:
-					'Finish-up watchdog: the work tool calls the model may still make after the finish-up recording prompt (commit, status checks — ralph_todo never counts) before Ralph reminds it to stop working; one further work tool call after the reminder aborts the turn and the progress is recorded in a fresh recording turn. 0 reminds on the first work tool call.',
+					'Work calls allowed during handoff before a reminder, excluding backlog tools. 0 reminds on the first work call.',
 				currentValue: String(config.finishUpWorkToolLimit),
 				submenu: (currentValue, done) =>
 					numericSettingSubmenu(
@@ -5611,7 +5611,7 @@ export default function (pi: ExtensionAPI) {
 				id: 'autoMode',
 				label: 'Auto mode',
 				description:
-					`The auto loop stores its state in a per-session file in the ralph directory of pi's global agent directory (<session-id>.db) with an auto-created session category, cycles per the cycle policy (default: the context budget — the model finishes up and records todos for the next iteration), and uses the ralph_todo tool. off: nothing automatic. on: the loop arms itself when the context crosses the budget (at session start or mid-session) or on the first ralph_todo add/complete on the session backlog. /ralph start begins the auto loop immediately with an iteration prompt unless the mode is off (an explicit --goal start is unaffected).`,
+					'Auto arms Ralph at the context budget or on a backlog add/complete. It also makes /ralph start use the auto loop.',
 				currentValue: config.autoMode,
 				values: ['off', 'on']
 			},
@@ -5619,7 +5619,7 @@ export default function (pi: ExtensionAPI) {
 				id: 'cycleOnTasks',
 				label: 'Cycle: task loop',
 				description:
-					'When a fresh iteration starts for the task loop: task — after every completed task (planned, feature-sized backlogs); budget — only at the context budget, working task after task (fine-grained rolling handoff todos). Applies immediately to active task loops.',
+					'Start fresh after each completed task (task), or when context runs low (budget).',
 				currentValue: config.cycleOn.tasks,
 				values: ['task', 'budget']
 			},
@@ -5627,7 +5627,7 @@ export default function (pi: ExtensionAPI) {
 				id: 'cycleOnGoal',
 				label: 'Cycle: goal loop',
 				description:
-					'Planning and execution start together. task — cycle after each completed task or later plan growth; budget — cycle at the context budget and when entering or leaving goal review. Applies immediately to active goal loops.',
+					'Choose when goal work cycles: on task boundaries or at the context budget. Goal review still starts fresh.',
 				currentValue: config.cycleOn.goal,
 				values: ['task', 'budget']
 			},
@@ -5635,7 +5635,7 @@ export default function (pi: ExtensionAPI) {
 				id: 'cycleOnAuto',
 				label: 'Cycle: auto loop',
 				description:
-					'When a fresh iteration starts for the auto loop: task — after every completed task; budget — only at the context budget, working task after task. Applies immediately to active auto loops.',
+					'Start fresh after each completed auto task (task), or when context runs low (budget).',
 				currentValue: config.cycleOn.auto,
 				values: ['task', 'budget']
 			},
@@ -5643,13 +5643,13 @@ export default function (pi: ExtensionAPI) {
 				id: 'rolloverEnabled',
 				label: 'Auto session rollover',
 				description:
-					'Automatic trigger: at a cycle boundary, roll the loop over to a new pi session when the session is slowing down the UI (the session file only ever grows, and the TUI re-does the whole transcript on every render and resume): the backlog and the loop state (iteration count against maxIterations, category, pending decision) move to the new session, and the old session stays as a read-only archive. Disabling this only turns off the automatic trigger — a manual /ralph rollover always works. /ralph status shows the progress on each limit either way.',
+					'At a cycle boundary, move an oversized session to a fresh Pi session. Manual rollover is always available.',
 				currentValue: config.rollover.enabled ? 'enabled' : 'disabled',
 				values: ['enabled', 'disabled']
 			},
 			{
 				id: 'rolloverMaxMB',
-				label: 'Rollover: session file limit (MB)',
+				label: 'Session file limit (MB)',
 				description:
 					'Roll over when the session file (the transcript, which only ever grows) reaches this size. Requires auto session rollover enabled.',
 				currentValue: String(config.rollover.maxMB),
@@ -5670,7 +5670,7 @@ export default function (pi: ExtensionAPI) {
 			},
 			{
 				id: 'rolloverMaxMessages',
-				label: 'Rollover: message limit',
+				label: 'Message limit',
 				description:
 					'Roll over when the session transcript reaches this many messages. Requires auto session rollover enabled.',
 				currentValue: String(config.rollover.maxMessages),
@@ -5733,7 +5733,7 @@ export default function (pi: ExtensionAPI) {
 						return;
 					}
 					if (id === 'scope') {
-						scope = value === 'global defaults' ? 'defaults' : 'directory';
+						scope = value === 'global' ? 'defaults' : 'directory';
 						// Show the selected source's values in the other rows.
 						for (const item of items) {
 							if (item.id !== 'scope' && !isWorkerSetting(item.id)) item.currentValue = displayValue(item.id, sourceConfig());

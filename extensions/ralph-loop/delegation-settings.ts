@@ -116,8 +116,7 @@ export function changeWorkerSetting(ctx: ExtensionContext, settings: DelegationS
 	const values = thinkingChoices(ctx, choice.model, events);
 	if (field === 'thinking' && !values.includes(value)) throw Error('Unsupported thinking level for this model');
 	if (field === 'model') {
-		// All and Workers share the same row. Refresh it without rebuilding
-		// the settings list or losing the selected role.
+		// Refresh the thinking choices in place without moving the selection.
 		const row = items.find(item => item.id === `${prefix}${role}.thinking`)!;
 		if (!values.includes(choice.thinking)) choice.thinking = 'inherit';
 		row.values = values;
@@ -128,18 +127,17 @@ export function changeWorkerSetting(ctx: ExtensionContext, settings: DelegationS
 
 type NumberMenu = (label: string, current: string, validate: (v: string) => string | undefined, done: (value?: string) => void) => ReturnType<NonNullable<SettingItem['submenu']>>;
 export function workerItems(ctx: ExtensionContext, settings: DelegationSettings, numeric: NumberMenu, events: ModelEvents): SettingItem[] {
-	const description = 'This session only; resets on reload or rollover. ';
 	return [
 		...keys(flags).map(key => ({
-			id: prefix + key, label: flags[key], description: description + ({
-				enabled: 'Allow model calls for isolated workers. Review saved role models before enabling. Disable to cancel active workers.',
+			id: prefix + key, label: flags[key], description: ({
+				enabled: 'Permit isolated model calls. Check the Models tab first. Disabling cancels workers.',
 				parallel: 'Off runs one worker at a time.',
-				patches: 'Allow workers to propose patches in temporary Git worktrees. Requires delegation.'
+				patches: 'Allow workers to propose patches in private Git worktrees. Requires delegation.'
 			})[key], currentValue: settings[key] ? 'enabled' : 'disabled', values: ['disabled', 'enabled']
 		})),
 		...keys(limits).map((key): SettingItem => {
 			const [label, , max] = limits[key];
-			return { id: prefix + key, label, description: `${description}Range 1–${max}.`, currentValue: String(settings[key]),
+			return { id: prefix + key, label, description: `Set a session limit from 1 to ${max}.`, currentValue: String(settings[key]),
 				submenu: (current, done) => numeric(`${label} (1–${max})`, current, v => {
 					const n = Number(v);
 					if (Number.isInteger(n) && n > 0 && n <= max) return String(n);
@@ -147,7 +145,8 @@ export function workerItems(ctx: ExtensionContext, settings: DelegationSettings,
 				}, done) };
 		}),
 		...roles.flatMap((role): SettingItem[] => [
-			{ id: `${prefix}${role}.model`, label: `${role}: model`, description: 'Saved with this Pi session across reload and resume. Select a model or inherit the current Pi model.',
+			{ id: `${prefix}${role}.model`, label: `${role.charAt(0).toUpperCase()}${role.slice(1)} model`,
+				get description() { return this.currentValue === 'inherit' ? 'Use the current Pi model, or select a specific model for this role.' : `Current model: ${this.currentValue}`; },
 				currentValue: settings.models[role].model, submenu: (current, done) => {
 					const values = ['inherit', ...available(ctx).map(modelKey)];
 					const list = new SelectList(values.map(value => ({ value, label: value })), 8, getSelectListTheme());
@@ -156,7 +155,7 @@ export function workerItems(ctx: ExtensionContext, settings: DelegationSettings,
 					list.onCancel = () => done();
 					return list;
 				} },
-			{ id: `${prefix}${role}.thinking`, label: `${role}: thinking`, description: 'Saved with this Pi session across reload and resume. Inherit parent thinking or the override model’s default. Changing models resets incompatible levels to inherit.',
+			{ id: `${prefix}${role}.thinking`, label: `${role.charAt(0).toUpperCase()}${role.slice(1)} thinking`, description: 'Use the parent’s thinking level or the selected model’s default. Changing models resets incompatible levels.',
 				currentValue: settings.models[role].thinking, values: thinkingChoices(ctx, settings.models[role].model, events) }
 		])
 	];

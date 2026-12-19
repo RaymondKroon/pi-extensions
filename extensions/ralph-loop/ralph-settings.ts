@@ -1,14 +1,22 @@
 import { getSettingsListTheme } from '@earendil-works/pi-coding-agent';
 import { Key, matchesKey, SettingsList, truncateToWidth, visibleWidth, type SettingItem } from '@earendil-works/pi-tui';
+import { isWorkerSetting } from './delegation-settings.ts';
 import type { RalphViewTheme } from './view-kit.ts';
 
+const isRolePreference = (id: string) => isWorkerSetting(id) && (id.endsWith('.model') || id.endsWith('.thinking'));
+const saved = (name: string, ...ids: string[]) => ({
+	name, scope: 'Changes apply immediately',
+	rows: (items: SettingItem[]) => ['scope', ...ids].flatMap(id => items.filter(item => item.id === id))
+});
 const groups = [
-	{ name: 'All', ids: [] },
-	{ name: 'Loop', ids: ['autoMode', 'dndMode', 'commitPolicy', 'maxIterations', 'maxStalledIterations'] },
-	{ name: 'Context', ids: ['contextThreshold', 'checkpointCapChars', 'compactionMode', 'finishUpWorkToolLimit'] },
-	{ name: 'Cycling', ids: ['cycleOnTasks', 'cycleOnGoal', 'cycleOnAuto'] },
-	{ name: 'Workers', ids: ['worker.'] },
-	{ name: 'Rollover', ids: ['rolloverEnabled', 'rolloverMaxMB', 'rolloverMaxMessages'] }
+	saved('Loop', 'autoMode', 'dndMode', 'commitPolicy', 'maxIterations', 'maxStalledIterations'),
+	saved('Context', 'contextThreshold', 'compactionMode', 'checkpointCapChars', 'finishUpWorkToolLimit'),
+	saved('Cycling', 'cycleOnTasks', 'cycleOnGoal', 'cycleOnAuto'),
+	{ name: 'Workers', scope: 'Session only · resets on reload',
+		rows: (items: SettingItem[]) => items.filter(item => isWorkerSetting(item.id) && !isRolePreference(item.id)) },
+	{ name: 'Models', scope: 'Saved with this Pi session',
+		rows: (items: SettingItem[]) => items.filter(item => isRolePreference(item.id)) },
+	saved('Rollover', 'rolloverEnabled', 'rolloverMaxMB', 'rolloverMaxMessages')
 ];
 
 /** Each tab uses the same item objects so edits and scope changes carry across tabs. */
@@ -33,19 +41,28 @@ export function createRalphSettings(
 			});
 		};
 	}
-	const lists = groups.map(({ ids }) => {
-		const rows = ids[0] === 'worker.' ? items.filter(item => item.id.startsWith('worker.'))
-			: ids.length ? items.filter(item => item.id === 'scope' || ids.includes(item.id)) : items;
-		return new SettingsList(rows, Math.max(2, height() - 8), getSettingsListTheme(), onChange, onClose);
-	});
+	const lists = groups.map(group =>
+		new SettingsList(group.rows(items), Math.max(2, height() - 10), getSettingsListTheme(), onChange, onClose));
 	return {
+		capturesViewportInput: true,
 		render(width: number) {
-			const tabs = groups.map(({ name }, i) => i === tab ? theme.fg('accent', `[${name}]`) : theme.fg('dim', name)).join('  ');
-			const hint = theme.fg('dim', 'Tab: group  ');
-			const nav = visibleWidth(hint + tabs) <= width ? tabs : `[${groups[tab]!.name}]  ${tab + 1}/${groups.length}`;
-			const header = theme.bold('Ralph configuration') + theme.fg('dim', '  ·  Changes apply immediately');
-			const lines = [header, editing ? '' : hint + nav, '', ...lists[tab]!.render(Math.max(8, width))];
-			return lines.map(line => truncateToWidth(line, width, '…'));
+			const panelWidth = Math.max(1, Math.min(88, width - (width >= 48 ? 2 : 0)));
+			const indent = width >= 48 ? '  ' : '';
+			const group = groups[tab]!;
+			const current = theme.fg('accent', `[${group.name}]`);
+			const tabs = groups.map(({ name }, i) => i === tab ? current : theme.fg('dim', name)).join('  ');
+			const hint = theme.fg('dim', 'Tab / Shift+Tab');
+			const fullNav = `${tabs}    ${hint}`;
+			const nav = editing ? `${current}    ${theme.fg('dim', 'Esc: back')}`
+				: visibleWidth(fullNav) <= panelWidth ? fullNav
+					: `${current} ${tab + 1}/${groups.length}    ${hint}`;
+			const title = theme.bold('Ralph configuration');
+			const label = theme.fg('dim', group.scope);
+			const heading = editing ? [title] : visibleWidth(`${title}    ${label}`) <= panelWidth
+				? [`${title}    ${label}`] : [title, label];
+			const rule = theme.fg('dim', '─'.repeat(panelWidth));
+			const lines = [...heading, nav, rule, ...lists[tab]!.render(panelWidth)];
+			return lines.map(line => indent + truncateToWidth(line, panelWidth, '…'));
 		},
 		invalidate: () => lists[tab]!.invalidate(),
 		handleInput(data: string) {

@@ -6,7 +6,7 @@ import { stripVTControlCharacters } from 'node:util';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initTheme } from '@earendil-works/pi-coding-agent';
-import { KeybindingsManager, TUI_KEYBINDINGS } from '@earendil-works/pi-tui';
+import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from '@earendil-works/pi-tui';
 import { Backlog } from './backlog.ts';
 import extension from './index.ts';
 
@@ -576,8 +576,7 @@ async function openLoopSettings(fake: ReturnType<typeof createFakePi>, ui: FakeC
 	await flush();
 	ui.customControl.factoryHook = undefined;
 	const view = views[0] as { handleInput: (key: string) => void; render: (width: number) => string[] };
-	view.handleInput('\t');
-	expect(view.render(110).join(' ')).toContain('Commit policy');
+	expect(view.render(110).join(' ')).toContain('[Loop]');
 	return view;
 }
 
@@ -835,7 +834,7 @@ describe('delegation lifecycle', () => {
 	});
 });
 
-test('Workers thinking choices follow the role model immediately and on reopening', async () => {
+test('Models thinking choices follow the role model immediately and on reopening', async () => {
 	const { fake, ui } = await freshLoop();
 	const parent = { provider: 'local', id: 'parent', reasoning: true, thinkingLevelMap: { off: null, minimal: null, low: null, medium: null } };
 	const qwen = { provider: 'local', id: 'qwen', reasoning: true, thinkingLevelMap: { minimal: null, low: null, high: null } };
@@ -844,8 +843,8 @@ test('Workers thinking choices follow the role model immediately and on reopenin
 	Object.assign(ui.ctx, { model: parent, scopedModels: [], modelRegistry: { getAvailable: () => [catalog, fast] } });
 	const open = async () => {
 		const view = await openLoopSettings(fake, ui);
-		for (let i = 0; i < 3; i++) view.handleInput('\t');
-		for (let i = 0; i < 7; i++) view.handleInput('\x1b[B');
+		for (let i = 0; i < 4; i++) view.handleInput('\t');
+		view.handleInput('\x1b[B');
 		return view;
 	};
 	let view = await open();
@@ -859,29 +858,29 @@ test('Workers thinking choices follow the role model immediately and on reopenin
 		view.handleInput('\x1b[B');
 	};
 	enter();
-	expect(rows()).toMatch(/investigate: thinking\s+high/);
+	expect(rows()).toMatch(/Investigate thinking\s+high/);
 	// The active session has enabled reasoning, but the registry still says off.
 	Object.assign(ui.ctx, { model: qwen });
 	nextModel();
-	expect(rows()).toMatch(/investigate: model\s+local\/qwen/);
-	expect(rows()).toMatch(/investigate: thinking\s+inherit/);
+	expect(rows()).toMatch(/Investigate model\s+local\/qwen/);
+	expect(rows()).toMatch(/Investigate thinking\s+inherit/);
 	enter();
-	expect(rows()).toMatch(/investigate: thinking\s+off/);
+	expect(rows()).toMatch(/Investigate thinking\s+off/);
 	enter();
-	expect(rows()).toMatch(/investigate: thinking\s+medium/);
+	expect(rows()).toMatch(/Investigate thinking\s+medium/);
 	enter();
-	expect(rows()).toMatch(/investigate: thinking\s+inherit/);
+	expect(rows()).toMatch(/Investigate thinking\s+inherit/);
 	enter();
 	nextModel();
-	expect(rows()).toMatch(/investigate: thinking\s+off/);
+	expect(rows()).toMatch(/Investigate thinking\s+off/);
 	view.handleInput('\x1b');
 	Object.assign(ui.ctx, { model: parent });
 	view = await open();
-	expect(rows()).toMatch(/investigate: model\s+local\/fast/);
+	expect(rows()).toMatch(/Investigate model\s+local\/fast/);
 	enter();
-	expect(rows()).toMatch(/investigate: thinking\s+inherit/);
+	expect(rows()).toMatch(/Investigate thinking\s+inherit/);
 	view.handleInput('\x1b[B'); view.handleInput('\x1b[B'); enter();
-	expect(rows()).toMatch(/review: thinking\s+high/);
+	expect(rows()).toMatch(/Review thinking\s+high/);
 });
 
 test('worker model entries restore only validated same-session preferences, never grants or limits', async () => {
@@ -893,16 +892,47 @@ test('worker model entries restore only validated same-session preferences, neve
 		await fake.fire('session_start', ui.ctx, { reason: 'resume' });
 		const view = await openLoopSettings(fake, ui);
 		for (let i = 0; i < 3; i++) view.handleInput('\t');
-		return stripVTControlCharacters(view.render(130).join('\n'));
+		const grants = view.render(130);
+		view.handleInput('\t');
+		return stripVTControlCharacters([...grants, ...view.render(130)].join('\n'));
 	};
 	const rows = await restore(saved);
-	expect(rows).toMatch(/review: thinking\s+low/);
-	expect(rows).toMatch(/implement: thinking\s+medium/);
+	expect(rows).toMatch(/Review thinking\s+low/);
+	expect(rows).toMatch(/Implement thinking\s+medium/);
 	expect(rows).toMatch(/Delegate work\s+disabled/);
 	expect(rows).toMatch(/Allow candidate patches\s+disabled/);
 	expect(rows).toMatch(/Maximum workers\s+3\b/);
-	expect(await restore({ ...saved, sessionId: 'elsewhere' })).toMatch(/review: thinking\s+inherit/);
-	expect(await restore({ ...saved, models: { review: { thinking: 'invalid' } } })).toMatch(/review: thinking\s+inherit/);
+	expect(await restore({ ...saved, sessionId: 'elsewhere' })).toMatch(/Review thinking\s+inherit/);
+	expect(await restore({ ...saved, models: { review: { thinking: 'invalid' } } })).toMatch(/Review thinking\s+inherit/);
+});
+
+test('configuration keeps grants and role models separate at wide and narrow widths', async () => {
+	const { fake, ui } = await freshLoop();
+	const view = await openLoopSettings(fake, ui);
+	const text = (width = 42) => {
+		const lines = view.render(width);
+		expect(lines.every(line => visibleWidth(line) <= width)).toBe(true);
+		return stripVTControlCharacters(lines.join('\n'));
+	};
+	expect(text(112)).toContain('[Loop]');
+	expect(text(112)).not.toContain('Delegate work');
+	expect(text(28)).toContain('[Loop] 1/6');
+	for (let i = 0; i < 3; i++) view.handleInput('\t');
+	expect(text()).toContain('[Workers] 4/6');
+	expect(text()).toMatch(/Allow candidate patches\s+disabled/);
+	expect(text()).not.toContain('Investigate thinking');
+	for (let i = 0; i < 3; i++) view.handleInput('\x1b[B');
+	view.handleInput('\r'); // worker limit editor
+	view.handleInput('\t'); // editor owns this key until it closes
+	expect(text()).toContain('Maximum workers (1–32)');
+	expect(text()).toContain('Esc: back');
+	view.handleInput('\x1b');
+	view.handleInput('\t');
+	expect(text()).toContain('[Models] 5/6');
+	expect(text()).toMatch(/Implement thinking\s+inherit/);
+	expect(text()).not.toContain('Delegate work');
+	view.handleInput('\x1b[Z');
+	expect(text()).toMatch(/→ Maximum workers\s+3/);
 });
 
 test('Workers tab applies session-only grants independently of Save to', async () => {
@@ -952,8 +982,8 @@ describe('commit policy', () => {
 		await startLoop(fake, ui);
 		expect(fake.userMessages[0].text).toContain('Commit the completed task locally');
 		const view = await openLoopSettings(fake, ui);
-		// In the Loop tab: scope, max iterations, DND, auto mode, commit policy.
-		for (let i = 0; i < 4; i++) view.handleInput('\x1b[B');
+		// In the Loop tab: scope, auto mode, DND, commit policy.
+		for (let i = 0; i < 3; i++) view.handleInput('\x1b[B');
 		view.handleInput('\r');
 		expect(fake.entries.filter(e => e.customType === 'ralph-loop-state').at(-1)?.data).toMatchObject({commitPolicy:'manual'});
 		await flush();
@@ -4947,7 +4977,7 @@ GE "All routes render."
 		ui.customResultQueue.push({ action: 'start', commitPolicy: 'manual' });
 		await propose();
 		const view = await openLoopSettings(fake, ui);
-		for (let i = 0; i < 4; i++) view.handleInput('\x1b[B');
+		for (let i = 0; i < 3; i++) view.handleInput('\x1b[B');
 		view.handleInput('\r'); // task → manual
 		await flush();
 		await fake.fire('agent_settled', ui.ctx);
@@ -5906,7 +5936,6 @@ describe('ralph-loop extension (/ralph home view)', () => {
 		view.handleInput('c');
 		await flush();
 		expect(text()).toContain('Ralph configuration');
-		view.handleInput('\t');
 		expect(text()).toContain('[Loop]');
 		expect(text()).not.toContain('Compaction mode');
 		view.handleInput('\t');
@@ -7370,12 +7399,10 @@ GB
 		await fake.commands.get('ralph')!.handler('config', fakeCtx.ctx);
 		await new Promise((resolve) => setTimeout(resolve, 50));
 		fakeCtx.customControl.factoryHook = undefined;
-		// The config view's factory returns a wrapper that delegates input to
-		// its SettingsList: navigate down to "Auto mode" (8th of 14 items, the
-		// "Save to" scope row first) and press Enter to cycle off→on.
+		// Auto mode is the first Loop setting after Save to.
 		const view = created[0] as { handleInput: (data: string) => void };
 		expect(view).toBeDefined();
-		for (let i = 0; i < 7; i++) view.handleInput('\x1b[B');
+		view.handleInput('\x1b[B');
 		view.handleInput('\r');
 
 		// The tool set changes at the switch — not at the later arming at the
@@ -9326,9 +9353,8 @@ describe('ralph-loop extension (global config store)', () => {
 
 	/** Switch the scope to the global defaults and set Maximum iterations to value. */
 	const setMaxIterationsInDefaults = (view: { handleInput: (data: string) => void }, value: string) => {
-		view.handleInput('\r'); // Save to: this directory (branch) → global defaults
-		view.handleInput('\x1b[B'); // down past Start fresh context at
-		view.handleInput('\x1b[B'); // down to Maximum iterations
+		view.handleInput('\r'); // Save to: local → global defaults
+		for (let i = 0; i < 4; i++) view.handleInput('\x1b[B'); // to Maximum iterations
 		view.handleInput('\r'); // open the numeric submenu (seeded with the defaults value)
 		view.handleInput('\x15'); // clear the input (ctrl+u)
 		view.handleInput(value);
@@ -9424,11 +9450,13 @@ describe('ralph-loop extension (global config store)', () => {
 		const text = () => view.render(100).join('\n').replace(/\u001b\[[0-9;]*m/g, '');
 		expect(text()).toContain('[Rollover]');
 		expect(text()).toMatch(/Auto session rollover\s+enabled/);
-		expect(text()).toMatch(/session file limit \(MB\)\s+72/);
-		expect(text()).toMatch(/message limit\s+4567/);
+		expect(text()).toMatch(/Session file limit \(MB\)\s+72/);
+		expect(text()).toMatch(/Message limit\s+4567/);
 		view.handleInput('\r');
 		view.handleInput('\t');
-		expect(text()).toContain('[All]');
+		expect(text()).toContain('[Loop]');
+		expect(text()).toMatch(/Save to\s+local/);
+		view.handleInput('\x1b[Z');
 		expect(text()).toMatch(/Auto session rollover\s+disabled/);
 	});
 
@@ -9442,11 +9470,8 @@ describe('ralph-loop extension (global config store)', () => {
 		await startLoop(fake, fakeCtx);
 
 		const view = await openConfigUi(fake, fakeCtx);
-		// Rows: Save to, Start fresh context at, Maximum iterations, Checkpoint
-		// note guideline, Compaction
-		// mode, Finish-up: work call limit, Do Not Disturb, Auto mode,
-		// Cycle: task loop, Cycle: goal loop, Cycle: auto loop.
-		for (let i = 0; i < 8; i++) view.handleInput('\x1b[B');
+		view.handleInput('\t'); view.handleInput('\t'); // Cycling
+		view.handleInput('\x1b[B'); // past Save to
 		view.handleInput('\r'); // active task policy task → budget
 		await flush();
 

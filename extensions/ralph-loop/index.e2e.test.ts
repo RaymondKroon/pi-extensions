@@ -410,23 +410,28 @@ async function workerSession(
 				const view = factory({ terminal: { rows: 32 }, requestRender: noop },
 					{ fg: (_: string, text: string) => text, bold: (text: string) => text }, undefined, noop);
 				const down = () => view.handleInput('\x1b[B');
-				for (let i = 0; i < 4; i++) view.handleInput('\t');
-				options.dialogs?.push(stripVTControlCharacters(view.render(130).join('\n')));
+				for (let i = 0; i < 3; i++) view.handleInput('\t');
+				if (options.dialogs) {
+					const grants = view.render(130);
+					view.handleInput('\t');
+					options.dialogs.push(stripVTControlCharacters([...grants, ...view.render(130)].join('\n')));
+					view.handleInput('\x1b[Z');
+				}
 				view.handleInput('\r');
 				down();
 				if (options.parallel) view.handleInput('\r');
 				down();
 				if (options.patches) view.handleInput('\r');
 				if (options.explicitModel) {
-					down(); down(); down(); down();
+					view.handleInput('\t'); // Models
 					view.handleInput('\r');
 					down();
 					view.handleInput('\r');
-					expect(stripVTControlCharacters(view.render(130).join('\n'))).toMatch(/investigate: model\s+ralph-mock\/mock/);
+					expect(stripVTControlCharacters(view.render(130).join('\n'))).toMatch(/Investigate model\s+ralph-mock\/mock/);
 					if (options.explicitModel === 'xhigh') {
 						down();
 						for (let i = 0; i < 4; i++) view.handleInput('\r');
-						expect(stripVTControlCharacters(view.render(130).join('\n'))).toMatch(/investigate: thinking\s+xhigh/);
+						expect(stripVTControlCharacters(view.render(130).join('\n'))).toMatch(/Investigate thinking\s+xhigh/);
 					}
 				} else if (options.maxAgents) {
 					down();
@@ -889,8 +894,8 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect(sess.getActiveToolNames()).not.toContain('ralph_delegate');
 		Object.assign(options, { explicitModel: undefined, parallel: false, patches: false });
 		await sess.prompt('/ralph config');
-		expect(dialogs[1]).toMatch(/investigate: model\s+ralph-mock\/mock/);
-		expect(dialogs[1]).toMatch(/investigate: thinking\s+xhigh/);
+		expect(dialogs[1]).toMatch(/Investigate model\s+ralph-mock\/mock/);
+		expect(dialogs[1]).toMatch(/Investigate thinking\s+xhigh/);
 		expect(dialogs[1]).toMatch(/Delegate work\s+disabled/);
 		expect(dialogs[1]).toMatch(/Parallel workers\s+disabled/);
 		expect(dialogs[1]).toMatch(/Allow candidate patches\s+disabled/);
