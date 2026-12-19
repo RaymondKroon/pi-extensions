@@ -6,6 +6,7 @@ import type { Deadline } from './delegation.ts';
 import type { resolveWorkerModel, Role } from './delegation-settings.ts';
 import { workspacePath, type WorkerRead } from './worker-read.ts';
 import type { WorkerTranscript } from './worker-transcripts.ts';
+import { workerContextError } from './worker-context.ts';
 
 export type Assignment = { role: Role; question: string; constraints: string; files: string[]; writes?: string[] };
 export type WorkerEdit = (path: string, oldText: string, newText: string) => void;
@@ -19,7 +20,7 @@ export type WorkerResult = WorkerUsage & {
 };
 
 const readTool = {
-	name: 'read', description: 'Read an assigned text file, starting at an optional 1-based line.',
+	name: 'read', description: 'Read an assigned text file, starting at an optional 1-based line. If a repeat read is identical, the result points to its full text earlier in this conversation.',
 	parameters: Type.Object({ path: Type.String(), offset: Type.Optional(Type.Integer({ minimum: 1 })) }, { additionalProperties: false })
 };
 
@@ -76,16 +77,26 @@ export async function runWorker(
 		...usage, status, report, model: name, elapsedMs: deadline.elapsedMs()
 	});
 	if ((assignment.role === 'implement') !== !!edit) throw Error('Invalid worker capabilities');
-	const textResult = (text: string) => ({ content: [{ type: 'text' as const, text: text.slice(0, 8100) }], details: {} });
+	const replyTokens = Math.min(model.maxTokens, 2048);
+	const textResult = (text: string) => ({ content: [{ type: 'text' as const, text }], details: {} });
+	const earlierReads = new Map<string, { callId: string; text: string }>();
 	const reader: AgentTool<typeof readTool.parameters> = {
 		...readTool, label: 'Read',
-		async execute(_, { path, offset = 1 }) {
+		async execute(callId, { path, offset = 1 }) {
 			deadline.check();
 			if (!assignment.files.includes(path)) throw Error('Unassigned file');
 			usage.calls++;
 			progress({ ...usage }, `Reading ${path}`);
 			deadline.check();
-			return textResult(await read(path, offset, signal));
+			// Always perform the authorized read. Only collapse an exact repeat of
+			// the same page, with its earlier full result still in the transcript.
+			const raw = await read(path, offset, signal);
+			const text = raw.length <= 8100 ? raw : `${raw.slice(0, 8000)}\n[truncated]`;
+			const key = JSON.stringify([path, offset]);
+			const earlier = earlierReads.get(key);
+			if (earlier?.text === text) return textResult(`Identical to earlier read ${JSON.stringify(earlier.callId)} (same file and offset); see its full result above.`);
+			earlierReads.set(key, { callId, text });
+			return textResult(text);
 		}
 	};
 	const editor: AgentTool<typeof editTool.parameters> = {
@@ -155,13 +166,9 @@ export async function runWorker(
 				failure = 'Worker request limit reached';
 				throw Error(failure);
 			}
-			// Fit the worker's bounded reads and replies on large-window models.
-			// Keep the conservative byte-for-token check for smaller models and
-			// leave room for provider framing and the next reply.
-			const size = Buffer.byteLength(JSON.stringify(context));
-			const limit = Math.min(256_000, model.contextWindow - 3072);
-			if (size > limit) {
-				failure = `Worker context limit reached (${size} bytes, Ralph limit ${Math.max(0, limit)} bytes)`;
+			const contextError = workerContextError(context, model.contextWindow, replyTokens);
+			if (contextError) {
+				failure = contextError;
 				throw Error(failure);
 			}
 			failure = 'Worker request failed';
@@ -172,7 +179,7 @@ export async function runWorker(
 			transcript?.(`Model request ${usage.requests}`);
 			return registry.streamSimple(model, context, {
 				signal, reasoning: thinking === 'off' ? undefined : thinking,
-				maxTokens: Math.min(model.maxTokens, 2048), maxRetries: 0
+				maxTokens: replyTokens, maxRetries: 0
 			});
 		}));
 		deadline.check();

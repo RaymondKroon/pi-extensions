@@ -7,19 +7,20 @@ import { WorkerPool, type LaunchCounts } from './delegation.ts';
 import { workerSettings } from './delegation-settings.ts';
 import { permissionEdit, permissionReader, workspacePath } from './worker-read.ts';
 import { assignmentText, runWorker, type Assignment, type Selection } from './worker-runner.ts';
+import { workerContextError } from './worker-context.ts';
 
 const assignment: Assignment = { role: 'investigate', files: ['app.ts'], question: 'Where is main?', constraints: 'Read only.' };
 const selection = { model: { contextWindow: 80_000, maxTokens: 4000, cost: { input: 1 } }, thinking: 'low', name: 'test/model' } as Selection;
 const readCall = (name = 'read', path = 'app.ts') => ({ type: 'toolCall', id: 'a', name, arguments: { path } });
 const report = { type: 'text', text: JSON.stringify({ answer: 'Found main', evidence: ['app.ts:1'], gaps: [], blocked: false }) };
-function provider(replies: unknown[][], seen: Context[] = [], cost = 0.01) {
+function provider(replies: unknown[][], seen: Context[] = [], cost = 0.01, totals: number[] = []) {
 	return { streamSimple: (_: unknown, ctx: Context) => {
 		seen.push(structuredClone(ctx));
 		const content = replies.shift()!;
 		const stream = createAssistantMessageEventStream();
 		const reason = content.some(c => (c as {type: string}).type === 'toolCall') ? 'toolUse' : 'stop';
 		stream.push({ type: 'done', reason, message: { role: 'assistant', stopReason: reason,
-			content, usage: { totalTokens: 30, cost: { total: cost } } } as never });
+			content, usage: { totalTokens: totals[seen.length - 1] ?? 30, cost: { total: cost } } } as never });
 		return stream;
 	} } as unknown as Parameters<typeof runWorker>[0];
 }
@@ -54,21 +55,76 @@ test('the opt-in worker transcript includes replies and tool results, not thinki
 	expect(frames.join('\n')).not.toContain('private tool error');
 });
 
-test('large-window workers can send more than 64 KB of context without dropping the smaller-model guard', async () => {
-	const calls = Array.from({ length: 10 }, (_, i) => ({ ...readCall(), id: `read-${i}` }));
-	for (const contextWindow of [64_000, 256_000]) {
+test('a read-heavy implementation fits a large token budget, preserves evidence and edits once', async () => {
+	const calls = Array.from({ length: 10 }, (_, i) => ({ ...readCall(), id: `read-${i}`, arguments: { path: 'app.ts', offset: i + 1 } }));
+	const edit = { ...readCall('edit'), id: 'apply', arguments: { path: 'app.ts', oldText: 'old', newText: 'new' } };
+	const task = { ...assignment, role: 'implement', writes: ['app.ts'] } as const;
+	for (const contextWindow of [8_000, 64_000, 256_000]) {
 		const seen: Context[] = [];
+		const edits: unknown[][] = [];
 		const model = { ...selection.model, contextWindow };
-		const result = await runWorker(provider([calls, [report]], seen), { ...selection, model }, assignment,
-			async () => 'x'.repeat(8000), budget(signal), () => {});
-		if (contextWindow === 64_000) {
+		const result = await runWorker(provider([calls, [edit], [report]], seen), { ...selection, model }, task,
+			async (_path, offset) => `Page ${offset}\n${'x'.repeat(7900)}`, budget(signal), () => {}, (...args) => edits.push(args));
+		if (contextWindow === 8_000) {
 			expect(result).toMatchObject({ status: 'failed', calls: 10, requests: 1 });
-			expect(result.report).toContain('Ralph limit 60928 bytes');
+			expect(result.report).toMatch(/estimated \d+ input tokens, budget 5152; model window 8000, reply reserve 2048/);
+			expect(seen).toHaveLength(1);
+			expect(edits).toEqual([]);
 		} else {
-			expect(result).toMatchObject({ status: 'reported', calls: 10, requests: 2 });
-			expect(Buffer.byteLength(JSON.stringify(seen[1]))).toBeGreaterThan(64_000);
+			expect(result).toMatchObject({ status: 'reported', calls: 11, requests: 3 });
+			expect(edits).toEqual([['app.ts', 'old', 'new']]);
+			const last = JSON.stringify(seen[2]);
+			expect(Buffer.byteLength(last)).toBeGreaterThan(64_000);
+			for (const text of ['Page 1\\n', 'Page 10\\n', 'Read only.', 'Where is main?', 'Applied to the private candidate']) {
+				expect(last).toContain(text);
+			}
+			expect(result.report).toContain('app.ts:1');
 		}
 	}
+});
+
+test('only exact repeat reads of the same page use a reference; every read is still executed', async () => {
+	const calls = [1, 1, 2, 1].map((offset, i) => ({ ...readCall(), id: `read-${i}`, arguments: { path: 'app.ts', offset } }));
+	const seen: Context[] = [];
+	const offsets: number[] = [];
+	const same = 's'.repeat(4000);
+	const changed = 'd'.repeat(4000);
+	const result = await runWorker(provider([calls, [report]], seen), { ...selection, model: { ...selection.model, contextWindow: 8000 } }, assignment,
+		async (_path, offset) => offsets.push(offset) < 4 ? same : changed, budget(signal), () => {});
+	expect(offsets).toEqual([1, 1, 2, 1]);
+	expect(seen[1]?.messages.filter(m => m.role === 'toolResult').flatMap(m => m.content)).toEqual([
+		{ type: 'text', text: same },
+		{ type: 'text', text: 'Identical to earlier read "read-0" (same file and offset); see its full result above.' },
+		{ type: 'text', text: same },
+		{ type: 'text', text: changed }
+	]);
+	expect(result.status).toBe('reported');
+});
+
+test('an over-budget worker stops after a private edit without replay or a successful report', async () => {
+	const seen: Context[] = [];
+	let edits = 0;
+	const edit = { ...readCall('edit'), id: 'apply', arguments: { path: 'app.ts', oldText: 'old', newText: 'new' } };
+	const task = { ...assignment, role: 'implement', writes: ['app.ts'] } as const;
+	const result = await runWorker(provider([[readCall()], [edit], [report]], seen, 0.01, [30, 5500]),
+		{ ...selection, model: { ...selection.model, contextWindow: 8000 } }, task,
+		async () => 'old', budget(signal), () => {}, () => { edits++; });
+	expect(edits).toBe(1);
+	expect(seen).toHaveLength(2);
+	expect(result).toMatchObject({ status: 'failed', calls: 2, requests: 2, tokens: 5530 });
+	expect(result.report).toContain('Worker context limit reached');
+});
+
+test('worker context estimates account for provider usage, multibyte input and reply reserve', () => {
+	const assistant = { role: 'assistant', content: [], stopReason: 'toolUse',
+		usage: { input: 400, output: 100, cacheRead: 4900, cacheWrite: 20, totalTokens: 500 } } as Context['messages'][number];
+	const tail = { role: 'user', content: 'a'.repeat(300), timestamp: 2 } as const;
+	expect(workerContextError({ messages: [assistant, tail] }, 8000, 2048)).toContain('estimated 5532 input tokens, budget 5152');
+	expect(workerContextError({ messages: [assistant, tail] }, 8000, 1024)).toBeUndefined();
+	const context = (content: string): Context => ({ messages: [{ ...tail, content }] });
+	expect(workerContextError(context('x'.repeat(4000)), 8000, 2048)).toBeUndefined();
+	expect(workerContextError(context('漢'.repeat(4000)), 8000, 2048)).toContain('estimated 6679 input tokens');
+	expect(workerContextError(context('漢'.repeat(90_000)), 256_000, 2048)).toMatch(/payload limit reached \(\d+ bytes, Ralph limit 256000 bytes/);
 });
 
 test('never invoke other tools, undeclared files or leak arbitrary provider output', async () => {
