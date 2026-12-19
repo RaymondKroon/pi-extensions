@@ -4,7 +4,8 @@
 	"type": "module",
 	"keywords": ["pi-package"],
 	"scripts": {
-		"test": "bun test ."
+		"test": "bun test .",
+		"typecheck": "tsc --strict --skipLibCheck --noEmit --allowImportingTsExtensions --moduleResolution bundler --module esnext --target es2023 index.ts"
 	},
 	"pi": {
 		"extensions": ["./index.ts"]
@@ -18,5 +19,14 @@
 	},
 	"dependencies": {
 		"handlebars": "^4.7.9"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-agent-core": "1.10.0",
+		"@earendil-works/pi-ai": "1.10.0",
+		"@earendil-works/pi-coding-agent": "1.10.0",
+		"@earendil-works/pi-tui": "1.10.0",
+		"@types/node": "^24.0.0",
+		"typebox": "1.3.27",
+		"typescript": "5.9.3"
 	}
 }
