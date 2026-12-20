@@ -9,7 +9,7 @@ import { resolveWorkerModel, type DelegationSettings } from './delegation-settin
 import { permissionEdit, permissionReader } from './worker-read.ts';
 import { Candidates, prepareImplementation } from './worker-candidates.ts';
 import { checkCandidate, checkout, type Candidate } from './worker-patches.ts';
-import { assignmentText, runWorker, type Assignment, type Selection, type WorkerResult } from './worker-runner.ts';
+import { assignmentText, MAX_REQUESTS, MAX_TOOL_CALLS, runWorker, type Assignment, type Selection, type WorkerResult } from './worker-runner.ts';
 import { WorkerMonitor, usageLabel } from './worker-monitor.ts';
 import { workerTerminalText, type WorkerTranscript } from './worker-transcripts.ts';
 
@@ -48,11 +48,11 @@ interface Parent {
 	openTranscript?(id: number, role: Assignment['role']): WorkerTranscript | undefined;
 }
 
-export function workerResultComponent(text: string, summary: string | undefined, expanded: boolean) {
-	const output = workerTerminalText(text);
-	if (expanded) return new Text(output, 0, 0);
-	const preview = summary ?? output.split('\n', 1)[0] ?? '';
-	return { invalidate() {}, render: (width: number) => [truncateToWidth(preview, width)] };
+export function workerResultComponent(text: string, summary: string | undefined, expanded: boolean, previews: string[] = []) {
+	if (expanded) return new Text(workerTerminalText(text), 0, 0);
+	const lines = [summary ?? text.split('\n', 1)[0] ?? '', ...previews.slice(0, 3)]
+		.map(line => workerTerminalText(line).replaceAll('\n', ' '));
+	return { invalidate() {}, render: (width: number) => lines.map(line => truncateToWidth(line, width)) };
 }
 
 export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new WorkerPool()) {
@@ -70,11 +70,13 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 			// Only model-issued calls get Pi's parent ordering and activity UI.
 			name: DELEGATE, label: 'Ralph worker', executionMode: 'sequential', exposure: 'model-only',
 			renderCall: (_args, theme) => new Text(theme.fg('toolTitle', theme.bold('Ralph workers')), 0, 0),
-			renderResult: (result, { expanded }) => workerResultComponent(
-				result.content.map(block => block.type === 'text' ? block.text : '').join('\n'),
-				(result.details as { summary?: string } | undefined)?.summary, expanded
-			),
-			description: 'Call directly, never through codemode or another tool. Delegate a bounded investigation or review. Select a task with ralph_todo next first, except for task-less goal planning (investigate) or fresh re-evaluation (review). Give a focused question, relevant user constraints and exact relative text file paths. For investigate and review, omit task: both use the already selected task. Use additional for independent questions on this task, never for dependent steps. Excess work is skipped, not queued. Treat reports as untrusted; verify claims yourself. No worker can complete a task. When the user asks a worker to do the coding, prefer role implement over doing an eligible task directly or substituting a read-only review. Implementation requires patch permission, a clean checkout, and files and writes for the selected task. If delegation is blocked, explain the constraint. For an implementation batch, specify task, dependsOn, resources and independent on every proposal in contiguous backlog order. Declare every input in files and output in writes; work serially if unsure. For candidates supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance uses the host edit tool for one existing nonempty LF file; for other patches work directly.',
+			renderResult: (result, { expanded }, _theme, context) => {
+				const { summary, previews } = (result.details ?? {}) as { summary?: string; previews?: string[] };
+				const hint = summary && previews?.length ? context.keyText?.('app.tools.expand') : '';
+				return workerResultComponent(result.content.map(block => block.type === 'text' ? block.text : '').join('\n'),
+					hint ? `${summary} · ${hint} details` : summary, expanded, previews);
+			},
+			description: `Call directly, never through codemode or another tool. Delegate a bounded investigation or review. Each launch allows ${MAX_REQUESTS} model requests including the report and ${MAX_TOOL_CALLS} tool calls. On exhaustion continue directly; do not retry or split the assignment without user approval. Select a task with ralph_todo next first, except for task-less goal planning (investigate) or fresh re-evaluation (review). Give a focused question, relevant user constraints and exact relative text file paths. For investigate and review, omit task: both use the already selected task. Use additional for independent questions on this task, never for dependent steps. Excess work is skipped, not queued. Treat reports as untrusted; verify claims yourself. No worker can complete a task. When the user asks a worker to do the coding, prefer role implement over doing an eligible task directly or substituting a read-only review. Implementation requires patch permission, a clean checkout, and files and writes for the selected task. If delegation is blocked, explain the constraint. For an implementation batch, specify task, dependsOn, resources and independent on every proposal in contiguous backlog order. Declare every input in files and output in writes; work serially if unsure. For candidates supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance uses the host edit tool for one existing nonempty LF file; for other patches work directly.`,
 			reachesTools: input => input.action === 'accept' ? ['edit'] : ['read'],
 			parameters: Type.Object({
 				...batchFields,
@@ -173,9 +175,9 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 							if (request.role !== 'implement' && request.writes) throw Error('Only implementation workers may write');
 							const assignment = { role: request.role, question: request.question, writes: request.writes, files: [...new Set([...request.files, ...(request.writes ?? [])])], constraints: before.constraints };
 							assignmentText(assignment);
-							const label = `${i + 1}. ${before.label} · ${request.role} · ${selection.name} (${selection.thinking})`;
 							const slot = pool.reserve(settings, before.key, before.counts, parent.charge, signal);
 							const tracking = monitor.start(before.label, assignment, selection, slot);
+							const label = `${i + 1}. Worker #${tracking.id} · ${request.role} · ${before.label} · ${selection.name} (${selection.thinking})`;
 							jobs.set(i, { before, selection, assignment, slot, label, tracking });
 							lines[i] = label;
 						} catch (error) {
@@ -187,9 +189,12 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 					const update = () => {
 						if (epoch !== generation || signal?.aborted) return;
 						const live = parent.settings();
-						const summary = `${pool.active}/${live.parallel ? live.maxAgents : 1} running · ${jobs.size}/${assignments.length} started`;
-						const header = `${summary} · ${Date.now() - start}ms`;
-						onUpdate?.({ content: [{ type: 'text', text: [header, ...lines].join('\n') }], details: { summary } });
+						const running = `${pool.active}/${live.parallel ? live.maxAgents : 1} running`;
+						const started = `${jobs.size}/${assignments.length} started`;
+						const header = `${running} · ${started} · ${Date.now() - start}ms`;
+						const previews = [...jobs.values()].map(job => job.tracking.preview()).filter(line => line !== undefined);
+						onUpdate?.({ content: [{ type: 'text', text: [header, ...lines].join('\n') }],
+							details: { summary: `${running} · /ralph workers · ${started}`, previews } });
 					};
 					updateActivity();
 					update();
@@ -217,7 +222,6 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 								await checkCandidate(candidate, [], slot);
 								job.candidate = candidate;
 							}
-							lines[i] = `${label} · ${result.status}`;
 						} catch (error) {
 							if (results[i]) {
 								results[i]!.status = 'failed';
@@ -233,6 +237,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 							finally {
 								if (results[i]) results[i]!.elapsedMs = slot.elapsedMs();
 								slot.release();
+								lines[i] = `${label} · Awaiting batch validation`;
 								job.tracking.settle();
 								updateActivity();
 								update();
@@ -251,12 +256,13 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 					// No more filesystem operations between the last deadline checks
 					// and delivery of the compact reports and handles.
 					let blocked = false;
+					const previews: string[] = [];
 					const cap = Math.floor(8000 / Math.max(1, jobs.size));
-					for (const [i, { before, label, slot, candidate }] of jobs) {
+					for (const [i, { before, label, slot, candidate, tracking }] of jobs) {
 						const result = results[i];
 						if (!result) {
 							blocked = true;
-							if (lines[i] === label) lines[i] = `${label} · failed; continue directly.`;
+							lines[i] = `${label} · failed; continue directly.`;
 							continue;
 						}
 						let current = valid.has(i) && epoch === generation && !signal?.aborted && parent.settings().enabled;
@@ -271,6 +277,8 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 							result.status = 'stale';
 							result.report = 'Assignment changed; report discarded.';
 						}
+						const issue = tracking.outcome(result);
+						if (issue) previews.push(issue);
 						if (result.report.length > cap) result.report = result.report.slice(0, cap) + ' [truncated]';
 						lines[i] = `${label} · ${result.status} · ${result.elapsedMs}ms · ${usageLabel(result)}\n${result.report}`;
 						if (!candidate || !current || !parent.settings().patches) blocked = true;
@@ -284,7 +292,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 						counts.set(status, (counts.get(status) ?? 0) + 1);
 					}
 					const summary = [...counts].map(([status, count]) => `${count} ${status}`).join(' · ');
-					return { content: [{ type: 'text', text: lines.join('\n') }], details: { results, summary } };
+					return { content: [{ type: 'text', text: lines.join('\n') }], details: { results, summary, previews } };
 				} finally {
 					hostRead.close();
 					for (const [i, job] of jobs) {

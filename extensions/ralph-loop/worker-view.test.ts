@@ -39,11 +39,56 @@ test('dashboard bounds history, sanitizes labels, fits narrow widths and keeps p
 			view.handleInput(key);
 			for (const width of [12, 39, 80]) {
 				const lines = view.render(width);
-				expect(lines.length).toBeLessThanOrEqual(12);
+				expect(lines.length).toBeLessThanOrEqual(6);
 				expect(lines.every(line => visibleWidth(line) <= width && !/\x1b\[2J|\n/.test(line))).toBeTrue();
 			}
 		}
 	} finally { view.dispose(); }
+});
+
+test('the last read survives rapid requests; the dashboard shows bounded activity and the validated stop reason', () => {
+	const monitor = new WorkerMonitor();
+	const slot = new WorkerPool().reserve(settings(), 'test', {}, () => {});
+	const tracking = monitor.start('#8', assignment, selection, slot);
+	const view = workerView(monitor, settings, { fg: (_, s) => s, bold: s => s }, () => 24, () => {}, () => {});
+	try {
+		for (let i = 1; i <= 7; i++) tracking.progress({ ...usage, requests: i, calls: i }, `Reading app.ts:${i}`);
+		tracking.progress({ ...usage, requests: 8, calls: 7 }, 'Final report only');
+		expect(tracking.preview()).toContain('#1 8/8 req · review · Final report only · last: Reading app.ts:7');
+		expect(view.render(39).join('\n')).toContain('c cancel');
+		tracking.settle();
+		expect(tracking.preview()).toBeUndefined();
+		expect(monitor.rows()[0]?.issue).toBeUndefined();
+		const failure = { ...result, requests: 8, calls: 7, status: 'failed' as const, report: 'Worker request limit reached; continue directly.' };
+		tracking.finish(failure);
+		expect(tracking.outcome(failure)).toContain('#1 8/8 req · Request limit');
+		expect(view.render(39).join('\n')).toContain('Request limit');
+		view.handleInput('\r');
+		const details = view.render(90).join('\n');
+		expect(details).toContain('8/8 requests · 7/16 tools');
+		expect(details).toContain('continue directly');
+		expect(details).toContain('Reading app.ts:7\nReading app.ts:6\nReading app.ts:5');
+		expect(details).not.toContain('Reading app.ts:4');
+		const narrow = view.render(42);
+		expect(narrow.length).toBeLessThanOrEqual(24 - 9);
+		expect(narrow.at(-1)).toContain('Esc back');
+		for (let i = 0; i < 20; i++) view.handleInput('\x1b[B');
+		expect(view.render(42).join('\n')).toContain('Assignment\nReview');
+	} finally { view.dispose(); slot.release(); }
+});
+
+test('compact rows are bounded, sanitized and never quote worker text or setup errors', () => {
+	const slot = new WorkerPool().reserve(settings(), 'test', {}, () => {});
+	try {
+		const tracking = new WorkerMonitor().start('#1', assignment, selection, slot);
+		const previews = [tracking.preview()!, tracking.outcome({ ...result, status: 'blocked' })!,
+			tracking.outcome({ ...result, status: 'failed', report: 'Worker setup failed: Private path' })!, 'overflow'];
+		for (const width of [12, 39, 100]) {
+			const lines = workerResultComponent('Private report', 'Live\x1b[2J\nsummary', false, previews).render(width);
+			expect(lines).toHaveLength(4);
+			expect(lines.every(line => visibleWidth(line) <= width && !/\x1b\[2J|\n|overflow|[Pp]rivate/.test(line))).toBeTrue();
+		}
+	} finally { slot.release(); }
 });
 
 test('Zellij mirror is read-only, exits on shutdown, cleans up launch failures and never cancels a worker', async () => {

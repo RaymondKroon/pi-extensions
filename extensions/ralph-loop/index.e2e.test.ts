@@ -985,6 +985,29 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await sess.prompt('/ralph stop');
 	});
 
+	test('Pi sends request eight without tools and delivers a blocked report without retrying', async () => {
+		await writeFile(join(projectDir, 'app.ts'), 'PRIVATE_WORKER_TEXT');
+		const report = JSON.stringify({ answer: 'Partial finding', evidence: ['app.ts:1'], gaps: ['Need caller'], blocked: true });
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
+			toolCallResponder('ralph_delegate', { role: 'investigate', files: ['app.ts'], question: 'Find the caller.' }, 'call_delegate'),
+			...Array.from({ length: 7 }, (_, i) => toolCallResponder('read', { path: 'app.ts' }, `call_read_${i}`)),
+			textResponder(report), textResponder('Parent will continue directly.')
+		]);
+		const sess = await workerSession();
+		await sess.prompt('/ralph start');
+		await waitFor(() => endpoint!.requests.length >= 11, 'parent receives blocked report');
+		const last = endpoint.requests[9]!;
+		expect(last.body.tools ?? []).toEqual([]);
+		expect(requestText(last)).toContain('Final request (request limit)');
+		expect(requestText(last)).toContain('PRIVATE_WORKER_TEXT');
+		const parent = requestText(endpoint.requests[10]!);
+		expect(parent).toContain('blocked');
+		expect(parent).toContain('Need caller');
+		expect(parent).not.toContain('PRIVATE_WORKER_TEXT');
+		await sess.prompt('/ralph stop');
+	});
+
 	for (const deny of [false, true]) test(`isolated worker via Pi registry and nested read (denied: ${deny})`, async () => {
 		await writeFile(join(projectDir, 'app.ts'), 'const PRIVATE_WORKER_TEXT = 41;');
 		const report = JSON.stringify({ answer: 'Found the constant', evidence: ['app.ts:1'], gaps: [], blocked: false });

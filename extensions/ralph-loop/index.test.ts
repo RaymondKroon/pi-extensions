@@ -690,6 +690,33 @@ describe('delegation lifecycle', () => {
 		await fake.fire('session_shutdown', ui.ctx);
 	});
 
+	test('compact delegation tracks live IDs and shows a context failure without exposing the other report', async () => {
+		const { fake, ui, call, reply, state } = await workerLoop(true);
+		await call({ action: 'next' });
+		// The long second question alone exceeds the input budget; the other worker still runs.
+		Object.assign(ui.ctx.model, { contextWindow: 2100 });
+		const tool = fake.tools.get('ralph_delegate') as {
+			execute(...args: unknown[]): Promise<unknown>;
+			renderResult(...args: unknown[]): { render(width: number): string[] };
+		};
+		const render = (result: unknown, expanded = false) => tool.renderResult(result, { expanded }, {}, { keyText: () => 'ctrl+o' }).render(100).join('\n');
+		const updates: string[] = [];
+		const run = tool.execute('job', { ...params, additional: [{ ...params, question: '界'.repeat(1500) }] }, undefined,
+			(result: unknown) => updates.push(render(result)), ui.ctx);
+		await flush();
+		expect(updates.some(text => text.includes('#1 1/8 req · investigate') && text.includes('Find main'))).toBeTrue();
+		expect(updates[0]).toContain('#2 0/8 req');
+		expect(updates[0]).toContain('/ralph workers');
+		reply();
+		const result = await run;
+		expect(render(result)).toContain('1 reported · 1 failed · ctrl+o details');
+		expect(render(result)).toContain('#2 0/8 req · Context limit');
+		expect(render(result)).not.toContain('stale answer');
+		expect(render(result, true)).toContain('stale answer');
+		expect(render(result, true)).toContain('estimated');
+		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 2 } });
+	});
+
 	test('workers dashboard cancels only the confirmed selection and retains the other report', async () => {
 		const { fake, ui, call, reply } = await workerLoop(true);
 		await call({ action: 'next' });
