@@ -31,7 +31,7 @@ export function createRalphSettings(
 	onClose: () => void,
 	requestRender: () => void,
 	height: () => number,
-	detail?: (id: string) => { row: string; summary: string }
+	detail?: (id: string) => { saved: string; inUse: string }
 ) {
 	let tab = 0;
 	let editing: string | undefined;
@@ -87,13 +87,24 @@ export function createRalphSettings(
 			try {
 				if (detail && !editing) for (const item of currentRows) {
 					if (item.id === 'scope' && scope) item.currentValue = scopeNames[scope];
-					else item.currentValue = detail(item.id).row;
+					else {
+						const { saved, inUse } = detail(item.id);
+						// The row is always about the selected scope. On a
+						// narrow pane, the selected row's help carries In use.
+						item.currentValue = bodyWidth >= 72 ? `${saved}  ·  In use: ${inUse}` : saved;
+					}
 				}
 				body = lists[tab]!.render(bodyWidth);
 			} finally {
 				currentRows.forEach((item, i) => { item.currentValue = originals[i]!; });
 			}
-			if (editing && detail && bodyHeight > 1) body = [theme.fg('dim', detail(editing).summary), ...body];
+			if (editing && detail && bodyHeight > 1) {
+				const { saved, inUse } = detail(editing);
+				const edited = scope ? `${scopeNames[scope]}: ${saved}` : saved;
+				const summary = `In use: ${inUse} · ${edited}`;
+				const lines = visibleWidth(summary) <= bodyWidth ? [summary] : [`In use: ${inUse}`, edited];
+				body = [...lines.slice(0, bodyHeight - 1).map(line => theme.fg('dim', line)), ...body];
+			}
 			// A very short terminal can cut into the list itself, not just its help.
 			// Keep the Pi list selection or numeric input cursor in the viewport.
 			const focus = body.findIndex(line => line.includes(CURSOR_MARKER) || stripVTControlCharacters(line).startsWith('→ '));

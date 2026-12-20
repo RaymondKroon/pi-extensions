@@ -1,6 +1,6 @@
 export const configScopes = ['directory', 'global', 'session'] as const;
 export type ConfigScope = typeof configScopes[number];
-export const scopeNames = { directory: 'Directory', global: 'Global', session: 'Session', builtIn: 'Built-in' } as const;
+export const scopeNames = { directory: 'Directory', global: 'Global', session: 'Session', builtIn: 'Default' } as const;
 export const UNSET = 'unset';
 
 // null masks a legacy value in this same scope. It is not a setting and does

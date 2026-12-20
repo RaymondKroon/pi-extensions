@@ -475,9 +475,9 @@ for (const existing of [false, true]) test(`parent write cannot grant workers or
 	expect(sess.getActiveToolNames().includes('ralph_delegate')).toBe(existing);
 	if (existing) {
 		await sess.prompt('/ralph config'); // revoke through the same tab
-		expect(dialogs[1]).toMatch(/Parallel workers\s+disabled/);
-		expect(dialogs[1]).toMatch(/Allow candidate patches\s+disabled/);
-		expect(dialogs[1]).toMatch(/Maximum workers\s+1\b/);
+		expect(dialogs[1]).toMatch(/Parallel workers\s+Unset\s+·\s+In use: disabled \(Default\)/);
+		expect(dialogs[1]).toMatch(/Allow candidate patches\s+Unset\s+·\s+In use: disabled \(Default\)/);
+		expect(dialogs[1]).toMatch(/Maximum workers\s+Unset\s+·\s+In use: 1 \(Session\)/);
 		expect(sess.getActiveToolNames()).not.toContain('ralph_delegate');
 	}
 	sess.dispose();
@@ -908,10 +908,10 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await sess.prompt('/ralph config');
 		expect(dialogs[1]).toMatch(/Investigate model\s+ralph-mock\/mock/);
 		expect(dialogs[1]).toMatch(/Investigate thinking\s+xhigh/);
-		expect(dialogs[1]).toMatch(/Delegate work\s+disabled/);
-		expect(dialogs[1]).toMatch(/Parallel workers\s+disabled/);
-		expect(dialogs[1]).toMatch(/Allow candidate patches\s+disabled/);
-		expect(dialogs[1]).toMatch(/Maximum workers\s+3\b/);
+		expect(dialogs[1]).toMatch(/Delegate work\s+Unset\s+·\s+In use: disabled \(Default\)/);
+		expect(dialogs[1]).toMatch(/Parallel workers\s+Unset\s+·\s+In use: disabled \(Default\)/);
+		expect(dialogs[1]).toMatch(/Allow candidate patches\s+Unset\s+·\s+In use: disabled \(Default\)/);
+		expect(dialogs[1]).toMatch(/Maximum workers\s+Unset\s+·\s+In use: 3 \(Default\)/);
 		expect(sess.getActiveToolNames()).not.toContain('ralph_delegate');
 		expect(endpoint.requests).toHaveLength(0);
 	});
@@ -925,13 +925,13 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await sess.reload();
 		expect(sess.getActiveToolNames()).toContain('ralph_delegate');
 		await sess.prompt('/ralph config');
-		expect(dialogs[1]).toMatch(/Delegate work\s+enabled \(Global\)/);
-		expect(dialogs[1]).toMatch(/Parallel workers\s+enabled \(Global\)/);
-		expect(dialogs[1]).toMatch(/Allow candidate patches\s+enabled \(Global\)/);
-		expect(dialogs[1]).toMatch(/Maximum workers\s+5 \(Global\)/);
+		expect(dialogs[1]).toMatch(/Delegate work\s+Unset\s+·\s+In use: enabled \(Global\)/);
+		expect(dialogs[1]).toMatch(/Parallel workers\s+Unset\s+·\s+In use: enabled \(Global\)/);
+		expect(dialogs[1]).toMatch(/Allow candidate patches\s+Unset\s+·\s+In use: enabled \(Global\)/);
+		expect(dialogs[1]).toMatch(/Maximum workers\s+Unset\s+·\s+In use: 5 \(Global\)/);
 		sess.dispose();
 		await workerSession(options);
-		expect(dialogs[2]).toMatch(/Delegate work\s+enabled \(Global\)/);
+		expect(dialogs[2]).toMatch(/Delegate work\s+Unset\s+·\s+In use: enabled \(Global\)/);
 		expect(endpoint.requests).toHaveLength(0);
 	});
 

@@ -5616,15 +5616,15 @@ export default function (pi: ExtensionAPI) {
 			const effective = resolvedValue(profiles, key);
 			const saved = overrideValue(profiles[scope], key);
 			return {
-				row: effective ? `${effective.value} (${scopeNames[effective.scope]})` : '',
-				summary: `Effective: ${effective?.value ?? 'unset'} (${scopeNames[effective?.scope ?? 'builtIn']}) · ${scopeNames[scope]}: ${saved ?? 'unset'}`
+				saved: saved ?? 'Unset',
+				inUse: effective ? `${effective.value} (${scopeNames[effective.scope]})` : 'None'
 			};
 		};
 		const items: SettingItem[] = [
 			{
 				id: 'scope',
 				label: 'Save to',
-				description: 'Session overrides Directory (and Git branch), which overrides Global. Unset reveals the next value.',
+				description: 'Rows show what is saved in this scope. In use shows the value Ralph is using now. Session overrides Directory, then Global.',
 				currentValue: 'directory',
 				values: [...configScopes]
 			},
@@ -5846,7 +5846,7 @@ export default function (pi: ExtensionAPI) {
 			if (item.id === 'scope') continue;
 			const description = Object.getOwnPropertyDescriptor(item, 'description');
 			Object.defineProperty(item, 'description', {
-				get: () => `${detail(item.id).summary}. ${description?.get?.call(item) ?? description?.value ?? ''}`,
+				get: () => `In use: ${detail(item.id).inUse}. ${description?.get?.call(item) ?? description?.value ?? ''}`,
 				configurable: true
 			});
 		}

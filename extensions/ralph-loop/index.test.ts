@@ -928,7 +928,7 @@ test('Models thinking choices follow the role model immediately and on reopening
 	enter();
 	expect(rows()).toMatch(/Investigate thinking\s+medium/);
 	enter();
-	expect(rows()).toMatch(/Investigate thinking\s+inherit/);
+	expect(rows()).toMatch(/Investigate thinking\s+Unset\s+·\s+In use: inherit \(Default\)/);
 	enter();
 	nextModel();
 	expect(rows()).toMatch(/Investigate thinking\s+off/);
@@ -937,7 +937,7 @@ test('Models thinking choices follow the role model immediately and on reopening
 	view = await open();
 	expect(rows()).toMatch(/Investigate model\s+local\/fast/);
 	enter();
-	expect(rows()).toMatch(/Investigate thinking\s+inherit/);
+	expect(rows()).toMatch(/Investigate thinking\s+Unset\s+·\s+In use: inherit \(Default\)/);
 	view.handleInput('\x1b[B'); view.handleInput('\x1b[B'); enter();
 	expect(rows()).toMatch(/Review thinking\s+high/);
 });
@@ -964,8 +964,8 @@ test('only the scoped store supplies model preferences, and no persisted source 
 		return stripVTControlCharacters([...workers, ...view.render(130)].join('\n'));
 	};
 	const beforeSave = await inspect();
-	expect(beforeSave).toMatch(/Investigate thinking\s+inherit/);
-	expect(beforeSave).toMatch(/Review thinking\s+inherit/);
+	expect(beforeSave).toMatch(/Investigate thinking\s+Unset\s+·\s+In use: inherit \(Default\)/);
+	expect(beforeSave).toMatch(/Review thinking\s+Unset\s+·\s+In use: inherit \(Default\)/);
 	expect(existsSync(storePath)).toBeFalse();
 
 	await writeFile(storePath, JSON.stringify({
@@ -975,14 +975,14 @@ test('only the scoped store supplies model preferences, and no persisted source 
 		} }
 	}));
 	const rows = await inspect();
-	expect(rows).toMatch(/Investigate thinking\s+low/);
-	expect(rows).toMatch(/Review thinking\s+inherit/);
-	expect(rows).toMatch(/Delegate work\s+disabled/);
-	expect(rows).toMatch(/Parallel workers\s+disabled/);
-	expect(rows).toMatch(/Allow candidate patches\s+disabled/);
-	expect(rows).toMatch(/Maximum workers\s+3\b/);
-	expect(rows).toMatch(/Delegations per task\s+3\b/);
-	expect(rows).toMatch(/Worker timeout \(seconds\)\s+300\b/);
+	expect(rows).toMatch(/Investigate thinking\s+Unset\s+·\s+In use: low \(Global\)/);
+	expect(rows).toMatch(/Review thinking\s+Unset\s+·\s+In use: inherit \(Global\)/);
+	expect(rows).toMatch(/Delegate work\s+Unset\s+·\s+In use: disabled \(Default\)/);
+	expect(rows).toMatch(/Parallel workers\s+Unset\s+·\s+In use: disabled \(Default\)/);
+	expect(rows).toMatch(/Allow candidate patches\s+Unset\s+·\s+In use: disabled \(Default\)/);
+	expect(rows).toMatch(/Maximum workers\s+Unset\s+·\s+In use: 3 \(Default\)/);
+	expect(rows).toMatch(/Delegations per task\s+Unset\s+·\s+In use: 3 \(Default\)/);
+	expect(rows).toMatch(/Worker timeout \(seconds\)\s+Unset\s+·\s+In use: 300 \(Default\)/);
 });
 
 test('configuration keeps grants and role models separate at wide and narrow widths', async () => {
@@ -1012,10 +1012,11 @@ test('configuration keeps grants and role models separate at wide and narrow wid
 	expect(text(28)).toContain('[Loop] 1/6');
 	for (let i = 0; i < 3; i++) view.handleInput('\t');
 	expect(text()).toContain('[Workers] 4/6');
-	expect(text()).toMatch(/Allow candidate patches\s+disabled/);
+	expect(text()).toMatch(/Allow candidate patches\s+Unset/);
 	expect(text()).not.toContain('Investigate thinking');
 	for (let i = 0; i < 4; i++) view.handleInput('\x1b[B');
-	expect(text()).toMatch(/→ Maximum workers\s+3/);
+	expect(text()).toMatch(/→ Maximum workers\s+Unset/);
+	expect(text()).toContain('In use: 3 (Default)');
 	view.handleInput('\r'); // worker limit editor
 	view.handleInput('\t'); // editor owns this key until it closes
 	expect(text()).toContain('Maximum workers (1–32)');
@@ -1025,7 +1026,7 @@ test('configuration keeps grants and role models separate at wide and narrow wid
 	expect(text()).toContain('[Models] 5/6');
 	expect(text()).toContain('Save to: Directory (Git branch)');
 	expect(text()).toMatch(/Save to\s+Directory/);
-	expect(text()).toMatch(/Implement thinking\s+inherit/);
+	expect(text()).toMatch(/Implement thinking\s+Unset/);
 	expect(text()).not.toContain('Delegate work');
 	view.handleInput('\x1b[B');
 	view.handleInput('\r'); // model picker
@@ -1041,7 +1042,7 @@ test('configuration keeps grants and role models separate at wide and narrow wid
 	expect(text(112)).toContain('Esc: back');
 	view.handleInput('\x1b');
 	view.handleInput('\x1b[Z');
-	expect(text()).toMatch(/→ Maximum workers\s+3/);
+	expect(text()).toMatch(/→ Maximum workers\s+Unset/);
 });
 
 test('configuration keeps the focused setting visible after resizing to a short pane', () => {
@@ -1087,11 +1088,11 @@ test('Workers settings use Session, Directory and Global with Unset and no cross
 	enter(); // Global
 	for (let i = 0; i < 3; i++) { down(); enter(); }
 	down(); enter(); view.handleInput('\x7f'); view.handleInput('5'); enter();
-	expect(text()).toMatch(/Maximum workers\s+5 \(Global\)/);
+	expect(text()).toMatch(/Maximum workers\s+5\s+·\s+In use: 5 \(Global\)/);
 	expect(status()).toContain('workers: parallel+patches (0/5)');
 	expect(fake.pi.getActiveTools()).toContain('ralph_delegate');
 	// Opening config in an existing session does not reread another session's save.
-	expect(stripVTControlCharacters((await open(existing, existingUi)).render(130).join('\n'))).toMatch(/Delegate work\s+disabled \(Built-in\)/);
+	expect(stripVTControlCharacters((await open(existing, existingUi)).render(130).join('\n'))).toMatch(/Delegate work\s+Unset\s+·\s+In use: disabled \(Default\)/);
 	expect(existing.pi.getActiveTools()).not.toContain('ralph_delegate');
 
 	await fake.fire('session_shutdown', ui.ctx);
@@ -1100,18 +1101,18 @@ test('Workers settings use Session, Directory and Global with Unset and no cross
 	expect(status()).toContain('workers: parallel+patches (0/5)');
 	view = await open();
 	down(); enter(); // Directory disables delegation even with Global enabled.
-	expect(text()).toMatch(/Delegate work\s+disabled \(Directory\)/);
+	expect(text()).toMatch(/Delegate work\s+disabled\s+·\s+In use: disabled \(Directory\)/);
 	expect(fake.pi.getActiveTools()).not.toContain('ralph_delegate');
 	up(); enter(); enter(); // Session
 	down(); enter(); // Session enables delegation for now.
-	expect(text()).toMatch(/Delegate work\s+enabled \(Session\)/);
+	expect(text()).toMatch(/Delegate work\s+enabled\s+·\s+In use: enabled \(Session\)/);
 	expect(status()).toContain('workers: parallel+patches (0/5)');
 	enter(); // Unset Session, back to Directory disabled.
-	expect(text()).toMatch(/Delegate work\s+disabled \(Directory\)/);
+	expect(text()).toMatch(/Delegate work\s+Unset\s+·\s+In use: disabled \(Directory\)/);
 	expect(status()).toContain('workers: off (0)');
 	up(); enter(); // Directory
 	down(); enter(); enter(); // Directory enabled, then Unset → Global enabled.
-	expect(text()).toMatch(/Delegate work\s+enabled \(Global\)/);
+	expect(text()).toMatch(/Delegate work\s+Unset\s+·\s+In use: enabled \(Global\)/);
 	expect(fake.pi.getActiveTools()).toContain('ralph_delegate');
 
 	// A temporary limit is applied, then clearing the input unsets it.
@@ -9593,7 +9594,7 @@ describe('ralph-loop extension (global config store)', () => {
 		expect(store.overrides!.dirs).toBeUndefined();
 	});
 
-	test('config shows effective settings in rows and selected-scope settings in the editor', async () => {
+	test('config rows follow the selected scope even when a Session override is in use', async () => {
 		initTheme();
 		await writeFile(autoFile(), RALPH_V1);
 		await writeStore({
@@ -9606,14 +9607,24 @@ describe('ralph-loop extension (global config store)', () => {
 		await fake.fire('session_start', fakeCtx.ctx, { reason: 'startup' });
 
 		const view = await openConfigUi(fake, fakeCtx);
-		const stripAnsi = (line: string) => line.replace(/\u001b\[[0-9;]*m/g, '');
-		const maxLine = (lines: string[]) => stripAnsi(lines.find((line) => line.includes('Maximum iterations'))!);
-		expect(maxLine(view.render(200))).toMatch(/Maximum iterations\s+8 \(Directory\)/);
-		view.handleInput('\r'); // Save to → Global
-		expect(maxLine(view.render(200))).toMatch(/Maximum iterations\s+8 \(Directory\)/);
-		for (let i = 0; i < 4; i++) view.handleInput('\x1b[B');
-		view.handleInput('\r');
-		expect(stripAnsi(view.render(100).join('\n'))).toContain('Effective: 8 (Directory) · Global: 5');
+		const render = (width = 110) => stripVTControlCharacters(view.render(width).join('\n'));
+		const input = (...keys: string[]) => keys.forEach(key => view.handleInput(key));
+		const downToLimit = () => input('\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B');
+		expect(render()).toMatch(/Maximum iterations\s+8\s+·\s+In use: 8 \(Directory\)/);
+		input('\r', '\r'); // Session
+		expect(render()).toMatch(/Maximum iterations\s+Unset\s+·\s+In use: 8 \(Directory\)/);
+		downToLimit();
+		input('\r', '\x15', '7', '\r');
+		expect(render()).toMatch(/Maximum iterations\s+7\s+·\s+In use: 7 \(Session\)/);
+		input('\x1b[A', '\x1b[A', '\x1b[A', '\x1b[A', '\r', '\r'); // Session → Directory → Global
+		expect(render()).toMatch(/Maximum iterations\s+5\s+·\s+In use: 7 \(Session\)/);
+		downToLimit();
+		expect(render(42)).toMatch(/Maximum iterations\s+5\s*│/);
+		expect(render(42)).toContain('In use: 7 (Session)');
+		input('\r');
+		expect(render()).toContain('In use: 7 (Session) · Global: 5');
+		expect(render(42)).toContain('In use: 7 (Session)');
+		expect(render(42)).toContain('Global: 5');
 	});
 
 	test('Models keyboard edits persist independent local and global profiles across sessions and Git branches', async () => {
@@ -9647,17 +9658,17 @@ describe('ralph-loop extension (global config store)', () => {
 		await view.fake.fire('session_shutdown', view.ui.ctx);
 
 		view = await openSession();
-		expect(rows()).toMatch(/Maximum iterations\s+7\b/);
+		expect(rows()).toMatch(/Maximum iterations\s+Unset\s+·\s+In use: 7 \(Global\)/);
 		models();
 		expect(rows()).toMatch(/Save to\s+Directory/);
-		expect(rows()).toMatch(/Investigate model\s+p\/strong/); // new session falls back to Global
+		expect(rows()).toMatch(/Investigate model\s+Unset\s+·\s+In use: p\/strong \(Global\)/);
 		down(); enter(); down(); enter(); // Local: Investigate = p/fast
 		down(); enter(); // Local: Investigate thinking = inherit (fast only supports off)
 		key('\x1b[A'); key('\x1b[A'); enter(); // view Global again
-		expect(rows()).toMatch(/Investigate model\s+p\/fast \(Directory\)/);
-		expect(rows()).toMatch(/Investigate thinking\s+inherit \(Directory\)/);
+		expect(rows()).toMatch(/Investigate model\s+p\/strong\s+·\s+In use: p\/fast \(Directory\)/);
+		expect(rows()).toMatch(/Investigate thinking\s+off\s+·\s+In use: inherit \(Directory\)/);
 		down(); enter();
-		expect(rows()).toContain('Effective: p/fast (Directory) · Global: p/strong');
+		expect(rows()).toContain('In use: p/fast (Directory) · Global: p/strong');
 		key('\x1b');
 		await view.fake.fire('session_shutdown', view.ui.ctx);
 		expect((await readStore()).overrides!.dirs![dir]!['refs/heads/primary']).toEqual({
@@ -9667,21 +9678,21 @@ describe('ralph-loop extension (global config store)', () => {
 
 		git('switch', '-qc', 'other');
 		view = await openSession();
-		expect(rows()).toMatch(/Maximum iterations\s+7\b/);
+		expect(rows()).toMatch(/Maximum iterations\s+Unset\s+·\s+In use: 7 \(Global\)/);
 		down(); down(); enter(); // save Local Loop only (DND)
 		models();
-		expect(rows()).toMatch(/Investigate model\s+p\/strong/); // branch isolated; Local Loop does not shadow Global Models
+		expect(rows()).toMatch(/Investigate model\s+Unset\s+·\s+In use: p\/strong \(Global\)/);
 		await view.fake.fire('session_shutdown', view.ui.ctx);
 		view = await openSession();
-		expect(rows()).toMatch(/Do Not Disturb\s+enabled/);
+		expect(rows()).toMatch(/Do Not Disturb\s+enabled\s+·\s+In use: enabled \(Directory\)/);
 		models();
-		expect(rows()).toMatch(/Investigate model\s+p\/strong/);
-		expect(rows()).toMatch(/Investigate thinking\s+off/);
+		expect(rows()).toMatch(/Investigate model\s+Unset\s+·\s+In use: p\/strong \(Global\)/);
+		expect(rows()).toMatch(/Investigate thinking\s+Unset\s+·\s+In use: off \(Global\)/);
 
 		git('switch', '-q', 'primary');
 		view = await openSession();
-		expect(rows()).toMatch(/Maximum iterations\s+7\b/); // Local Models does not shadow Global Loop
-		expect(rows()).toMatch(/Do Not Disturb\s+disabled/);
+		expect(rows()).toMatch(/Maximum iterations\s+Unset\s+·\s+In use: 7 \(Global\)/);
+		expect(rows()).toMatch(/Do Not Disturb\s+Unset\s+·\s+In use: disabled \(Default\)/);
 		models();
 		expect(rows()).toMatch(/Investigate model\s+p\/fast/);
 		expect(rows()).toMatch(/Investigate thinking\s+inherit/);
@@ -9695,18 +9706,18 @@ describe('ralph-loop extension (global config store)', () => {
 		const text = () => stripVTControlCharacters(view.render(110).join('\n'));
 		input('\r', '\r'); // Session
 		input('\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\r', '\x15', '7', '\r');
-		expect(text()).toMatch(/Maximum iterations\s+7 \(Session\)/);
+		expect(text()).toMatch(/Maximum iterations\s+7\s+·\s+In use: 7 \(Session\)/);
 		expect(statusLine(ui.widgets)).toContain('iteration 1/7');
 		input('\x1b[Z', '\x1b[Z', '\x1b[B', '\r', '\x1b[B', '\r');
-		expect(text()).toMatch(/Investigate model\s+p\/m \(Session\)/);
+		expect(text()).toMatch(/Investigate model\s+p\/m\s+·\s+In use: p\/m \(Session\)/);
 		expect(existsSync(storePath())).toBeFalse();
 		ui.branchEntries.push(...fake.entries);
 		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
 		view = await openLoopSettings(fake, ui);
-		expect(text()).toMatch(/Maximum iterations\s+10 \(Built-in\)/);
+		expect(text()).toMatch(/Maximum iterations\s+Unset\s+·\s+In use: 10 \(Default\)/);
 		expect(statusLine(ui.widgets)).toContain('iteration 1/10');
 		input('\x1b[Z', '\x1b[Z');
-		expect(text()).toMatch(/Investigate model\s+inherit \(Built-in\)/);
+		expect(text()).toMatch(/Investigate model\s+Unset\s+·\s+In use: inherit \(Default\)/);
 	});
 
 	test('settings tabs share the selected scope and display that scope’s rollover limits', async () => {
@@ -9732,7 +9743,7 @@ describe('ralph-loop extension (global config store)', () => {
 		expect(text()).toContain('[Loop]');
 		expect(text()).toMatch(/Save to\s+Session/);
 		view.handleInput('\x1b[Z');
-		expect(text()).toMatch(/Auto session rollover\s+enabled \(Global\)/);
+		expect(text()).toMatch(/Auto session rollover\s+Unset\s+·\s+In use: enabled \(Global\)/);
 	});
 
 	test('the config UI edits the per-mode cycle policies', async () => {
