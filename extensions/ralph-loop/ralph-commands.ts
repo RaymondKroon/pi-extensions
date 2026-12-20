@@ -17,7 +17,7 @@ export const RALPH_COMMANDS = [
 	{ value: 'stop', usage: 'stop [--force]', description: 'Stop after the current iteration, or abort immediately with --force.' },
 	{ value: 'reload', usage: 'reload', description: 'Reload Pi extensions and resources without losing Ralph state.' },
 	{ value: 'status', usage: 'status', description: 'Show the Ralph loop state and session limits.' },
-	{ value: 'workers', usage: 'workers [zellij [sessions [off]]]', description: 'Inspect or cancel workers, or view summaries or live transcripts in Zellij.' },
+	{ value: 'workers', usage: 'workers [zellij [sessions [off]]]', description: 'Inspect, steer or cancel workers (Alt+W), or mirror them in Zellij.' },
 	{ value: 'config', usage: 'config', description: 'Open settings; config checks edits trusted repository checks, config long-run offers a 30-context preset.' }
 ] as const;
 

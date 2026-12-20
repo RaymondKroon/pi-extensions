@@ -393,13 +393,15 @@ async function waitForRequestContaining(text: string, timeoutMs = 30000): Promis
 // responder must actually receive each fixture before it can return an answer.
 // Exercise the real config component. Writing a fixture file must never
 // substitute for the user's keystrokes, including for SDK sessions.
+type WorkerDialog = { handleInput(key: string): void; render(width: number): string[] };
 async function workerSession(
-	options: { parallel?: boolean; patches?: boolean; maxAgents?: number; dialogs?: string[]; inspectOnly?: boolean; grantScope?: 'directory' | 'global' | 'session'; explicitModel?: 'inherit' | 'xhigh'; parentModel?: string; codemode?: 'on' | 'only' } = {},
+	options: { onWorkers?: (view: WorkerDialog) => void; parallel?: boolean; patches?: boolean; maxAgents?: number; dialogs?: string[]; inspectOnly?: boolean; grantScope?: 'directory' | 'global' | 'session'; explicitModel?: 'inherit' | 'xhigh'; parentModel?: string; codemode?: 'on' | 'only' } = {},
 	config: Record<string, unknown> = {},
 	onPi?: Parameters<typeof createRalphSession>[3]
 ) {
 	initTheme();
 	const noop = () => {};
+	let configured = false;
 	const sess = await createRalphSession(endpoint!.port, { contextThresholds: { __default__: 0.9 }, ...config }, {
 		mode: 'tui',
 		uiContext: {
@@ -409,6 +411,12 @@ async function workerSession(
 				{ handleInput(key: string): void; render(width: number): string[] }) => {
 				const view = factory({ terminal: { rows: 32 }, requestRender: noop },
 					{ fg: (_: string, text: string) => text, bold: (text: string) => text }, undefined, noop);
+				if (configured && options.onWorkers) {
+					try { options.onWorkers(view); }
+					finally { view.handleInput('q'); }
+					return;
+				}
+				configured = true;
 				const down = () => view.handleInput('\x1b[B');
 				for (let i = 0; i < 3; i++) view.handleInput('\t');
 				if (options.dialogs) {
@@ -1107,6 +1115,59 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect(parent).toContain('Saw it');
 		expect(parent).toContain('access denied');
 		expect(parent).not.toContain('INSIDE_MARKER');
+		await sess.prompt('/ralph stop');
+	});
+	test('a Pi worker session accepts user steering mid-read without sending the conversation to the parent', async () => {
+		await writeFile(join(projectDir, 'app.ts'), 'FILE_ONLY');
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_todo', { action: 'next' }),
+			toolCallResponder('ralph_delegate', { role: 'investigate', files: ['app.ts'], question: 'Find main.' }, 'delegate'),
+			toolCallResponder('read', { path: 'app.ts' }, 'nested'),
+			textResponder(JSON.stringify({ answer: 'Main found', evidence: ['app.ts'], gaps: [], blocked: false })),
+			textResponder('Parent finished investigation.')
+		]);
+		const read = Promise.withResolvers<void>();
+		let waiting = false;
+		const screens: string[] = [];
+		const sess = await workerSession({ onWorkers: view => {
+			const render = () => screens.push(stripVTControlCharacters(view.render(110).join('\n')));
+			render();
+			view.handleInput('\r');
+			render();
+			if (waiting) {
+				view.handleInput('s');
+				view.handleInput('WORKER_ONLY');
+				view.handleInput('\r');
+			} else view.handleInput('t');
+			render();
+		} }, {}, api => {
+			(api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI).on('tool_call', async event => {
+				if (event.toolName === 'read' && event.parentToolCallId === 'delegate') {
+					waiting = true;
+					await read.promise;
+					waiting = false;
+				}
+			});
+		});
+		await sess.prompt('/ralph start');
+		await waitFor(() => waiting, 'nested worker read');
+		try { await sess.prompt('/ralph workers'); }
+		finally { read.resolve(); }
+		await waitFor(() => endpoint!.requests.length >= 5, 'parent receives results');
+		await sess.waitForIdle();
+		await sess.prompt('/ralph workers');
+		expect(screens[0]).toContain('Reading app.ts');
+		expect(screens[1]).toContain('→ read app.ts');
+		expect(screens[2]).toContain('Steer queued');
+		expect(screens[4]).toContain('You › WORKER_ONLY');
+		expect(screens[4]).not.toMatch(/s steer|FILE_ONLY/);
+		expect(screens[5]).toContain('FILE_ONLY');
+		const requests = endpoint.requests.map(requestText);
+		expect(requests[3]).toContain('WORKER_ONLY');
+		expect(requests[3]).toContain('FILE_ONLY');
+		expect(requests[4]).toContain('Main found');
+		expect(requests[4]).not.toMatch(/WORKER_ONLY|FILE_ONLY/);
+		expect(JSON.stringify(sess.sessionManager.getEntries())).not.toMatch(/WORKER_ONLY|FILE_ONLY/);
 		await sess.prompt('/ralph stop');
 	});
 	test('nested read fence: sequential reads stay pinned after the first read settles', async () => {

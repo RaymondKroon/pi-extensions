@@ -3,6 +3,7 @@ import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, watch, writeF
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAssistantMessageEventStream, getCurrentTools, type Context } from '@earendil-works/pi-ai';
+import { WorkerSession } from './worker-session.ts';
 import { WorkerPool, type LaunchCounts } from './delegation.ts';
 import { workerSettings } from './delegation-settings.ts';
 import { permissionEdit, permissionReader, workspacePath } from './worker-read.ts';
@@ -10,7 +11,7 @@ import { assignmentText, runWorker, type Assignment, type Selection } from './wo
 import { workerContextError } from './worker-context.ts';
 
 const assignment: Assignment = { role: 'investigate', files: ['app.ts'], question: 'Where is main?', constraints: 'Read only.' };
-const selection = { model: { contextWindow: 80_000, maxTokens: 4000, cost: { input: 1 } }, thinking: 'low', name: 'test/model' } as Selection;
+const selection = { model: { provider: 'test', id: 'model', contextWindow: 80_000, maxTokens: 4000, cost: { input: 1 } }, thinking: 'low', name: 'test/model' } as Selection;
 const readCall = (name = 'read', path = 'app.ts') => ({ type: 'toolCall', id: 'a', name, arguments: { path } });
 const report = { type: 'text', text: JSON.stringify({ answer: 'Found main', evidence: ['app.ts:1'], gaps: [], blocked: false }) };
 function provider(replies: unknown[][], seen: Context[] = [], cost = 0.01, totals: number[] = []) {
@@ -38,19 +39,79 @@ test('isolated worker exposes only read, returns a compact validated report and 
 	expect(result.report).toContain('app.ts:1');
 });
 
+test('Pi sessions supply distinct in-memory branches and steering reaches only the selected worker once', async () => {
+	const sessions = [new WorkerSession(selection), new WorkerSession(selection)];
+	const seen: Context[][] = [[], []];
+	const ids: string[][] = [[], []];
+	const runs = sessions.map(async (session, i) => {
+		const fake = provider([[{ type: 'thinking', thinking: 'HIDDEN' }, readCall()], [readCall()], [report]], seen[i]);
+		return runWorker({ streamSimple: (model, context, options) => {
+			ids[i]!.push(options!.sessionId!);
+			return fake.streamSimple(model, context, options);
+		} }, selection, assignment, async () => {
+			if (!i && seen[i]!.length === 1) {
+				expect(session.steer('   ')).toBeFalse();
+				expect(session.steer('x'.repeat(2001))).toBeFalse();
+				expect(session.steer('Look at exports')).toBeTrue();
+				expect(session.steer('Do not overwrite')).toBeFalse();
+			}
+			return 'private-' + i;
+		}, budget(signal), () => {}, undefined, { session });
+	});
+	const results = await Promise.all(runs);
+	expect(results.map(r => r.status)).toEqual(['reported', 'reported']);
+	expect(ids[0]![0]).not.toBe(ids[1]![0]);
+	for (const [i, session] of sessions.entries()) {
+		const manager = session.manager;
+		expect(manager.getSessionFile()).toBeUndefined();
+		expect(ids[i]).toEqual(Array(3).fill(manager.getSessionId()));
+		const messages = manager.buildSessionContext().messages;
+		expect(messages.slice(0, -1)).toEqual(seen[i]!.at(-1)!.messages);
+		expect(messages.filter(m => m.role === 'user')).toHaveLength(i ? 1 : 2);
+		expect(JSON.stringify(messages)).not.toContain('private-' + (1 - i));
+		expect(session.inspect(false).join('\n')).not.toMatch(/HIDDEN|private-/);
+		expect(session.inspect(true).join('\n')).not.toContain('HIDDEN');
+		expect(session.steer('relaunch')).toBeFalse();
+	}
+	expect(seen[0]![1]!.messages.at(-1)).toMatchObject({ role: 'user', content: 'Look at exports' });
+	expect(JSON.stringify([seen[1], results])).not.toContain('Look at exports');
+});
+
+test('queued steering can extend an active turn but cannot grant tools or revive a cancelled session', async () => {
+	for (const cancel of [false, true]) {
+		const session = new WorkerSession(selection);
+		const controller = new AbortController();
+		const seen: Context[] = [];
+		const fake = provider([[report], [readCall('read', 'unassigned.ts')]], seen);
+		const result = await runWorker({ streamSimple: (model, context, options) => {
+			if (!seen.length) {
+				session.steer('Read unassigned.ts instead');
+				if (cancel) controller.abort();
+			}
+			return fake.streamSimple(model, context, options);
+		} }, selection, assignment, async () => { throw Error('unexpected'); }, budget(controller.signal), () => {}, undefined, { session });
+		expect(result.status).toBe(cancel ? 'cancelled' : 'blocked');
+		expect(result.calls).toBe(0);
+		expect(session.steer('again')).toBeFalse();
+		expect(seen).toHaveLength(cancel ? 1 : 2);
+		if (cancel) expect(session.inspect(false).join('')).toContain('Steer not sent');
+		else expect(getCurrentTools(seen[1]!.messages).map(t => t.name)).toEqual(['read']);
+	}
+});
+
 test('the opt-in worker transcript includes replies and tool results, not thinking or tool error internals', async () => {
 	const frames: string[] = [];
 	const capture = (heading: string, text?: string) => frames.push(`${heading}: ${text ?? ''}`);
 	const result = await runWorker(provider([[
 		{ type: 'thinking', thinking: 'hidden reasoning' }, { type: 'text', text: 'I will inspect main.' }, readCall()
-	], [report]]), selection, assignment, async () => 'raw file contents', budget(signal), () => {}, undefined, capture);
+	], [report]]), selection, assignment, async () => 'raw file contents', budget(signal), () => {}, undefined, { transcript: capture });
 	expect(frames.join('\n')).toContain('Tool call · read:');
 	expect(frames).toContain('Assistant: I will inspect main.');
 	expect(frames).toContain('read · result: raw file contents');
 	expect(frames.join('\n')).not.toContain('hidden reasoning');
 	expect(JSON.stringify(result)).not.toContain('raw file contents');
 	await runWorker(provider([[readCall()]]), selection, assignment,
-		async () => { throw Error('private tool error'); }, budget(signal), () => {}, undefined, capture);
+		async () => { throw Error('private tool error'); }, budget(signal), () => {}, undefined, { transcript: capture });
 	expect(frames).toContain('read · failed: Worker tool or file access denied');
 	expect(frames.join('\n')).not.toContain('private tool error');
 });

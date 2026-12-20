@@ -22,7 +22,7 @@ const launchPane: Launch = (path, id, role) => promisify(execFile)('zellij', [
 export const workerTerminalText = (text: string) => text.replace(/\r\n/g, '\n').replace(/\t/g, '    ')
 	.replace(/(?!\n)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, ' ');
 
-/** Opt-in stream for new workers only. A viewer owns no worker state or controls. */
+/** Opt-in stream for active and future workers. A viewer owns no worker state or controls. */
 export class WorkerTranscriptPanes {
 	private config?: { warn: (message: string) => void; launch: Launch };
 	private panes = new Set<() => void>();

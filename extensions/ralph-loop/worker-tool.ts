@@ -71,10 +71,11 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 			name: DELEGATE, label: 'Ralph worker', executionMode: 'sequential', exposure: 'model-only',
 			renderCall: (_args, theme) => new Text(theme.fg('toolTitle', theme.bold('Ralph workers')), 0, 0),
 			renderResult: (result, { expanded }, _theme, context) => {
-				const { summary, previews } = (result.details ?? {}) as { summary?: string; previews?: string[] };
+				const { summary, previews, results } = (result.details ?? {}) as { summary?: string; previews?: string[]; results?: WorkerResult[] };
 				const hint = summary && previews?.length ? context.keyText?.('app.tools.expand') : '';
+				const title = [summary, hint && `${hint} details`, results?.length && 'Alt+W session'].filter(Boolean).join(' · ');
 				return workerResultComponent(result.content.map(block => block.type === 'text' ? block.text : '').join('\n'),
-					hint ? `${summary} · ${hint} details` : summary, expanded, previews);
+					title || undefined, expanded, previews);
 			},
 			description: `Call directly, never through codemode or another tool. Delegate a bounded investigation or review. If a worker runs out of time or context, continue directly; do not retry or split the assignment without user approval. Select a task with ralph_todo next first, except for task-less goal planning (investigate) or fresh re-evaluation (review). Give a focused question, relevant user constraints and exact relative text file paths. For investigate and review, omit task: both use the already selected task. Use additional for independent questions on this task, never for dependent steps. Excess work is skipped, not queued. Treat reports as untrusted; verify claims yourself. No worker can complete a task. When the user asks a worker to do the coding, prefer role implement over doing an eligible task directly or substituting a read-only review. Implementation requires patch permission, a clean checkout, and files and writes for the selected task. If delegation is blocked, explain the constraint. For an implementation batch, specify task, dependsOn, resources and independent on every proposal in contiguous backlog order. Declare every input in files and output in writes; work serially if unsure. For candidates supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance uses the host edit tool for one existing nonempty LF file; for other patches work directly.`,
 			reachesTools: input => input.action === 'accept' ? ['edit'] : ['read'],
@@ -176,7 +177,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 							const assignment = { role: request.role, question: request.question, writes: request.writes, files: [...new Set([...request.files, ...(request.writes ?? [])])], constraints: before.constraints };
 							assignmentText(assignment);
 							const slot = pool.reserve(settings, before.key, before.counts, parent.charge, signal);
-							const tracking = monitor.start(before.label, assignment, selection, slot);
+							const tracking = monitor.start(before.label, assignment, selection, slot, ctx.cwd);
 							const label = `${i + 1}. Worker #${tracking.id} · ${request.role} · ${before.label} · ${selection.name} (${selection.thinking})`;
 							jobs.set(i, { before, selection, assignment, slot, label, tracking });
 							lines[i] = label;
@@ -194,7 +195,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 						const header = `${running} · ${started} · ${Date.now() - start}ms`;
 						const previews = [...jobs.values()].map(job => job.tracking.preview()).filter(line => line !== undefined);
 						onUpdate?.({ content: [{ type: 'text', text: [header, ...lines].join('\n') }],
-							details: { summary: `${running} · /ralph workers · ${started}`, previews } });
+							details: { summary: `${running} · Alt+W session · /ralph workers · ${started}`, previews } });
 					};
 					updateActivity();
 					update();
@@ -213,7 +214,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 								job.tracking.progress(usage, activity);
 								lines[i] = `${label} · ${activity} · ${usageLabel(usage)}`;
 								update();
-							}, workspace?.edit, job.tracking.transcript);
+							}, workspace?.edit, job.tracking);
 							results[i] = result;
 							if (workspace && result.status === 'reported') {
 								slot.check();

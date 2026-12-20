@@ -1,6 +1,7 @@
-import { Key, matchesKey, truncateToWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
+import { Input, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
 import type { DelegationSettings } from './delegation-settings.ts';
 import type { RalphViewTheme } from './view-kit.ts';
+import { workerTerminalText } from './worker-transcripts.ts';
 import type { WorkerMonitor, WorkerRow } from './worker-monitor.ts';
 
 export function workerHeader(rows: WorkerRow[], settings: DelegationSettings) {
@@ -10,70 +11,158 @@ export function workerHeader(rows: WorkerRow[], settings: DelegationSettings) {
 
 const taskLabel = (row: WorkerRow) => row.task.startsWith('#') ? `task ${row.task}` : row.task;
 const duration = (row: WorkerRow) => `${(row.elapsedMs / 1000).toFixed(1)}s`;
+const rank = (row: WorkerRow) => row.status === 'running' ? 0 : row.status === 'waiting' ? 1 : 2;
 
 export function workerView(monitor: WorkerMonitor, settings: () => DelegationSettings, theme: RalphViewTheme,
-	height: () => number, redraw: () => void, close: () => void) {
-	let selected: number | undefined;
+	height: () => number, redraw: () => void, close: () => void, openId?: number) {
+	let selected = openId;
 	let confirming: number | undefined;
-	let details = false, offset = 0;
-	const timer = setInterval(redraw, 500);
+	let details = openId !== undefined;
+	let showTools = false;
+	let draft: { id: number; input: Input } | undefined;
+	let notice = '';
+	// An unset offset follows the newest event. Scrolling up pauses following.
+	let offset: number | undefined, top = 0, bottom = 0, page = 1;
+	const timer = setInterval(redraw, 400);
 	const dispose = () => clearInterval(timer);
 	const dim = (s: string) => theme.fg('dim', s);
 	const accent = (s: string) => theme.fg('accent', s);
+	const ordered = () => monitor.rows().sort((a, b) => rank(a) - rank(b));
 	const selectedIndex = (rows: WorkerRow[]) => Math.max(0, rows.findIndex(row => row.id === selected));
 	return {
 		dispose,
 		invalidate() {},
+		// Nested Pi permission prompts take focus in the editor slot. Don't
+		// paint over them; Pi restores overlay focus when the dialog closes.
+		focused: true,
 		render(width: number) {
-			const rows = monitor.rows();
+			if (!this.focused) return [];
+			const rows = ordered();
 			const index = selectedIndex(rows);
 			const row = rows[index];
-			selected = row?.id;
-			const lines = [theme.bold(workerHeader(rows, settings()))];
-			// Pi clips the bottom of inline components. Leave room for wrapped
-			// status, footer and chat, then our own header, selection and keys.
-			const available = Math.max(1, height() - 9 - (details ? 2 : 5));
-			const wrap = (s: string) => wrapTextWithAnsi(s, Math.max(2, width));
-			if (!row) {
-				lines.push(...wrap('No workers this session. Open /ralph config → Workers to configure delegation.'));
-			} else if (details) {
-				const body = [
-					accent(`#${row.id} · ${row.role} · ${taskLabel(row)} · ${row.status} · ${duration(row)}`),
-					row.usage, row.model,
-					'', accent(row.issue ? 'Outcome' : row.report ? 'Report' : 'Activity'), row.report || row.activity || row.status,
-					...(row.recent.length ? ['', accent('Recent tools · newest first'), ...row.recent] : []),
-					'', accent('Assignment'), row.question
-				].flatMap(wrap);
-				offset = Math.min(offset, Math.max(0, body.length - available));
-				lines.push(...body.slice(offset, offset + available));
-			} else {
-				const first = Math.max(0, Math.min(index - Math.floor(available / 2), rows.length - available));
-				for (const item of rows.slice(first, first + available)) {
-					const label = `#${item.id} ${item.status.padEnd(9)}${width >= 60 ? ' ' + item.role.padEnd(11) : ''}`;
-					const info = item.issue || item.activity || item.question;
-					lines.push((item === row ? accent(`› ${label}`) : `  ${label}`) + dim(` · ${info}`));
+			if (row?.id !== selected) { selected = row?.id; offset = undefined; details = showTools = false; }
+			const heightLimit = Math.max(3, height() - 2);
+			const framed = width >= 24 && heightLimit >= 10;
+			const w = Math.max(1, width - (framed ? 4 : 0));
+			const h = heightLimit - (framed ? 2 : 0);
+			const wrap = (s: string) => wrapTextWithAnsi(s, Math.max(2, w));
+			const keys = !row ? ['Esc close'] : details
+				? [showTools ? 't hide data' : 't tool data', '↑↓ scroll', offset === undefined ? 'End follow' : 'End resume follow', ...(rows.length > 1 ? ['←→ switch'] : []), 'Esc back', 'q close']
+				: ['Enter session', '↑↓ select', 'Esc close'];
+			if (row && monitor.canCancel(row.id)) keys.unshift('c cancel');
+			if (row && monitor.canSteer(row.id)) keys.unshift('s steer');
+			const footer: string[] = [];
+			if (draft) {
+				footer.push(accent(`Steer #${draft.id} · Enter send · Esc discard`),
+					dim('May add a model turn'), ...draft.input.render(Math.max(4, w)));
+				if (draft.input.getValue().length > 2000) footer.push(accent('Too long · 2000 characters max'));
+			} else if (confirming !== undefined) footer.push(accent(`Cancel worker #${confirming}? y / n`));
+			else {
+				if (notice) footer.push(accent(notice));
+				else if (row && monitor.pending(row.id)) footer.push(accent('Steer queued for next turn'));
+				let line = '';
+				for (const key of keys) {
+					if (line && visibleWidth(line + ' · ' + key) > w) {
+						footer.push(dim(line));
+						line = '';
+					}
+					line += (line ? ' · ' : '') + key;
 				}
-				lines.push(row.question, row.usage, dim(`${row.role} · ${taskLabel(row)} · ${duration(row)} · ${row.model}`));
+				footer.push(dim(line));
 			}
-			const cancel = row && monitor.canCancel(row.id);
-			const keys = details ? '↑↓ scroll · Esc back' : row ? '↑↓ · Enter details · Esc' : 'Esc close';
-			lines.push(confirming !== undefined ? accent(`Cancel worker #${confirming}? y / n`) : dim((cancel ? 'c cancel · ' : '') + keys));
-			return lines.map(line => truncateToWidth(line, width));
+			const room = Math.max(1, h - footer.length);
+			const lines: string[] = [];
+			if (!details) lines.push(theme.bold(workerHeader(rows, settings()) + (rows.length ? ` · ${index + 1}/${rows.length}` : '')));
+			if (!row) {
+				lines.push('', ...wrap('No workers this session. This view updates when a worker starts.'), '',
+					...wrap(settings().enabled ? 'Ask Ralph to delegate a specific task. Running and recent workers will appear here.'
+						: 'Delegation is off. Open /ralph config → Workers to enable it.'));
+			} else {
+				if (!details) {
+					const count = Math.min(rows.length, Math.max(1, Math.floor(room / 3)));
+					const first = Math.max(0, Math.min(index - Math.floor(count / 2), rows.length - count));
+					for (const item of rows.slice(first, first + count)) {
+						const label = `#${item.id} ${item.status.padEnd(9)} ${w >= 54 ? item.role.padEnd(11) + ' ' : ''}`;
+						const reason = item.issue && item.issue.toLowerCase() !== item.status ? item.issue + ' · ' : '';
+						const info = reason + item.question;
+						lines.push((item === row ? accent(`› ${label}`) : `  ${label}`) + info);
+					}
+					lines.push(dim('─'.repeat(w)));
+				}
+				lines.push(theme.bold(`#${row.id} ${row.role} · ${row.status} · ${duration(row)} · ${taskLabel(row)}`));
+				if (room - lines.length > 3) lines.push(dim(row.model), row.usage);
+				const body = [accent('Assignment'), ...wrap(row.question), ...wrap(row.scope).map(dim), ''];
+				const messages = details ? monitor.inspect(row.id, showTools) : [];
+				const heading = details ? `Pi session · ${row.sessionId.slice(-8)}${showTools ? ' · tool data' : ''}` : 'Activity';
+				body.push(accent(heading));
+				if (!messages.length && row.omitted) body.push(dim(`${row.omitted} earlier events omitted`));
+				for (const event of messages.length ? messages : row.history) body.push(...wrap(event));
+				if (row.report) body.push('', accent(row.issue ? 'Outcome' : 'Report'), ...wrap(row.report));
+				else body.push(...wrap(row.activity || row.status).map(accent));
+				page = Math.max(1, room - lines.length);
+				bottom = Math.max(0, body.length - page);
+				top = Math.min(offset ?? bottom, bottom);
+				lines.push(...body.slice(top, top + page));
+			}
+			const content = lines.slice(0, room);
+			while (content.length < room) content.push('');
+			content.push(...footer.slice(0, h - room));
+			const fit = (s: string) => truncateToWidth(s, w, '…');
+			if (!framed) return content.map(fit);
+			const bar = '─'.repeat(width - 2);
+			return [dim(`╭${bar}╮`), ...content.map(line => {
+				const text = fit(line);
+				return dim('│ ') + text + ' '.repeat(w - visibleWidth(text)) + dim(' │');
+			}), dim(`╰${bar}╯`)];
 		},
 		handleInput(data: string) {
-			const rows = monitor.rows();
+			const rows = ordered();
 			const index = selectedIndex(rows);
 			const delta = matchesKey(data, Key.up) ? -1 : matchesKey(data, Key.down) ? 1 : 0;
-			if (confirming !== undefined) {
+			notice = '';
+			if (draft) {
+				if (matchesKey(data, Key.escape)) draft = undefined;
+				else if (matchesKey(data, Key.enter)) {
+					const text = draft.input.getValue();
+					if (text.trim() && text.length <= 2000) {
+						if (!monitor.steer(draft.id, text)) notice = `Not sent · #${draft.id} unavailable`;
+						draft = undefined;
+						offset = undefined;
+					}
+				} else {
+					draft.input.handleInput(data);
+					const value = draft.input.getValue();
+					const safe = workerTerminalText(value).replaceAll('\n', ' ');
+					if (safe !== value) draft.input.setValue(safe);
+				}
+			} else if (confirming !== undefined) {
 				if (data === 'y') monitor.cancel(confirming);
 				confirming = undefined;
-			} else if (matchesKey(data, Key.escape)) {
-				if (!details) { dispose(); close(); return; }
-				details = false;
+			} else if (data === 'q' || matchesKey(data, Key.alt('w')) || matchesKey(data, Key.escape)) {
+				if (!details || !matchesKey(data, Key.escape)) { dispose(); close(); return; }
+				details = showTools = false;
+				offset = undefined;
+			} else if (data === 's' && selected !== undefined && monitor.canSteer(selected)) {
+				draft = { id: selected, input: new Input() };
+				draft.input.focused = true;
 			} else if (data === 'c' && selected !== undefined && monitor.canCancel(selected)) confirming = selected;
-			else if (details) offset = Math.max(0, offset + delta);
-			else if (delta) selected = rows[index + delta]?.id ?? rows[index]?.id;
-			else if (rows.length && matchesKey(data, Key.enter)) { details = true; offset = 0; }
+			else if (details) {
+				if (data === 't') {
+					showTools = !showTools;
+					offset = undefined;
+				} else if (matchesKey(data, Key.left) || matchesKey(data, Key.right)) {
+					showTools = false;
+					const step = matchesKey(data, Key.left) ? -1 : 1;
+					selected = rows[(index + step + rows.length) % rows.length]?.id;
+					offset = undefined;
+				} else if (matchesKey(data, Key.home)) offset = 0;
+				else if (matchesKey(data, Key.end)) offset = undefined;
+				else {
+					const move = matchesKey(data, Key.pageUp) ? -page : matchesKey(data, Key.pageDown) ? page : delta;
+					if (move) offset = top + move >= bottom ? undefined : Math.max(0, top + move);
+				}
+			} else if (delta) selected = rows[index + delta]?.id ?? rows[index]?.id;
+			else if (rows.length && matchesKey(data, Key.enter)) { details = true; offset = undefined; }
 			redraw();
 		}
 	};

@@ -6121,6 +6121,19 @@ export default function (pi: ExtensionAPI) {
 		type: 'string'
 	});
 
+	const showWorkers = async (ctx: ExtensionContext, quick = false) => {
+		const monitor = workerTool.monitor;
+		const rows = monitor.rows();
+		const openId = quick ? (rows.find(row => row.status === 'running') ?? rows[0])?.id : undefined;
+		await ctx.ui.custom<void>((tui, theme, _kb, done) => workerView(monitor, () => workers,
+			theme, () => tui.terminal?.rows ?? 40, () => tui.requestRender(), done, openId),
+			{ overlay: true, overlayOptions: { width: '100%', maxHeight: '100%' } });
+	};
+	pi.registerShortcut('alt+w', {
+		description: 'Open the active Ralph worker session',
+		handler: ctx => showWorkers(ctx, true)
+	});
+
 	pi.registerCommand('ralph', {
 		description: `Ralph home and loop control: ${RALPH_COMMAND_SUMMARY}. Bare /ralph opens Ralph Home.`,
 		getArgumentCompletions: (prefix): AutocompleteItem[] | null => {
@@ -6147,14 +6160,15 @@ export default function (pi: ExtensionAPI) {
 				} else if (commandArgs[1] === 'zellij' && commandArgs[2] === 'sessions' && commandArgs.length === 3) {
 					try {
 						transcriptPanes.enable(message => ctx.ui.notify(message, 'warning'));
-						ctx.ui.notify('New workers will open transcript panes, including tool inputs and file contents.', 'info');
+						workerTool.monitor.attachTranscripts();
+						ctx.ui.notify('Active and new workers open transcript panes, including tool inputs and file contents.', 'info');
 					} catch (error) { ctx.ui.notify(`Cannot enable worker transcripts: ${error}`, 'warning'); }
 				} else if (commandArgs[1] === 'zellij' && commandArgs[2] === 'sessions' && commandArgs[3] === 'off' && commandArgs.length === 4) {
+					workerTool.monitor.detachTranscripts();
 					transcriptPanes.close();
 					ctx.ui.notify('Worker transcript panes disabled.', 'info');
 				} else if (commandArgs.length !== 1) ctx.ui.notify('Usage: /ralph workers [zellij [sessions [off]]]', 'warning');
-				else await ctx.ui.custom<void>((tui, theme, _kb, done) => workerView(workerTool.monitor, () => workers,
-					theme, () => tui.terminal?.rows ?? 40, () => tui.requestRender(), done));
+				else await showWorkers(ctx);
 				return;
 			}
 			if (command === 'draft') {

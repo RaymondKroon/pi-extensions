@@ -14,7 +14,7 @@ import { workerResultComponent } from './worker-tool.ts';
 import type { Selection } from './worker-runner.ts';
 
 const settings = () => workerSettings({ enabled: true });
-const selection = { name: 'test/model', thinking: 'low' } as Selection;
+const selection = { model: { provider: 'test', id: 'model' }, name: 'test/model', thinking: 'low' } as Selection;
 const assignment = { role: 'review' as const, files: ['app.ts'], question: 'Review \x1b[2J\n界', constraints: 'private' };
 const usage = { calls: 1, requests: 2, tokens: null, cost: null };
 const result = { ...usage, status: 'reported' as const, report: 'Private report', model: 'test/model', elapsedMs: 1200 };
@@ -32,6 +32,7 @@ test('dashboard bounds history, sanitizes labels, fits narrow widths and keeps p
 		tracking.finish(result);
 	}
 	expect(monitor.rows()).toHaveLength(32);
+	expect(new Set(monitor.rows().map(row => row.sessionId)).size).toBe(32);
 	expect(monitor.rows()[0]?.usage).toContain('? tokens');
 	const view = workerView(monitor, settings, { fg: (_, s) => s, bold: s => s }, () => 12, () => {}, () => {});
 	try {
@@ -39,7 +40,7 @@ test('dashboard bounds history, sanitizes labels, fits narrow widths and keeps p
 			view.handleInput(key);
 			for (const width of [12, 39, 80]) {
 				const lines = view.render(width);
-				expect(lines.length).toBeLessThanOrEqual(6);
+				expect(lines.length).toBeLessThanOrEqual(10);
 				expect(lines.every(line => visibleWidth(line) <= width && !/\x1b\[2J|\n/.test(line))).toBeTrue();
 			}
 		}
@@ -67,14 +68,82 @@ test('the last read survives rapid requests; the dashboard shows bounded activit
 		const details = view.render(90).join('\n');
 		expect(details).toContain('18 requests · 17 tool calls');
 		expect(details).toContain('Worker timed out');
-		expect(details).toContain('Reading app.ts:17\nReading app.ts:16\nReading app.ts:15');
-		expect(details).not.toContain('Reading app.ts:14');
+		expect(details).toMatch(/Reading app.ts:14[\s\S]*Reading app.ts:17/);
+		expect(details).not.toContain('Reading app.ts:1 ');
 		const narrow = view.render(42);
-		expect(narrow.length).toBeLessThanOrEqual(24 - 9);
-		expect(narrow.at(-1)).toContain('Esc back');
-		for (let i = 0; i < 20; i++) view.handleInput('\x1b[B');
-		expect(view.render(42).join('\n')).toContain('Assignment\nReview');
+		expect(narrow.length).toBeLessThanOrEqual(22);
+		expect(narrow.join('\n')).toContain('Esc back');
+		view.handleInput('\x1b[H');
+		expect(view.render(42).join('\n')).toMatch(/Assignment[\s\S]*Review/);
+		view.handleInput('\x1b[F');
+		expect(view.render(42).join('\n')).toContain('Worker timed out');
 	} finally { view.dispose(); slot.release(); }
+});
+
+test('active first, instant preview, live text, switching and steering stay pinned to the displayed ID', () => {
+	const monitor = new WorkerMonitor();
+	const pool = new WorkerPool();
+	const slots = [1, 2, 3].map(i => pool.reserve({ ...settings(), parallel: true }, '' + i, {}, () => {}));
+	const jobs = slots.map((slot, i) => monitor.start('#8', { ...assignment, question: 'Question ' + i }, selection, slot));
+	const view = workerView(monitor, settings, { fg: (_, s) => s, bold: s => s }, () => 22, () => {}, () => {});
+	const screen = () => view.render(42).join('\n');
+	try {
+		for (const job of jobs) {
+			job.progress(usage, 'Waiting for model');
+			job.session.requestStarted();
+		}
+		jobs[2]!.settle();
+		jobs[2]!.finish(result);
+		jobs[1]!.session.stream('live text\x1b[2J');
+		expect(screen()).toContain('› #2 running');
+		expect(screen()).toContain('Waiting for model');
+		view.handleInput('\r');
+		expect(screen()).toContain('live text');
+		expect(screen()).not.toContain('\x1b[2J');
+		expect(screen()).toContain('←→ switch');
+		view.handleInput('\x1b[C');
+		expect(screen()).toContain('Question 0');
+		view.handleInput('s');
+		view.handleInput('focus one');
+		expect(screen()).toContain('Steer #1');
+		view.focused = false; // Pi opened a permission prompt in the editor.
+		expect(view.render(42)).toEqual([]);
+		view.focused = true;
+		expect(screen()).toContain('focus one');
+		view.handleInput('\r');
+		expect(screen()).toContain('Steer queued');
+		expect(jobs[0]!.session.takeSteering()[0]?.content).toBe('focus one');
+		expect(jobs[1]!.session.takeSteering()).toEqual([]);
+		view.handleInput('\x1b[D');
+		view.handleInput('s');
+		view.handleInput('late steer');
+		jobs[1]!.settle();
+		jobs[1]!.finish(result);
+		view.handleInput('\r');
+		expect(screen()).toContain('Not sent · #2 unavailable');
+		expect(jobs[1]!.session.takeSteering()).toEqual([]);
+	} finally { view.dispose(); for (const slot of slots) slot.release(); }
+});
+
+test('opting into Zellij mid-run attaches once, shows prior activity and detaches on off', () => {
+	const lines: string[] = [];
+	let enabled = false;
+	const monitor = new WorkerMonitor(id => enabled ? (title, body) => lines.push([id, title, body].join(' ')) : undefined);
+	const slot = new WorkerPool().reserve(settings(), 'test', {}, () => {});
+	try {
+		const job = monitor.start('#1', assignment, selection, slot);
+		job.progress(usage, 'Reading app.ts');
+		job.transcript?.('before');
+		enabled = true;
+		monitor.attachTranscripts();
+		monitor.attachTranscripts();
+		job.transcript?.('after');
+		monitor.detachTranscripts();
+		job.transcript?.('later');
+		expect(lines.filter(line => line.includes('Assignment'))).toHaveLength(1);
+		expect(lines.join('\n')).toMatch(/Reading app.ts[\s\S]*1 after/);
+		expect(lines.join('\n')).not.toMatch(/before|later/);
+	} finally { slot.release(); }
 });
 
 test('compact rows are bounded, sanitized and never quote worker text or setup errors', () => {

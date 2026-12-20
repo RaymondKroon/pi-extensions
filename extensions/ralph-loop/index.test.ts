@@ -56,6 +56,7 @@ function createFakePi() {
 	const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
 	const eventHandlers = new Map<string, Array<(data: unknown) => unknown>>();
 	const tools = new Map<string, unknown>();
+	const shortcuts = new Map<string, { handler: (ctx: unknown) => unknown }>();
 	const commands = new Map<string, { handler: (args: string, ctx: unknown) => unknown }>();
 	const entries: Array<{ type: string; customType: string; data: unknown }> = [];
 	const userMessages: FakeUserMessage[] = [];
@@ -78,6 +79,7 @@ function createFakePi() {
 		registerCommand: (name: string, command: { handler: (args: string, ctx: unknown) => unknown }) => {
 			commands.set(name, command);
 		},
+		registerShortcut: (key: string, shortcut: { handler: (ctx: unknown) => unknown }) => { shortcuts.set(key, shortcut); },
 		registerFlag: () => {},
 		getFlag: () => undefined,
 		appendEntry: (customType: string, data: unknown) => {
@@ -117,6 +119,7 @@ function createFakePi() {
 	return {
 		pi,
 		tools,
+		shortcuts,
 		commands,
 		entries,
 		userMessages,
@@ -729,7 +732,10 @@ describe('delegation lifecycle', () => {
 		const render = () => view.render(120).join('\n');
 		try {
 			expect(render()).toContain('2/3 running');
-			view.handleInput('\r');
+			expect(render()).toContain('Enter session');
+			view.handleInput('\x1b');
+			await fake.shortcuts.get('alt+w')!.handler(ui.ctx);
+			expect(render()).toContain('s steer');
 			expect(render()).toContain('Other question');
 			view.handleInput('c');
 			expect(render()).toContain('Cancel worker #2?');
