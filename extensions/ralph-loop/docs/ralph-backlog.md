@@ -376,7 +376,7 @@ suspends the automatic context-budget intercept).
 
 ## Configuration
 
-`/ralph config` opens on **Loop**. Use **Tab** and **Shift+Tab** to move between sections, **↑/↓** to select a setting, **Enter** to change it, and **Esc** to go back or close. **Save to** switches between local settings (directory and Git branch) and global defaults. The selected scope is shared across the persisted settings sections; **Workers** and **Models** show session-specific settings instead.
+`/ralph config` opens on **Loop**. Use **Tab** and **Shift+Tab** to move between sections, **↑/↓** to select a setting, **Enter** to change it, and **Esc** to go back or close. **Save to** switches between local settings (directory and Git branch) and global defaults. The selected scope is shared across the persisted settings sections. **Workers** grants and limits are not saved. **Models** saves only to this Pi session; choices survive reload and resume of that session, but do not change local or global defaults.
 
 ## Delegation (`ralph_delegate`, opt-in)
 

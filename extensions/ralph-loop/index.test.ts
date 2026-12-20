@@ -9,6 +9,7 @@ import { initTheme } from '@earendil-works/pi-coding-agent';
 import { KeybindingsManager, TUI_KEYBINDINGS, visibleWidth } from '@earendil-works/pi-tui';
 import { Backlog } from './backlog.ts';
 import extension from './index.ts';
+import { createRalphSettings } from './ralph-settings.ts';
 
 /**
  * Drives the real extension module with a fake ExtensionAPI and asserts the
@@ -908,8 +909,16 @@ test('worker model entries restore only validated same-session preferences, neve
 
 test('configuration keeps grants and role models separate at wide and narrow widths', async () => {
 	const { fake, ui } = await freshLoop();
+	Object.assign(ui.ctx, { modelRegistry: { getAvailable: () => [] } });
 	const view = await openLoopSettings(fake, ui);
+	expect(ui.customOptions.at(-1)).toMatchObject({ overlay: true, overlayOptions: { anchor: 'center', width: 90, maxHeight: 20 } });
+	const geometry = () => [28, 42, 54, 112].map(width => {
+		const lines = view.render(width).map(stripVTControlCharacters);
+		return { height: lines.length, divider: lines.findIndex(line => /^ *─+$/.test(line)), bottom: lines.at(-1) };
+	});
+	const initialGeometry = geometry();
 	const text = (width = 42) => {
+		expect(geometry()).toEqual(initialGeometry);
 		const lines = view.render(width);
 		expect(lines.every(line => visibleWidth(line) <= width)).toBe(true);
 		return stripVTControlCharacters(lines.join('\n'));
@@ -922,6 +931,7 @@ test('configuration keeps grants and role models separate at wide and narrow wid
 	expect(text()).toMatch(/Allow candidate patches\s+disabled/);
 	expect(text()).not.toContain('Investigate thinking');
 	for (let i = 0; i < 3; i++) view.handleInput('\x1b[B');
+	expect(text()).toMatch(/→ Maximum workers\s+3/);
 	view.handleInput('\r'); // worker limit editor
 	view.handleInput('\t'); // editor owns this key until it closes
 	expect(text()).toContain('Maximum workers (1–32)');
@@ -929,10 +939,37 @@ test('configuration keeps grants and role models separate at wide and narrow wid
 	view.handleInput('\x1b');
 	view.handleInput('\t');
 	expect(text()).toContain('[Models] 5/6');
+	expect(text()).toContain('Save to: this Pi session only');
 	expect(text()).toMatch(/Implement thinking\s+inherit/);
 	expect(text()).not.toContain('Delegate work');
+	view.handleInput('\r'); // model picker
+	expect(text()).toContain('Esc: back');
+	expect(text()).toContain('Save to: this Pi session only');
+	view.handleInput('\x1b');
 	view.handleInput('\x1b[Z');
 	expect(text()).toMatch(/→ Maximum workers\s+3/);
+});
+
+test('configuration keeps the focused setting visible after resizing to a short pane', () => {
+	initTheme();
+	let height = 32;
+	const changes: string[] = [];
+	const items = Array.from({ length: 6 }, (_, index) => ({
+		id: `worker.test${index}`, label: `Setting ${index + 1}`, currentValue: 'off', values: ['off', 'on']
+	}));
+	const theme = { fg: (_color: string, value: string) => value, bold: (value: string) => value };
+	const view = createRalphSettings(items, theme, (id, value) => changes.push(`${id}=${value}`), () => {}, () => {}, () => height);
+	for (let i = 0; i < 3; i++) view.handleInput('\t');
+	for (let i = 0; i < 5; i++) view.handleInput('\x1b[B');
+	const text = () => stripVTControlCharacters(view.render(42).join('\n'));
+	expect(text()).toMatch(/→ Setting 6\s+off/);
+	height = 7;
+	expect(view.render(42)).toHaveLength(7);
+	expect(text()).toMatch(/→ Setting 6\s+off/);
+	view.handleInput('\r');
+	expect(view.render(42)).toHaveLength(7);
+	expect(text()).toMatch(/→ Setting 6\s+on/);
+	expect(changes).toEqual(['worker.test5=on']);
 });
 
 test('Workers tab applies session-only grants independently of Save to', async () => {

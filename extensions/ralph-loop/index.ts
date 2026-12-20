@@ -43,7 +43,7 @@ import { loadChecks, parseChecks, repoRoot, reviewIssues, reviewSummary, saveChe
 import { renderPrompt } from './prompt-template.ts';
 import { createDraftPreview, createGoalReview, type ReviewChoice } from './goal-review.ts';
 import { contextMeter, createRalphHome, type RalphDashboard, type RalphHome } from './ralph-home.ts';
-import { createRalphSettings } from './ralph-settings.ts';
+import { CONFIG_PANEL_HEIGHT, CONFIG_PANEL_WIDTH, createRalphSettings } from './ralph-settings.ts';
 import { workerView } from './worker-view.ts';
 import { WorkerPane } from './worker-zellij.ts';
 import { WorkerTranscriptPanes } from './worker-transcripts.ts';
@@ -5802,7 +5802,8 @@ export default function (pi: ExtensionAPI) {
 		}
 		const build = await prepareConfig(ctx);
 		await ctx.ui.custom((tui, theme, _kb, done) =>
-			build(theme, () => done(undefined), () => tui.requestRender(), () => tui.terminal?.rows ?? 40)
+			build(theme, () => done(undefined), () => tui.requestRender(), () => tui.terminal?.rows ?? 40),
+			{ overlay: true, overlayOptions: { anchor: 'center', width: CONFIG_PANEL_WIDTH, maxHeight: CONFIG_PANEL_HEIGHT } }
 		);
 	};
 
