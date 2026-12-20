@@ -1,13 +1,12 @@
 import { stripVTControlCharacters } from 'node:util';
 import { getSettingsListTheme } from '@earendil-works/pi-coding-agent';
 import { CURSOR_MARKER, Key, matchesKey, SettingsList, truncateToWidth, visibleWidth, type SettingItem } from '@earendil-works/pi-tui';
-import { isWorkerSetting } from './delegation-settings.ts';
+import { isWorkerModelSetting, isWorkerSetting } from './delegation-settings.ts';
 import type { RalphViewTheme } from './view-kit.ts';
 
 export const CONFIG_PANEL_WIDTH = 90;
 export const CONFIG_PANEL_HEIGHT = 20;
 
-const isRolePreference = (id: string) => isWorkerSetting(id) && (id.endsWith('.model') || id.endsWith('.thinking'));
 const saved = (name: string, ...ids: string[]) => ({
 	name, scope: 'Changes apply immediately',
 	rows: (items: SettingItem[]) => ['scope', ...ids].flatMap(id => items.filter(item => item.id === id))
@@ -17,9 +16,9 @@ const groups = [
 	saved('Context', 'contextThreshold', 'compactionMode', 'checkpointCapChars', 'finishUpWorkToolLimit'),
 	saved('Cycling', 'cycleOnTasks', 'cycleOnGoal', 'cycleOnAuto'),
 	{ name: 'Workers', scope: 'Session only · resets on reload',
-		rows: (items: SettingItem[]) => items.filter(item => isWorkerSetting(item.id) && !isRolePreference(item.id)) },
-	{ name: 'Models', scope: 'Save to: this Pi session only',
-		rows: (items: SettingItem[]) => items.filter(item => isRolePreference(item.id)) },
+		rows: (items: SettingItem[]) => items.filter(item => isWorkerSetting(item.id) && !isWorkerModelSetting(item.id)) },
+	{ name: 'Models', scope: 'Save to: Local (directory / branch)',
+		rows: (items: SettingItem[]) => items.filter(item => item.id === 'scope' || isWorkerModelSetting(item.id)) },
 	saved('Rollover', 'rolloverEnabled', 'rolloverMaxMB', 'rolloverMaxMessages')
 ];
 
@@ -45,40 +44,57 @@ export function createRalphSettings(
 			});
 		};
 	}
+	const scopeItem = items.find(item => item.id === 'scope');
+	const globalModelScope = 'Save to: Global defaults';
 	const lists = groups.map(group =>
 		new SettingsList(group.rows(items), Math.max(2, height() - 10), getSettingsListTheme(), onChange, onClose));
 	return {
 		capturesViewportInput: true,
 		render(width: number) {
-			const indent = width >= 48 ? '  ' : '';
-			const panelWidth = Math.max(1, Math.min(CONFIG_PANEL_WIDTH, width) - indent.length);
+			const panelWidth = Math.max(1, Math.min(CONFIG_PANEL_WIDTH, width));
 			const panelHeight = Math.max(1, Math.min(CONFIG_PANEL_HEIGHT, height()));
+			const framed = panelWidth >= 3 && panelHeight >= 3;
+			const padding = framed && panelWidth >= 48 ? ' ' : '';
+			const bodyWidth = panelWidth - (framed ? 2 + 2 * padding.length : 0);
+			const innerHeight = panelHeight - (framed ? 2 : 0);
 			const group = groups[tab]!;
 			const current = theme.fg('accent', `[${group.name}]`);
 			const tabs = groups.map(({ name }, i) => i === tab ? current : theme.fg('dim', name)).join('  ');
 			const hint = theme.fg('dim', 'Tab / Shift+Tab');
 			const fullNav = `${tabs}    ${hint}`;
 			const nav = editing ? `${current}    ${theme.fg('dim', 'Esc: back')}`
-				: visibleWidth(fullNav) <= panelWidth ? fullNav
+				: visibleWidth(fullNav) <= bodyWidth ? fullNav
 					: `${current} ${tab + 1}/${groups.length}    ${hint}`;
 			const title = theme.bold('Ralph configuration');
-			const label = theme.fg('dim', group.scope);
+			const scope = group.name === 'Models' && scopeItem?.currentValue === 'global' ? globalModelScope : group.scope;
+			const label = theme.fg('dim', scope);
 			// Reserve the same heading rows for every tab and its editors at this width.
-			const scopeBesideTitle = groups.every(({ scope }) => visibleWidth(`${title}    ${scope}`) <= panelWidth);
+			const scopeBesideTitle = [...groups.map(group => group.scope), globalModelScope]
+				.every(scope => visibleWidth(`${title}    ${scope}`) <= bodyWidth);
 			const heading = scopeBesideTitle ? [`${title}    ${label}`] : [title, label];
-			const rule = theme.fg('dim', '─'.repeat(panelWidth));
-			const compact = panelHeight < 12;
-			const header = compact ? [title, nav].slice(0, Math.max(0, panelHeight - 2)) : [...heading, nav, rule];
-			const footer = compact ? [] : [rule];
-			const bodyHeight = panelHeight - header.length - footer.length;
-			const body = lists[tab]!.render(panelWidth);
+			// The frame takes space from the inside; all modes keep the same outer footprint.
+			const compact = innerHeight < 10;
+			const divider = !compact;
+			const header = compact && innerHeight < 5
+				? [label, nav].slice(0, innerHeight - 1) : [...heading, nav];
+			const bodyHeight = innerHeight - header.length - Number(divider);
+			const body = lists[tab]!.render(bodyWidth);
 			// A very short terminal can cut into the list itself, not just its help.
 			// Keep the Pi list selection or numeric input cursor in the viewport.
 			const focus = body.findIndex(line => line.includes(CURSOR_MARKER) || stripVTControlCharacters(line).startsWith('→ '));
 			const offset = Math.max(0, focus - bodyHeight + 1);
-			const lines = [...header, ...body.slice(offset, offset + bodyHeight)];
-			while (lines.length < panelHeight - footer.length) lines.push('');
-			return [...lines, ...footer].map(line => line ? indent + truncateToWidth(line, panelWidth, '…') : '');
+			const content = body.slice(offset, offset + bodyHeight);
+			while (content.length < bodyHeight) content.push('');
+			const fit = (line: string) => truncateToWidth(line, bodyWidth, '…');
+			if (!framed) return [...header, ...content].map(fit);
+			const border = (line: string) => theme.fg('accent', line);
+			const bar = '─'.repeat(panelWidth - 2);
+			const frameLine = (line: string) => {
+				const text = fit(line);
+				return border('│') + padding + text + ' '.repeat(bodyWidth - visibleWidth(text)) + padding + border('│');
+			};
+			return [border(`╭${bar}╮`), ...header.map(frameLine),
+				...(divider ? [border(`├${bar}┤`)] : []), ...content.map(frameLine), border(`╰${bar}╯`)];
 		},
 		invalidate: () => lists[tab]!.invalidate(),
 		handleInput(data: string) {

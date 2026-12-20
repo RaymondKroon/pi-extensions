@@ -12,8 +12,9 @@ const limits = {
 } as const;
 const levels = ['inherit', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 type Choice = { model: string; thinking: typeof levels[number] };
+export type WorkerModels = Record<Role, Choice>;
 export type DelegationSettings = Record<keyof typeof flags, boolean> & Record<keyof typeof limits, number> & {
-	models: Record<Role, Choice>;
+	models: WorkerModels;
 };
 
 const keys = <T extends object>(o: T) => Object.keys(o) as (keyof T)[];
@@ -105,6 +106,9 @@ export function resolveWorkerModel(ctx: ModelContext, settings: DelegationSettin
 
 const prefix = 'worker.';
 export function isWorkerSetting(id: string) { return id.startsWith(prefix); }
+export function isWorkerModelSetting(id: string) {
+	return roles.some(role => id === `${prefix}${role}.model` || id === `${prefix}${role}.thinking`);
+}
 export function changeWorkerSetting(ctx: ExtensionContext, settings: DelegationSettings, items: SettingItem[], id: string, value: string, events: ModelEvents) {
 	const [key, field] = id.slice(prefix.length).split('.');
 	if (Object.hasOwn(flags, key!)) return workerSettings({ ...settings, [key!]: value === 'enabled' });

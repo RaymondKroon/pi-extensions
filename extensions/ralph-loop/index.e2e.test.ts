@@ -394,7 +394,7 @@ async function waitForRequestContaining(text: string, timeoutMs = 30000): Promis
 // Exercise the real config component. Writing a fixture file must never
 // substitute for the user's keystrokes, including for SDK sessions.
 async function workerSession(
-	options: { parallel?: boolean; patches?: boolean; maxAgents?: number; dialogs?: string[]; explicitModel?: 'inherit' | 'xhigh'; parentModel?: string; codemode?: 'on' | 'only' } = {},
+	options: { parallel?: boolean; patches?: boolean; maxAgents?: number; dialogs?: string[]; inspectOnly?: boolean; explicitModel?: 'inherit' | 'xhigh'; parentModel?: string; codemode?: 'on' | 'only' } = {},
 	config: Record<string, unknown> = {},
 	onPi?: Parameters<typeof createRalphSession>[3]
 ) {
@@ -417,13 +417,25 @@ async function workerSession(
 					options.dialogs.push(stripVTControlCharacters([...grants, ...view.render(130)].join('\n')));
 					view.handleInput('\x1b[Z');
 				}
+				if (options.inspectOnly) {
+					view.handleInput('\x1b');
+					return;
+				}
 				view.handleInput('\r');
 				down();
 				if (options.parallel) view.handleInput('\r');
 				down();
 				if (options.patches) view.handleInput('\r');
+				if (options.maxAgents) {
+					down();
+					view.handleInput('\r');
+					view.handleInput('\x7f');
+					view.handleInput(String(options.maxAgents));
+					view.handleInput('\r');
+				}
 				if (options.explicitModel) {
 					view.handleInput('\t'); // Models
+					down(); // past Save to
 					view.handleInput('\r');
 					down();
 					view.handleInput('\r');
@@ -433,12 +445,6 @@ async function workerSession(
 						for (let i = 0; i < 4; i++) view.handleInput('\r');
 						expect(stripVTControlCharacters(view.render(130).join('\n'))).toMatch(/Investigate thinking\s+xhigh/);
 					}
-				} else if (options.maxAgents) {
-					down();
-					view.handleInput('\r');
-					view.handleInput('\x7f');
-					view.handleInput(String(options.maxAgents));
-					view.handleInput('\r');
 				}
 				view.handleInput('\x1b');
 			}
@@ -888,17 +894,19 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await writeFile(join(agentDir, 'extensions', 'qwen-reasoning.ts'), await readFile(resolve(import.meta.dirname, '../qwen-reasoning.ts')));
 		await writeFile(join(agentDir, 'qwen-reasoning.json'), JSON.stringify({ enabled: [{ provider: 'ralph-mock', id: 'mock' }] }));
 		const dialogs: string[] = [];
-		const options = { dialogs, explicitModel: 'xhigh' as const, parentModel: 'other-parent', parallel: true, patches: true };
+		const options = { dialogs, explicitModel: 'xhigh' as const, parentModel: 'other-parent', parallel: true, patches: true, maxAgents: 5, inspectOnly: false };
 		const sess = await workerSession(options);
 		await sess.reload();
 		expect(sess.getActiveToolNames()).not.toContain('ralph_delegate');
-		Object.assign(options, { explicitModel: undefined, parallel: false, patches: false });
+		options.inspectOnly = true;
 		await sess.prompt('/ralph config');
 		expect(dialogs[1]).toMatch(/Investigate model\s+ralph-mock\/mock/);
 		expect(dialogs[1]).toMatch(/Investigate thinking\s+xhigh/);
 		expect(dialogs[1]).toMatch(/Delegate work\s+disabled/);
 		expect(dialogs[1]).toMatch(/Parallel workers\s+disabled/);
 		expect(dialogs[1]).toMatch(/Allow candidate patches\s+disabled/);
+		expect(dialogs[1]).toMatch(/Maximum workers\s+3\b/);
+		expect(sess.getActiveToolNames()).not.toContain('ralph_delegate');
 		expect(endpoint.requests).toHaveLength(0);
 	});
 

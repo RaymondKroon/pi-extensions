@@ -221,6 +221,7 @@ for (const phase of ['setup', 'candidate', 'delivery', 'success']) {
 				getAllTools: () => [{ name: 'read', sourceInfo: { source: 'builtin' } }]
 			} as never, {
 				settings: () => settings,
+				models: () => settings.models,
 				charge: () => { charged++; },
 				state: () => ({ todoPath, enabled: true, activeTaskId: 1, activeTaskTitle: 'Edit', mode: 'tasks', iteration: 1,
 					paused: false, blocked: false, stopRequested: false, cycleQueued: false, cycleCheckpointing: false,

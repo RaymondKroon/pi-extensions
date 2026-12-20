@@ -635,6 +635,56 @@ describe('delegation lifecycle', () => {
 		expect(output).toMatch(/stale[\s\S]*cancelled[\s\S]*3\. skipped.*limit/);
 	});
 
+	test('scoped model edits leave running workers alone and new launches resolve the current branch', async () => {
+		const { fake, ui, call } = await workerLoop();
+		const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'ignore' });
+		git('init', '-q', '-b', 'primary');
+		git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial', '--allow-empty');
+		const catalog = ['global', 'local'].map(id => ({ ...ui.ctx.model as object, id }));
+		const launches: { id: string; signal: AbortSignal; reply: () => void }[] = [];
+		Object.assign(ui.ctx.modelRegistry, { getAvailable: () => catalog,
+			streamSimple: (model: { id: string }, _ctx: unknown, { signal }: { signal: AbortSignal }) => {
+				const result = new Promise(resolve => launches.push({ id: model.id, signal, reply: () => resolve({
+					role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({
+						answer: `Report from ${model.id}`, evidence: [], gaps: [], blocked: false
+					}) }]
+				}) }));
+				return { async *[Symbol.asyncIterator]() {}, result: () => result };
+			} });
+		const view = await openLoopSettings(fake, ui);
+		const down = () => view.handleInput('\x1b[B');
+		const enter = () => view.handleInput('\r');
+		for (let i = 0; i < 3; i++) view.handleInput('\t'); // Workers
+		for (let i = 0; i < 4; i++) down(); // Delegations per task
+		enter(); view.handleInput('\x7f'); view.handleInput('3'); enter();
+		view.handleInput('\t'); // Models
+		enter(); down(); enter(); down(); enter(); // Global: p/global
+		await call({ action: 'next' });
+		const first = call(params, 'ralph_delegate');
+		await flush();
+		expect(launches[0]?.id).toBe('global');
+
+		view.handleInput('\x1b[A'); enter(); // back to Local (inherits p/global)
+		down(); enter(); down(); enter(); // Local: p/local
+		expect(launches[0]?.signal.aborted).toBeFalse();
+		launches[0]!.reply();
+		expect(await first).toContain('Report from global');
+		const next = call(params, 'ralph_delegate');
+		await flush();
+		expect(launches[1]?.id).toBe('local');
+		launches[1]!.reply();
+		expect(await next).toContain('Report from local');
+		view.handleInput('\x1b');
+
+		git('switch', '-qc', 'other'); // same Pi session, different Models scope
+		const afterSwitch = call(params, 'ralph_delegate');
+		await flush();
+		expect(launches[2]?.id).toBe('global');
+		launches[2]!.reply();
+		expect(await afterSwitch).toContain('Report from global');
+		await fake.fire('session_shutdown', ui.ctx);
+	});
+
 	test('workers dashboard cancels only the confirmed selection and retains the other report', async () => {
 		const { fake, ui, call, reply } = await workerLoop(true);
 		await call({ action: 'next' });
@@ -845,7 +895,7 @@ test('Models thinking choices follow the role model immediately and on reopening
 	const open = async () => {
 		const view = await openLoopSettings(fake, ui);
 		for (let i = 0; i < 4; i++) view.handleInput('\t');
-		view.handleInput('\x1b[B');
+		view.handleInput('\x1b[B'); view.handleInput('\x1b[B');
 		return view;
 	};
 	let view = await open();
@@ -884,27 +934,47 @@ test('Models thinking choices follow the role model immediately and on reopening
 	expect(rows()).toMatch(/Review thinking\s+high/);
 });
 
-test('worker model entries restore only validated same-session preferences, never grants or limits', async () => {
+test('only the scoped store supplies model preferences, and no persisted source grants worker access', async () => {
 	const { fake, ui } = await freshLoop();
-	const saved = { sessionId: 'test-session', enabled: true, patches: true, maxAgents: 32,
-		models: { review: { thinking: 'low' }, implement: { thinking: 'medium' } } };
-	const restore = async (data: unknown) => {
-		ui.branchEntries.splice(0, ui.branchEntries.length, { type: 'custom', customType: 'ralph-worker-models', data });
+	const grants = { enabled: true, parallel: true, patches: true, maxAgents: 32,
+		maxDelegationsPerTask: 100, maxAgentRuntimeSeconds: 3600 };
+	const legacy = { ...grants, models: { investigate: { thinking: 'high' }, review: { thinking: 'high' } } };
+	ui.branchEntries.push(
+		{ type: 'custom', customType: 'ralph-worker-models', data: { sessionId: 'test-session', ...legacy } },
+		{ type: 'custom', customType: 'ralph-loop-config', data: { maxIterations: 10, workers: legacy, ...legacy } }
+	);
+	await writeFile(join(dir, '.pi', 'workers-test-session.json'), JSON.stringify(legacy));
+	await writeFile(join(dir, '.pi', 'ralph-loop.json'), JSON.stringify({ maxIterations: 10, workers: legacy, ...legacy }));
+	const storePath = join(agentDir, 'ralph', 'config.json');
+	const inspect = async () => {
 		await fake.fire('session_start', ui.ctx, { reason: 'resume' });
+		expect(fake.pi.getActiveTools()).not.toContain('ralph_delegate');
 		const view = await openLoopSettings(fake, ui);
 		for (let i = 0; i < 3; i++) view.handleInput('\t');
-		const grants = view.render(130);
+		const workers = view.render(130);
 		view.handleInput('\t');
-		return stripVTControlCharacters([...grants, ...view.render(130)].join('\n'));
+		return stripVTControlCharacters([...workers, ...view.render(130)].join('\n'));
 	};
-	const rows = await restore(saved);
-	expect(rows).toMatch(/Review thinking\s+low/);
-	expect(rows).toMatch(/Implement thinking\s+medium/);
+	const beforeSave = await inspect();
+	expect(beforeSave).toMatch(/Investigate thinking\s+inherit/);
+	expect(beforeSave).toMatch(/Review thinking\s+inherit/);
+	expect(existsSync(storePath)).toBeFalse();
+
+	await writeFile(storePath, JSON.stringify({
+		defaults: { maxIterations: 10, workers: legacy, ...legacy },
+		workerModels: { ...grants, defaults: {
+			...grants, investigate: { thinking: 'low', ...grants }, review: { thinking: 'inherit' }
+		} }
+	}));
+	const rows = await inspect();
+	expect(rows).toMatch(/Investigate thinking\s+low/);
+	expect(rows).toMatch(/Review thinking\s+inherit/);
 	expect(rows).toMatch(/Delegate work\s+disabled/);
+	expect(rows).toMatch(/Parallel workers\s+disabled/);
 	expect(rows).toMatch(/Allow candidate patches\s+disabled/);
 	expect(rows).toMatch(/Maximum workers\s+3\b/);
-	expect(await restore({ ...saved, sessionId: 'elsewhere' })).toMatch(/Review thinking\s+inherit/);
-	expect(await restore({ ...saved, models: { review: { thinking: 'invalid' } } })).toMatch(/Review thinking\s+inherit/);
+	expect(rows).toMatch(/Delegations per task\s+3\b/);
+	expect(rows).toMatch(/Worker timeout \(seconds\)\s+300\b/);
 });
 
 test('configuration keeps grants and role models separate at wide and narrow widths', async () => {
@@ -914,7 +984,13 @@ test('configuration keeps grants and role models separate at wide and narrow wid
 	expect(ui.customOptions.at(-1)).toMatchObject({ overlay: true, overlayOptions: { anchor: 'center', width: 90, maxHeight: 20 } });
 	const geometry = () => [28, 42, 54, 112].map(width => {
 		const lines = view.render(width).map(stripVTControlCharacters);
-		return { height: lines.length, divider: lines.findIndex(line => /^ *─+$/.test(line)), bottom: lines.at(-1) };
+		const border = '─'.repeat(Math.min(90, width) - 2);
+		expect(lines[0]).toBe(`╭${border}╮`);
+		expect(lines.at(-1)).toBe(`╰${border}╯`);
+		const divider = lines.findIndex(line => line === `├${border}┤`);
+		expect(divider).toBeGreaterThan(0);
+		expect(lines.slice(1, -1).filter((_, i) => i + 1 !== divider).every(line => line.startsWith('│') && line.endsWith('│'))).toBe(true);
+		return { height: lines.length, divider, top: lines[0], bottom: lines.at(-1) };
 	});
 	const initialGeometry = geometry();
 	const text = (width = 42) => {
@@ -939,12 +1015,22 @@ test('configuration keeps grants and role models separate at wide and narrow wid
 	view.handleInput('\x1b');
 	view.handleInput('\t');
 	expect(text()).toContain('[Models] 5/6');
-	expect(text()).toContain('Save to: this Pi session only');
+	expect(text()).toContain('Save to: Local (directory / branch)');
+	expect(text()).toMatch(/Save to\s+local/);
 	expect(text()).toMatch(/Implement thinking\s+inherit/);
 	expect(text()).not.toContain('Delegate work');
+	view.handleInput('\x1b[B');
 	view.handleInput('\r'); // model picker
 	expect(text()).toContain('Esc: back');
-	expect(text()).toContain('Save to: this Pi session only');
+	expect(text()).toContain('Save to: Local');
+	view.handleInput('\x1b');
+	view.handleInput('\x1b[A');
+	view.handleInput('\r'); // switch to Global without moving the panel
+	expect(text()).toMatch(/Save to\s+global/);
+	view.handleInput('\x1b[B');
+	view.handleInput('\r');
+	expect(text()).toContain('Save to: Global defaults');
+	expect(text(112)).toContain('Esc: back');
 	view.handleInput('\x1b');
 	view.handleInput('\x1b[Z');
 	expect(text()).toMatch(/→ Maximum workers\s+3/);
@@ -9464,11 +9550,80 @@ describe('ralph-loop extension (global config store)', () => {
 		const stripAnsi = (line: string) => line.replace(/\u001b\[[0-9;]*m/g, '');
 		const maxLine = (lines: string[]) => stripAnsi(lines.find((line) => line.includes('Maximum iterations'))!);
 		// The directory scope shows the directory's values.
-		expect(maxLine(view.render(200))).toMatch(/Maximum iterations\s+8$/);
+		expect(maxLine(view.render(200))).toMatch(/Maximum iterations\s+8\s*│$/);
 		view.handleInput('\r'); // Save to → global defaults
 		const lines = view.render(200);
-		expect(maxLine(lines)).toMatch(/Maximum iterations\s+5$/);
-		expect(stripAnsi(lines.find((line) => line.includes('Auto mode'))!)).toMatch(/Auto mode\s+on$/);
+		expect(maxLine(lines)).toMatch(/Maximum iterations\s+5\s*│$/);
+		expect(stripAnsi(lines.find((line) => line.includes('Auto mode'))!)).toMatch(/Auto mode\s+on\s*│$/);
+	});
+
+	test('Models keyboard edits persist independent local and global profiles across sessions and Git branches', async () => {
+		await rm(join(dir, '.pi', 'ralph-loop.json'));
+		const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'ignore' });
+		git('init', '-q', '-b', 'primary');
+		git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial', '--allow-empty');
+		const strong = { provider: 'p', id: 'strong', reasoning: true };
+		const fast = { provider: 'p', id: 'fast', reasoning: false };
+		const openSession = async () => {
+			const fake = createFakePi();
+			const ui = createFakeCtx(dir);
+			Object.assign(ui.ctx, { model: fast, modelRegistry: { getAvailable: () => [strong, fast] } });
+			extension(fake.pi as never);
+			await fake.fire('session_start', ui.ctx, { reason: 'new' });
+			return { fake, ui, ...await openLoopSettings(fake, ui) };
+		};
+		let view = await openSession();
+		const rows = () => stripVTControlCharacters(view.render(110).join('\n'));
+		const key = (key: string) => view.handleInput(key);
+		const enter = () => key('\r');
+		const down = () => key('\x1b[B');
+		const models = () => { key('\x1b[Z'); key('\x1b[Z'); };
+		setMaxIterationsInDefaults(view, '7'); // also sets scope to Global
+		models();
+		expect(rows()).toMatch(/Save to\s+global/);
+		down(); enter(); down(); enter(); // Global: Investigate = p/strong
+		down(); enter(); // Global: Investigate thinking = off
+		expect(rows()).toMatch(/Investigate model\s+p\/strong/);
+		expect(rows()).toMatch(/Investigate thinking\s+off/);
+		await view.fake.fire('session_shutdown', view.ui.ctx);
+
+		view = await openSession();
+		expect(rows()).toMatch(/Maximum iterations\s+7\b/);
+		models();
+		expect(rows()).toMatch(/Save to\s+local/);
+		expect(rows()).toMatch(/Investigate model\s+p\/strong/); // new session falls back to Global
+		down(); enter(); down(); enter(); // Local: Investigate = p/fast
+		down(); enter(); // Local: Investigate thinking = inherit (fast only supports off)
+		key('\x1b[A'); key('\x1b[A'); enter(); // view Global again
+		expect(rows()).toMatch(/Investigate model\s+p\/strong/);
+		expect(rows()).toMatch(/Investigate thinking\s+off/);
+		enter(); // back to Local
+		expect(rows()).toMatch(/Investigate model\s+p\/fast/);
+		expect(rows()).toMatch(/Investigate thinking\s+inherit/);
+		await view.fake.fire('session_shutdown', view.ui.ctx);
+		expect((await readStore()).dirs).toBeUndefined(); // Local Models did not create a Local Loop profile
+		expect(view.fake.entries.some(entry => entry.customType === 'ralph-worker-models')).toBeFalse();
+
+		git('switch', '-qc', 'other');
+		view = await openSession();
+		expect(rows()).toMatch(/Maximum iterations\s+7\b/);
+		down(); down(); enter(); // save Local Loop only (DND)
+		models();
+		expect(rows()).toMatch(/Investigate model\s+p\/strong/); // branch isolated; Local Loop does not shadow Global Models
+		await view.fake.fire('session_shutdown', view.ui.ctx);
+		view = await openSession();
+		expect(rows()).toMatch(/Do Not Disturb\s+enabled/);
+		models();
+		expect(rows()).toMatch(/Investigate model\s+p\/strong/);
+		expect(rows()).toMatch(/Investigate thinking\s+off/);
+
+		git('switch', '-q', 'primary');
+		view = await openSession();
+		expect(rows()).toMatch(/Maximum iterations\s+7\b/); // Local Models does not shadow Global Loop
+		expect(rows()).toMatch(/Do Not Disturb\s+disabled/);
+		models();
+		expect(rows()).toMatch(/Investigate model\s+p\/fast/);
+		expect(rows()).toMatch(/Investigate thinking\s+inherit/);
 	});
 
 	test('settings tabs share the selected scope and display that scope’s rollover limits', async () => {

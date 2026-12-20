@@ -50,7 +50,7 @@ import { WorkerTranscriptPanes } from './worker-transcripts.ts';
 import { createWorkerTool, DELEGATE } from './worker-tool.ts';
 import { canDelegate } from './worker-assignment.ts';
 import type { LaunchCounts } from './delegation.ts';
-import { changeWorkerSetting, isWorkerSetting, workerItems, workerSettings } from './delegation-settings.ts';
+import { changeWorkerSetting, isWorkerModelSetting, isWorkerSetting, workerItems, workerSettings, type WorkerModels } from './delegation-settings.ts';
 import type { RalphViewTheme } from './view-kit.ts';
 import { RALPH_COMMANDS, RALPH_COMMAND_SUMMARY } from './ralph-commands.ts';
 
@@ -64,7 +64,6 @@ const CONFIG_TYPE = 'ralph-loop-config';
 const DRAFT_TYPE = 'ralph-goal-draft';
 const DND_OVERRIDE_TYPE = 'ralph-dnd-override';
 const AUTO_OVERRIDE_TYPE = 'ralph-auto-override';
-const WORKER_MODELS_TYPE = 'ralph-worker-models';
 const CONFIG_FILE_NAME = 'ralph-loop.json';
 /** The global config store file (in the ralph directory of pi's global agent directory): settings per directory and, for git repositories, per branch. */
 const GLOBAL_CONFIG_FILE_NAME = 'config.json';
@@ -822,11 +821,17 @@ function projectConfigPath(cwd: string): string {
 	return join(cwd, CONFIG_DIR_NAME, CONFIG_FILE_NAME);
 }
 
-/** The global config store: a "defaults" section (the normal config for directories without their own settings) and a "dirs" section keyed by directory → branch (or "default") → saved config. */
-interface RalphConfigStore {
+/** Global defaults and directory → branch (or "default") overrides. */
+interface ScopedConfigStore {
 	defaults?: Record<string, unknown>;
 	dirs?: Record<string, Record<string, unknown>>;
 }
+
+interface RalphConfigStore extends ScopedConfigStore {
+	// Independent profiles: a local loop setting does not shadow global Models, or vice versa.
+	workerModels?: unknown;
+}
+type WorkerModelProfiles = Partial<Record<'directory' | 'defaults', WorkerModels>>;
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
 	!!value && typeof value === 'object' && !Array.isArray(value);
@@ -835,16 +840,32 @@ const isPlainObject = (value: unknown): value is Record<string, unknown> =>
  * Validate the parsed store file; undefined for an unrecognized shape (a
  * corrupt store).
  */
-function parseConfigStore(value: unknown): RalphConfigStore | undefined {
+function parseScopedConfig(value: unknown): ScopedConfigStore | undefined {
 	if (!isPlainObject(value)) return undefined;
 	if (value.defaults !== undefined && !isPlainObject(value.defaults)) return undefined;
-	const isDirectories = (dirs: unknown): dirs is NonNullable<RalphConfigStore['dirs']> => isPlainObject(dirs) && Object.values(dirs).every(isPlainObject);
+	const isDirectories = (dirs: unknown): dirs is NonNullable<ScopedConfigStore['dirs']> => isPlainObject(dirs) && Object.values(dirs).every(isPlainObject);
 	if (value.dirs !== undefined && !isDirectories(value.dirs)) return undefined;
 	return { defaults: value.defaults, dirs: value.dirs };
 }
 
+function parseConfigStore(value: unknown): RalphConfigStore | undefined {
+	const scoped = parseScopedConfig(value);
+	return scoped && isPlainObject(value) ? { ...scoped, workerModels: value.workerModels } : undefined;
+}
+
 function globalConfigPath(): string {
 	return join(getAgentDir(), AUTO_TODO_DIR, GLOBAL_CONFIG_FILE_NAME);
+}
+
+async function readConfigStore(path: string): Promise<RalphConfigStore | undefined> {
+	try {
+		const store = parseConfigStore(JSON.parse(await readFile(path, 'utf8')));
+		if (!store) throw new Error('unrecognized configuration store format');
+		return store;
+	} catch (error) {
+		if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+		throw error;
+	}
 }
 
 /** The current git branch of the directory (undefined outside a repository or on a detached HEAD). */
@@ -862,10 +883,43 @@ function gitBranch(cwd: string): string | undefined {
 }
 
 /** The stored config for a directory: the git branch's entry, falling back to the directory's default entry. */
-function directoryConfigFor(store: RalphConfigStore, cwd: string, branch: string | undefined): unknown {
+function directoryConfigFor(store: ScopedConfigStore, cwd: string, branch: string | undefined): unknown {
 	const dir = store.dirs?.[cwd];
 	if (!dir || typeof dir !== 'object') return undefined;
-	return (branch ? dir[branch] : undefined) ?? dir[DEFAULT_BRANCH_KEY];
+	return (branch && Object.hasOwn(dir, branch) ? dir[branch] : undefined) ?? dir[DEFAULT_BRANCH_KEY];
+}
+
+function setDirectoryConfig(store: ScopedConfigStore, cwd: string, key: string, value: unknown) {
+	store.dirs = { ...store.dirs, [cwd]: { ...store.dirs?.[cwd], [key]: value } };
+}
+
+// Unlike legacy Loop settings, Models profiles are exact to their scope.
+// A branch called "default" must not share the non-branch directory profile.
+function workerBranchKey(branch: string | undefined): string {
+	return branch ? `refs/heads/${branch}` : DEFAULT_BRANCH_KEY;
+}
+
+function loadWorkerModelStore(ctx: ExtensionContext, raw: unknown): ScopedConfigStore {
+	if (raw === undefined) return {};
+	const store = parseScopedConfig(raw);
+	if (store) return store;
+	ctx.ui.notify('Invalid saved worker-model settings. Check /ralph config → Models.', 'warning');
+	return {};
+}
+
+function workerProfilesFor(ctx: ExtensionContext, store: ScopedConfigStore, branch: string | undefined): WorkerModelProfiles {
+	const readProfile = (models: unknown, scope: string) => {
+		if (models === undefined) return undefined;
+		try { return workerSettings({ models }).models; }
+		catch {
+			ctx.ui.notify(`Invalid ${scope} worker models. Check /ralph config → Models.`, 'warning');
+			return workerSettings().models;
+		}
+	};
+	return {
+		defaults: readProfile(store.defaults, 'global'),
+		directory: readProfile(store.dirs?.[ctx.cwd]?.[workerBranchKey(branch)], 'local')
+	};
 }
 
 /**
@@ -2141,6 +2195,9 @@ export default function (pi: ExtensionAPI) {
 	};
 	let config = defaultConfig();
 	let workers = workerSettings();
+	let workerModelStore: ScopedConfigStore = {};
+	const baseWorkerModels = workerSettings().models;
+	const effectiveWorkerModels = (profiles: WorkerModelProfiles) => profiles.directory ?? profiles.defaults ?? baseWorkerModels;
 	let dndOverride: boolean | undefined;
 	const effectiveDndMode = () => dndOverride ?? config.dndMode;
 	let autoOverride: AutoMode | undefined;
@@ -2282,79 +2339,38 @@ export default function (pi: ExtensionAPI) {
 	/** The status counter's scope: the auto loop works through every list, the other loops are scoped to their category. */
 	const countCategory = (s?: RalphState) => (s && s.mode === 'auto' ? undefined : s?.category);
 
-	const persistConfig = (ctx: ExtensionContext, next: RalphConfig) => {
-		config = next;
-		// The directory now has its own setting: the global defaults no longer
-		// resolve for it.
-		configFromDefaults = false;
-		// Keep the current branch's audit trail, while the global store makes the
-		// settings available to future Ralph sessions — per directory and, for git
-		// repositories, per branch.
-		pi.appendEntry(CONFIG_TYPE, next);
+	const saveScopedConfig = (ctx: ExtensionContext, label: string, update: (store: RalphConfigStore) => void, saved?: string) => {
 		const path = globalConfigPath();
-		const branchKey = gitBranch(ctx.cwd) ?? DEFAULT_BRANCH_KEY;
-		configWrite = configWrite
-			.then(async () => {
-				let store: RalphConfigStore;
-				try {
-					const parsed = parseConfigStore(JSON.parse(await readFile(path, 'utf8')));
-					if (!parsed) throw new Error('unrecognized configuration store format');
-					store = parsed;
-				} catch (error) {
-					if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-						store = {};
-					} else {
-						// A corrupt store: refuse to clobber the other directories' settings.
-						throw error;
-					}
-				}
-				const dir = store.dirs?.[ctx.cwd];
-				store.dirs = {
-					...(store.dirs ?? {}),
-					[ctx.cwd]: { ...(dir && typeof dir === 'object' ? dir : {}), [branchKey]: next }
-				};
-				await mkdir(dirname(path), { recursive: true });
-				await writeFile(path, `${JSON.stringify(store, null, '\t')}\n`, 'utf8');
-			})
-			.catch((error) => {
-				const message = error instanceof Error ? error.message : String(error);
-				ctx.ui.notify(`Ralph configuration could not be saved to ${path}: ${message}`, 'error');
-			});
+		// Models and Loop share one read/modify/write queue, but not profiles.
+		configWrite = configWrite.then(async () => {
+			const store = await readConfigStore(path) ?? {};
+			update(store);
+			await mkdir(dirname(path), { recursive: true });
+			await writeFile(path, `${JSON.stringify(store, null, '\t')}\n`, 'utf8');
+			if (saved) ctx.ui.notify(saved, 'info');
+		}).catch((error) => {
+			const message = error instanceof Error ? error.message : String(error);
+			ctx.ui.notify(`${label} could not be saved to ${path}: ${message}`, 'error');
+		});
 	};
 
-	/** Persist the global defaults section (the general settings for directories without their own settings). */
-	const persistConfigDefaults = (ctx: ExtensionContext, next: RalphConfig) => {
-		const path = globalConfigPath();
-		configWrite = configWrite
-			.then(async () => {
-				let store: RalphConfigStore;
-				try {
-					const parsed = parseConfigStore(JSON.parse(await readFile(path, 'utf8')));
-					if (!parsed) throw new Error('unrecognized configuration store format');
-					store = parsed;
-				} catch (error) {
-					if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-						store = {};
-					} else {
-						// A corrupt store: refuse to clobber the other directories' settings.
-						throw error;
-					}
-				}
-				store.defaults = { ...next };
-				await mkdir(dirname(path), { recursive: true });
-				await writeFile(path, `${JSON.stringify(store, null, '\t')}\n`, 'utf8');
-			})
-			.catch((error) => {
-				const message = error instanceof Error ? error.message : String(error);
-				ctx.ui.notify(`Ralph global defaults could not be saved to ${path}: ${message}`, 'error');
-			});
+	const persistConfig = (ctx: ExtensionContext, next: RalphConfig) => {
+		config = next;
+		configFromDefaults = false;
+		pi.appendEntry(CONFIG_TYPE, next);
+		const branchKey = gitBranch(ctx.cwd) ?? DEFAULT_BRANCH_KEY;
+		saveScopedConfig(ctx, 'Ralph configuration', store => setDirectoryConfig(store, ctx.cwd, branchKey, next));
 	};
+
+	const persistConfigDefaults = (ctx: ExtensionContext, next: RalphConfig) =>
+		saveScopedConfig(ctx, 'Ralph global defaults', store => { store.defaults = { ...next }; });
 
 	const workerPane = new WorkerPane();
 	const transcriptPanes = new WorkerTranscriptPanes();
 	const workerTool = createWorkerTool(pi, {
 		state: () => state,
 		settings: () => workers,
+		models: ctx => effectiveWorkerModels(workerProfilesFor(ctx, workerModelStore, gitBranch(ctx.cwd))),
 		openTranscript: (id, role) => transcriptPanes.start(id, role),
 		charge: workerLaunches => {
 			if (!canDelegate(state)) throw Error('Ralph is not running');
@@ -4214,11 +4230,12 @@ export default function (pi: ExtensionAPI) {
 		}
 	};
 
-	pi.on('session_shutdown', () => {
+	pi.on('session_shutdown', async () => {
 		workerPane.close();
 		transcriptPanes.close();
 		workerTool.cancel();
 		workerTool.monitor.clear();
+		await configWrite;
 	});
 	pi.on('session_start', async (event, ctx) => {
 		workerPane.close();
@@ -4250,6 +4267,7 @@ export default function (pi: ExtensionAPI) {
 		// Even agent-directory files and saved sessions can be model-written.
 		// Only the live config UI can authorize workers in this session.
 		workers = workerSettings();
+		workerModelStore = {};
 		configFromDefaults = false;
 		let hasSessionConfig = false;
 		// Only the last state entry matters: remember it and normalize once
@@ -4258,7 +4276,6 @@ export default function (pi: ExtensionAPI) {
 		// would re-parse the whole backlog history for nothing.
 		let lastStateData: unknown;
 		let savedDraft: GoalDraft | undefined;
-		let savedWorkerModels: unknown;
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type !== 'custom') continue;
 			if (entry.customType === DRAFT_TYPE) {
@@ -4273,21 +4290,11 @@ export default function (pi: ExtensionAPI) {
 					hasSessionConfig = true;
 				}
 			}
-			if (entry.customType === WORKER_MODELS_TYPE) {
-				const saved = entry.data as { sessionId?: unknown; models?: unknown } | null;
-				if (saved?.sessionId === ctx.sessionManager.getSessionId()) savedWorkerModels = saved.models;
-			}
 			if (entry.customType === DND_OVERRIDE_TYPE && typeof entry.data === 'boolean') dndOverride = entry.data;
 			if (entry.customType === AUTO_OVERRIDE_TYPE && isAutoMode(entry.data)) autoOverride = entry.data;
 			if (entry.customType === STATE_TYPE && isRalphState(entry.data)) {
 				lastStateData = entry.data;
 			}
-		}
-		if (savedWorkerModels !== undefined) {
-			// Restore preferences only. A session entry must never enable tools,
-			// grant patch permission or raise limits.
-			try { workers = workerSettings({ models: savedWorkerModels }); }
-			catch { ctx.ui.notify('Invalid saved worker models. Check /ralph config → Workers before enabling delegation.', 'warning'); }
 		}
 		if (lastStateData !== undefined) {
 			state = normalizeState(lastStateData as RalphState);
@@ -4340,14 +4347,14 @@ export default function (pi: ExtensionAPI) {
 		// directory's own older setting), then the defaults section.
 		let store: RalphConfigStore | undefined;
 		const globalPath = globalConfigPath();
+		await configWrite;
 		try {
-			store = parseConfigStore(JSON.parse(await readFile(globalPath, 'utf8')));
+			store = await readConfigStore(globalPath);
 		} catch (error) {
-			if (!(error instanceof Error) || !('code' in error) || error.code !== 'ENOENT') {
-				const message = error instanceof Error ? error.message : String(error);
-				ctx.ui.notify(`Ralph configuration could not be loaded from ${globalPath}: ${message}`, 'warning');
-			}
+			const message = error instanceof Error ? error.message : String(error);
+			ctx.ui.notify(`Ralph configuration could not be loaded from ${globalPath}: ${message}`, 'warning');
 		}
+		workerModelStore = loadWorkerModelStore(ctx, store?.workerModels);
 		let savedConfig = store ? normalizeConfig(directoryConfigFor(store, ctx.cwd, gitBranch(ctx.cwd))) : undefined;
 		// Legacy: the project file predates the global store. It is read but never
 		// updated, so point the user at it either way — in use (it shadows the
@@ -5395,17 +5402,24 @@ export default function (pi: ExtensionAPI) {
 	const prepareConfig = async (ctx: ExtensionCommandContext) => {
 		// The global defaults section (the general settings for directories
 		// without their own settings); the built-in defaults when it has none.
-		let defaultsConfig: RalphConfig;
+		await configWrite;
+		let defaultsConfig = defaultConfig();
 		try {
-			const store = parseConfigStore(JSON.parse(await readFile(globalConfigPath(), 'utf8')));
-			defaultsConfig = (store && normalizeConfig(store.defaults)) ?? defaultConfig();
+			const store = await readConfigStore(globalConfigPath());
+			defaultsConfig = normalizeConfig(store?.defaults) ?? defaultsConfig;
+			workerModelStore = loadWorkerModelStore(ctx, store?.workerModels);
 		} catch {
-			defaultsConfig = defaultConfig();
+			// A failed read must not clobber the current session's preferences.
 		}
+		const branch = gitBranch(ctx.cwd);
+		const profiles = workerProfilesFor(ctx, workerModelStore, branch);
 		// Where the next change is saved: the current directory's entry (per
 		// branch in git repositories) or the global defaults section.
 		let scope: 'directory' | 'defaults' = 'directory';
 		const sourceConfig = () => (scope === 'defaults' ? defaultsConfig : config);
+		const sourceWorkers = () => ({ ...workers, models: scope === 'defaults'
+			? profiles.defaults ?? baseWorkerModels : effectiveWorkerModels(profiles) });
+		const modelRows = () => workerItems(ctx, sourceWorkers(), numericSettingSubmenu, pi.events);
 		const displayValue = (id: string, cfg: RalphConfig): string =>
 			id === 'commitPolicy' ? cfg.commitPolicy
 			: id === 'rolloverEnabled' ? (cfg.rollover.enabled ? 'enabled' : 'disabled')
@@ -5506,7 +5520,7 @@ export default function (pi: ExtensionAPI) {
 				id: 'scope',
 				label: 'Save to',
 				description:
-					'Local saves to this directory (and branch in Git). Global sets defaults for directories without their own settings.',
+					'Local saves to this directory (and branch in Git). Global sets defaults where there is no local profile.',
 				currentValue: 'local',
 				values: ['local', 'global']
 			},
@@ -5707,8 +5721,15 @@ export default function (pi: ExtensionAPI) {
 					return undefined;
 				}, done)
 			},
-			...workerItems(ctx, workers, numericSettingSubmenu, pi.events)
+			...modelRows()
 		];
+		const refreshWorkerRows = () => {
+			for (const row of modelRows()) {
+				const item = items.find(item => item.id === row.id)!;
+				item.currentValue = row.currentValue;
+				item.values = row.values;
+			}
+		};
 
 		return (theme: RalphViewTheme, onClose: () => void, requestRender: () => void, height: () => number) =>
 			createRalphSettings(
@@ -5717,17 +5738,30 @@ export default function (pi: ExtensionAPI) {
 				(id, value) => {
 					if (isWorkerSetting(id)) {
 						try {
-							const next = changeWorkerSetting(ctx, workers, items, id, value, pi.events);
-							if (id.endsWith('.model') || id.endsWith('.thinking')) {
-								pi.appendEntry(WORKER_MODELS_TYPE, { sessionId: ctx.sessionManager.getSessionId(), models: next.models });
+							if (isWorkerModelSetting(id)) {
+								if (scope === 'directory' && gitBranch(ctx.cwd) !== branch) throw Error('Git branch changed; reopen /ralph config');
+								const { models } = changeWorkerSetting(ctx, sourceWorkers(), items, id, value, pi.events);
+								profiles[scope] = models;
+								const setModels = scope === 'defaults'
+									? (store: ScopedConfigStore) => { store.defaults = models; }
+									: (store: ScopedConfigStore) => setDirectoryConfig(store, ctx.cwd, workerBranchKey(branch), models);
+								setModels(workerModelStore);
+								const label = scope === 'defaults' ? 'Ralph global worker models' : 'Ralph local worker models';
+								saveScopedConfig(ctx, label, store => {
+									const target = store.workerModels === undefined ? {} : parseScopedConfig(store.workerModels);
+									if (!target) throw Error('unrecognized worker-model store format');
+									setModels(target);
+									store.workerModels = target;
+								}, `${label} saved. Applies to new launches.`);
+							} else {
+								const next = changeWorkerSetting(ctx, workers, items, id, value, pi.events);
+								if (!next.enabled || (workers.patches && !next.patches)) workerTool.cancel();
+								workers = next;
+								syncToolActivation();
+								ctx.ui.notify('Worker settings updated for this session only.', 'info');
 							}
-							if (!next.enabled || (workers.patches && !next.patches)) workerTool.cancel();
-							workers = next;
-							syncToolActivation();
-							ctx.ui.notify('Worker settings updated for this session only.', 'info');
 						} catch (error) {
-							const previous = workerItems(ctx, workers, numericSettingSubmenu, pi.events).find(item => item.id === id);
-							if (previous) items.find(item => item.id === id)!.currentValue = previous.currentValue;
+							refreshWorkerRows();
 							ctx.ui.notify(`Could not change worker settings: ${error}`, 'error');
 						}
 						return;
@@ -5738,6 +5772,7 @@ export default function (pi: ExtensionAPI) {
 						for (const item of items) {
 							if (item.id !== 'scope' && !isWorkerSetting(item.id)) item.currentValue = displayValue(item.id, sourceConfig());
 						}
+						refreshWorkerRows();
 						return;
 					}
 					const applyToSession = (next: RalphConfig, wasAutoEnabled: boolean) => {
@@ -5805,6 +5840,7 @@ export default function (pi: ExtensionAPI) {
 			build(theme, () => done(undefined), () => tui.requestRender(), () => tui.terminal?.rows ?? 40),
 			{ overlay: true, overlayOptions: { anchor: 'center', width: CONFIG_PANEL_WIDTH, maxHeight: CONFIG_PANEL_HEIGHT } }
 		);
+		await configWrite;
 	};
 
 	/**
