@@ -720,6 +720,48 @@ describe('delegation lifecycle', () => {
 		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 2 } });
 	});
 
+	test('a user follow-up is a separate charged history-only worker with no tool access or parent output', async () => {
+		const { fake, ui, call, reply, state } = await workerLoop(true);
+		await call({ action: 'next' });
+		reply();
+		await call(params, 'ralph_delegate');
+		const requests: unknown[] = [];
+		Object.assign(ui.ctx.modelRegistry, { streamSimple: (_: unknown, ctx: unknown) => {
+			requests.push(ctx);
+			return { async *[Symbol.asyncIterator]() {}, result: async () => ({
+				role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'test', name: 'read', arguments: { path: 'app.ts' } }]
+			}) };
+		} });
+		let view!: { handleInput(key: string): void; render(width: number): string[]; dispose(): void };
+		ui.customControl.factoryHook = component => { view = component as typeof view; };
+		await fake.commands.get('ralph')!.handler('workers', ui.ctx);
+		const render = () => view.render(120).join('\n');
+		try {
+			render();
+			view.handleInput('\r');
+			expect(render()).toContain('f follow up');
+			for (const key of ['f', 'Discard me', '\x1b']) view.handleInput(key);
+			expect(requests).toHaveLength(0);
+			Object.assign(ui.ctx.model, { id: 'another-model' });
+			for (const key of ['f', 'Wrong provider', '\r']) view.handleInput(key);
+			expect(render()).toContain('original worker model');
+			expect(requests).toHaveLength(0);
+			Object.assign(ui.ctx.model, { id: 'm' });
+			for (const key of ['f', 'PRIVATE_QUESTION', '\r']) view.handleInput(key);
+			await flush();
+			expect(requests).toHaveLength(1);
+			expect(JSON.stringify(requests)).toContain('stale answer');
+			expect(JSON.stringify(requests)).toContain('PRIVATE_QUESTION');
+			expect(JSON.stringify(requests)).not.toContain('toolsAdded');
+			expect(render()).toContain('Worker tool or file access denied');
+			expect(state()).toMatchObject({ workerLaunches: { 'task:1': 2 } });
+			expect(JSON.stringify([fake.entries, fake.userMessages])).not.toContain('PRIVATE_QUESTION');
+			for (const key of ['\x1b[C', 'f', 'Too many', '\r']) view.handleInput(key);
+			expect(render()).toContain('Delegation limit reached');
+			expect(requests).toHaveLength(1);
+		} finally { view.dispose(); }
+	});
+
 	test('workers dashboard cancels only the confirmed selection and retains the other report', async () => {
 		const { fake, ui, call, reply } = await workerLoop(true);
 		await call({ action: 'next' });

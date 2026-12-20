@@ -306,8 +306,40 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 		});
 		registered = true;
 	}
+	// Human-only fork. Supply text as evidence, never replay a tool call or
+	// restore a provider, capability, task or candidate from the saved file.
+	function followUp(ctx: ExtensionContext, id: number, question: string) {
+		parent.beforeLaunch?.(ctx);
+		const settings = parent.settings();
+		if (!settings.enabled || !canDelegate(parent.state())) throw Error('Enable delegation in an active Ralph loop first');
+		if (!question.trim() || question.length > 2000) throw Error('Provide a question of 1–2000 characters');
+		const { row, model, transcript } = monitor.followUpSource(id);
+		if (row.role === 'implement' && !settings.patches) throw Error('Patch permission required for this session');
+		const before = snapshot(parent.state(), row.role);
+		const selection = resolveWorkerModel(ctx, settings, row.role, pi.events);
+		if (model?.provider !== selection.model.provider || model.modelId !== selection.model.id) {
+			throw Error('Select the original worker model first');
+		}
+		const assignment = { role: row.role, question, files: [], constraints: `History only · worker #${id}` };
+		const slot = pool.reserve(settings, before.key, before.counts, parent.charge);
+		const tracking = monitor.start(before.label, assignment, selection, slot, ctx.cwd);
+		parent.activityChanged?.();
+		void (async () => {
+			let result: WorkerResult | undefined;
+			try {
+				result = await runWorker(ctx.modelRegistry, selection, assignment, async () => { throw Error('No tools'); },
+					slot, tracking.progress, undefined, tracking, transcript);
+			} catch { /* No partial answer on failure. */ }
+			finally {
+				slot.release();
+				tracking.finish(result);
+				parent.activityChanged?.();
+			}
+		})();
+		return tracking.id;
+	}
 	return {
-		register, monitor,
+		register, monitor, followUp,
 		active: () => pool.active,
 		cancel: () => { generation++; applying?.abort.abort(); pool.cancel(); candidates.clear(); },
 		ownsCall: (id?: string) => id !== undefined && (reading.has(id) || applying?.id === id)

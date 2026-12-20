@@ -44,6 +44,7 @@ import { renderPrompt } from './prompt-template.ts';
 import { createDraftPreview, createGoalReview, type ReviewChoice } from './goal-review.ts';
 import { contextMeter, createRalphHome, type RalphDashboard, type RalphHome } from './ralph-home.ts';
 import { CONFIG_PANEL_HEIGHT, CONFIG_PANEL_WIDTH, createRalphSettings } from './ralph-settings.ts';
+import { WorkerArchive } from './worker-archive.ts';
 import { workerView } from './worker-view.ts';
 import { WorkerPane } from './worker-zellij.ts';
 import { WorkerTranscriptPanes } from './worker-transcripts.ts';
@@ -4392,7 +4393,9 @@ export default function (pi: ExtensionAPI) {
 		workerPane.close();
 		transcriptPanes.close();
 		workerTool.cancel();
-		workerTool.monitor.clear();
+		const parentFile = ctx.sessionManager.getSessionFile();
+		workerTool.monitor.clear(parentFile ? new WorkerArchive(join(getAgentDir(), AUTO_TODO_DIR, 'workers'),
+			parentFile, ctx.sessionManager.getSessionId(), message => ctx.ui.notify(message, 'warning')) : undefined);
 		state = undefined;
 		confirmedGoal = undefined;
 		displayGoalDraft(ctx);
@@ -6123,10 +6126,12 @@ export default function (pi: ExtensionAPI) {
 
 	const showWorkers = async (ctx: ExtensionContext, quick = false) => {
 		const monitor = workerTool.monitor;
+		monitor.loadRecent();
 		const rows = monitor.rows();
 		const openId = quick ? (rows.find(row => row.status === 'running') ?? rows[0])?.id : undefined;
 		await ctx.ui.custom<void>((tui, theme, _kb, done) => workerView(monitor, () => workers,
-			theme, () => tui.terminal?.rows ?? 40, () => tui.requestRender(), done, openId),
+			theme, () => tui.terminal?.rows ?? 40, () => tui.requestRender(), done, openId,
+			(id, question) => workerTool.followUp(ctx, id, question)),
 			{ overlay: true, overlayOptions: { width: '100%', maxHeight: '100%' } });
 	};
 	pi.registerShortcut('alt+w', {

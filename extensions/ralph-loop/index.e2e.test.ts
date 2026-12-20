@@ -273,7 +273,8 @@ async function createRalphSession(
 	onPi?: (pi: { events: { emit: (channel: string, data: unknown) => void } }) => void,
 	flags?: { goal?: string; context?: string; cycle?: string },
 	codemode?: 'on' | 'only',
-	parentModel = 'mock'
+	parentModel = 'mock',
+	sessionManager = SessionManager.inMemory(projectDir, { id: 'e2e-session' })
 ) {
 	await writeFile(join(projectDir, '.pi', 'ralph-loop.json'), `${JSON.stringify(config, null, '\t')}\n`);
 
@@ -325,7 +326,7 @@ async function createRalphSession(
 		model,
 		modelRuntime,
 		resourceLoader: loader,
-		sessionManager: SessionManager.inMemory(projectDir, { id: 'e2e-session' }),
+		sessionManager,
 		cwd: projectDir,
 		// Hermetic settings: without this the session would read the developer's
 		// real ~/.pi/agent/settings.json (e.g. compaction.keepRecentTokens).
@@ -395,7 +396,7 @@ async function waitForRequestContaining(text: string, timeoutMs = 30000): Promis
 // substitute for the user's keystrokes, including for SDK sessions.
 type WorkerDialog = { handleInput(key: string): void; render(width: number): string[] };
 async function workerSession(
-	options: { onWorkers?: (view: WorkerDialog) => void; parallel?: boolean; patches?: boolean; maxAgents?: number; dialogs?: string[]; inspectOnly?: boolean; grantScope?: 'directory' | 'global' | 'session'; explicitModel?: 'inherit' | 'xhigh'; parentModel?: string; codemode?: 'on' | 'only' } = {},
+	options: { sessionManager?: SessionManager; onWorkers?: (view: WorkerDialog) => void; parallel?: boolean; patches?: boolean; maxAgents?: number; dialogs?: string[]; inspectOnly?: boolean; grantScope?: 'directory' | 'global' | 'session'; explicitModel?: 'inherit' | 'xhigh'; parentModel?: string; codemode?: 'on' | 'only' } = {},
 	config: Record<string, unknown> = {},
 	onPi?: Parameters<typeof createRalphSession>[3]
 ) {
@@ -463,7 +464,7 @@ async function workerSession(
 				view.handleInput('\x1b');
 			}
 		}
-	}, onPi, undefined, options.codemode, options.parentModel);
+	}, onPi, undefined, options.codemode, options.parentModel, options.sessionManager);
 	await sess.prompt('/ralph config');
 	expect(sess.getActiveToolNames()).toContain('ralph_delegate');
 	return sess;
@@ -1117,7 +1118,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect(parent).not.toContain('INSIDE_MARKER');
 		await sess.prompt('/ralph stop');
 	});
-	test('a Pi worker session accepts user steering mid-read without sending the conversation to the parent', async () => {
+	for (const persist of [false, true]) test(`a Pi worker session accepts isolated steering and follows parent persistence: ${persist}`, async () => {
 		await writeFile(join(projectDir, 'app.ts'), 'FILE_ONLY');
 		endpoint = startMockEndpoint([
 			toolCallResponder('ralph_todo', { action: 'next' }),
@@ -1129,7 +1130,8 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		const read = Promise.withResolvers<void>();
 		let waiting = false;
 		const screens: string[] = [];
-		const sess = await workerSession({ onWorkers: view => {
+		const manager = persist ? SessionManager.create(projectDir, join(agentDir, 'parents'), { id: 'e2e-session' }) : undefined;
+		const sess = await workerSession({ sessionManager: manager, onWorkers: view => {
 			const render = () => screens.push(stripVTControlCharacters(view.render(110).join('\n')));
 			render();
 			view.handleInput('\r');
@@ -1169,6 +1171,44 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect(requests[4]).not.toMatch(/WORKER_ONLY|FILE_ONLY/);
 		expect(JSON.stringify(sess.sessionManager.getEntries())).not.toMatch(/WORKER_ONLY|FILE_ONLY/);
 		await sess.prompt('/ralph stop');
+		const root = join(agentDir, 'ralph', 'workers');
+		if (!manager) {
+			expect(await readdir(join(agentDir, 'ralph'))).not.toContain('workers');
+			return;
+		}
+		const parent = manager.getSessionFile()!;
+		const [dir] = await readdir(root);
+		const [file] = await readdir(join(root, dir!));
+		const saved = SessionManager.open(join(root, dir!, file!));
+		expect(saved.getHeader()?.parentSession).toBe(parent);
+		expect(saved.buildSessionContext().messages.map(m => m.role)).toEqual(['system', 'user', 'assistant', 'toolResult', 'user', 'assistant']);
+		expect(await readFile(parent, 'utf8')).not.toMatch(/WORKER_ONLY|FILE_ONLY/);
+		sess.dispose();
+		const count = endpoint.requests.length;
+		const reopened = await createRalphSession(endpoint.port, {}, { mode: 'tui', uiContext: {
+			notify() {}, setStatus() {}, setWidget() {}, setHeader() {},
+			custom: (factory: (...args: unknown[]) => WorkerDialog) => {
+				const view = factory({ terminal: { rows: 35 }, requestRender() {} },
+					{ fg: (_: string, s: string) => s, bold: (s: string) => s }, undefined, () => {});
+				view.render(120);
+				view.handleInput('\r');
+				view.handleInput('t');
+				screens.push(view.render(120).join('\n'));
+				for (const key of ['f', 'Do not send', '\r']) view.handleInput(key);
+				screens.push(view.render(120).join('\n'));
+				view.handleInput('q');
+			}
+		} }, undefined, undefined, undefined, 'mock', SessionManager.open(parent));
+		expect(reopened.getActiveToolNames()).not.toContain('ralph_delegate');
+		await reopened.prompt('/ralph workers');
+		expect(screens).toHaveLength(8);
+		expect(screens[7]).toContain('Enable delegation');
+		expect(screens[6]!.replace(/[│\s]/g, '')).toContain(file!);
+		expect(screens[6]).toContain('#1 investigate · reported');
+		expect(screens[6]).toContain('You › WORKER_ONLY');
+		expect(screens[6]).toContain('FILE_ONLY');
+		expect(screens[6]).not.toMatch(/s steer|c cancel/);
+		expect(endpoint.requests).toHaveLength(count);
 	});
 	test('nested read fence: sequential reads stay pinned after the first read settles', async () => {
 		await writeFile(join(projectDir, 'app.ts'), 'INSIDE_MARKER');

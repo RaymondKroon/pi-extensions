@@ -14,12 +14,13 @@ const duration = (row: WorkerRow) => `${(row.elapsedMs / 1000).toFixed(1)}s`;
 const rank = (row: WorkerRow) => row.status === 'running' ? 0 : row.status === 'waiting' ? 1 : 2;
 
 export function workerView(monitor: WorkerMonitor, settings: () => DelegationSettings, theme: RalphViewTheme,
-	height: () => number, redraw: () => void, close: () => void, openId?: number) {
+	height: () => number, redraw: () => void, close: () => void, openId?: number,
+	followUp?: (id: number, question: string) => number) {
 	let selected = openId;
 	let confirming: number | undefined;
 	let details = openId !== undefined;
 	let showTools = false;
-	let draft: { id: number; input: Input } | undefined;
+	let draft: { id: number; input: Input; followUp: boolean } | undefined;
 	let notice = '';
 	// An unset offset follows the newest event. Scrolling up pauses following.
 	let offset: number | undefined, top = 0, bottom = 0, page = 1;
@@ -49,16 +50,19 @@ export function workerView(monitor: WorkerMonitor, settings: () => DelegationSet
 			const keys = !row ? ['Esc close'] : details
 				? [showTools ? 't hide data' : 't tool data', '↑↓ scroll', offset === undefined ? 'End follow' : 'End resume follow', ...(rows.length > 1 ? ['←→ switch'] : []), 'Esc back', 'q close']
 				: ['Enter session', '↑↓ select', 'Esc close'];
+			if (!details && monitor.older) keys.push(`o older (${monitor.older})`);
 			if (row && monitor.canCancel(row.id)) keys.unshift('c cancel');
 			if (row && monitor.canSteer(row.id)) keys.unshift('s steer');
+			if (details && followUp && row?.status === 'reported') keys.unshift('f follow up');
 			const footer: string[] = [];
 			if (draft) {
-				footer.push(accent(`Steer #${draft.id} · Enter send · Esc discard`),
-					dim('May add a model turn'), ...draft.input.render(Math.max(4, w)));
+				footer.push(accent(`${draft.followUp ? 'Ask' : 'Steer'} #${draft.id} · Enter send · Esc discard`),
+					...wrap(draft.followUp ? 'Sends this transcript to the worker model. No tools. Counts as a new launch and may cost money.' : 'May add a model turn').map(dim),
+					...draft.input.render(Math.max(4, w)));
 				if (draft.input.getValue().length > 2000) footer.push(accent('Too long · 2000 characters max'));
 			} else if (confirming !== undefined) footer.push(accent(`Cancel worker #${confirming}? y / n`));
 			else {
-				if (notice) footer.push(accent(notice));
+				if (notice) footer.push(...wrap(notice).map(accent));
 				else if (row && monitor.pending(row.id)) footer.push(accent('Steer queued for next turn'));
 				let line = '';
 				for (const key of keys) {
@@ -95,6 +99,10 @@ export function workerView(monitor: WorkerMonitor, settings: () => DelegationSet
 				const messages = details ? monitor.inspect(row.id, showTools) : [];
 				const heading = details ? `Pi session · ${row.sessionId.slice(-8)}${showTools ? ' · tool data' : ''}` : 'Activity';
 				body.push(accent(heading));
+				if (details && showTools) {
+					const file = monitor.file(row);
+					body.push(...wrap(file ? 'Saved · ' + workerTerminalText(file) : 'In memory only').map(dim));
+				}
 				if (!messages.length && row.omitted) body.push(dim(`${row.omitted} earlier events omitted`));
 				for (const event of messages.length ? messages : row.history) body.push(...wrap(event));
 				if (row.report) body.push('', accent(row.issue ? 'Outcome' : 'Report'), ...wrap(row.report));
@@ -125,7 +133,10 @@ export function workerView(monitor: WorkerMonitor, settings: () => DelegationSet
 				else if (matchesKey(data, Key.enter)) {
 					const text = draft.input.getValue();
 					if (text.trim() && text.length <= 2000) {
-						if (!monitor.steer(draft.id, text)) notice = `Not sent · #${draft.id} unavailable`;
+						if (draft.followUp && followUp) {
+							try { selected = followUp(draft.id, text); showTools = false; }
+							catch (error) { notice = 'Not sent · ' + workerTerminalText(error instanceof Error ? error.message : 'Unavailable'); }
+						} else if (!monitor.steer(draft.id, text)) notice = `Not sent · #${draft.id} unavailable`;
 						draft = undefined;
 						offset = undefined;
 					}
@@ -142,8 +153,9 @@ export function workerView(monitor: WorkerMonitor, settings: () => DelegationSet
 				if (!details || !matchesKey(data, Key.escape)) { dispose(); close(); return; }
 				details = showTools = false;
 				offset = undefined;
-			} else if (data === 's' && selected !== undefined && monitor.canSteer(selected)) {
-				draft = { id: selected, input: new Input() };
+			} else if (selected !== undefined && ((data === 's' && monitor.canSteer(selected)) ||
+				(data === 'f' && details && followUp && rows[index]?.status === 'reported'))) {
+				draft = { id: selected, input: new Input(), followUp: data === 'f' };
 				draft.input.focused = true;
 			} else if (data === 'c' && selected !== undefined && monitor.canCancel(selected)) confirming = selected;
 			else if (details) {
@@ -161,6 +173,9 @@ export function workerView(monitor: WorkerMonitor, settings: () => DelegationSet
 					const move = matchesKey(data, Key.pageUp) ? -page : matchesKey(data, Key.pageDown) ? page : delta;
 					if (move) offset = top + move >= bottom ? undefined : Math.max(0, top + move);
 				}
+			} else if (data === 'o' && monitor.older) {
+				monitor.loadOlder();
+				selected = ordered()[rows.length]?.id ?? selected;
 			} else if (delta) selected = rows[index + delta]?.id ?? rows[index]?.id;
 			else if (rows.length && matchesKey(data, Key.enter)) { details = true; offset = undefined; }
 			redraw();

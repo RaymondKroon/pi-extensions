@@ -1,3 +1,4 @@
+import type { WorkerArchive } from './worker-archive.ts';
 import { WorkerSession } from './worker-session.ts';
 import type { Slot } from './delegation.ts';
 import type { Assignment, Selection, WorkerResult, WorkerUsage } from './worker-runner.ts';
@@ -60,16 +61,39 @@ const HISTORY = 96;
 type ActiveWorker = { slot: Slot; cancellable: boolean; attach(): void; transcript?: WorkerTranscript };
 export class WorkerMonitor {
 	private sequence = 0;
+	private archive?: WorkerArchive;
+	private pageSize = 32;
+	private saved = new Set<number>();
 	private sessions = new Map<number, WorkerSession>();
 	private entries: WorkerRow[] = [];
 	private active = new Map<number, ActiveWorker>();
 
 	constructor(private readonly openTranscript?: (id: number, role: Assignment['role']) => WorkerTranscript | undefined) {}
 
-	clear() {
+	clear(archive?: WorkerArchive) {
+		this.archive = archive;
+		this.pageSize = 32;
+		this.sequence = archive?.latest ?? 0;
 		this.entries = [];
 		this.sessions.clear();
+		this.saved.clear();
 		this.active.clear();
+	}
+
+	get older() { return this.archive?.remaining ?? 0; }
+
+	loadRecent() {
+		if (this.older && this.entries.length < 32) this.loadOlder();
+	}
+
+	loadOlder() {
+		for (const { manager, row } of this.archive?.read(32) ?? []) {
+			if (this.sessions.has(row.id)) continue;
+			this.saved.add(row.id);
+			this.sessions.set(row.id, new WorkerSession(manager));
+			this.entries.push(row);
+		}
+		this.pageSize = Math.max(this.pageSize, this.entries.length);
 	}
 
 	attachTranscripts() {
@@ -81,14 +105,16 @@ export class WorkerMonitor {
 	}
 
 	start(task: string, assignment: Assignment, selection: Selection, slot: Slot, cwd?: string) {
-		const session = new WorkerSession(selection, cwd);
+		const session = new WorkerSession(selection, cwd, this.archive?.parent);
 		const row: WorkerRow = {
 			id: ++this.sequence, sessionId: session.manager.getSessionId(), task, role: assignment.role, question: plain(assignment.question),
 			model: plain(`${selection.name} (${selection.thinking})`), status: 'running',
 			activity: 'Preparing', elapsedMs: 0, usage: 'No requests yet',
-			scope: plain(`Files: ${assignment.files.join(', ')}` + (assignment.writes ? ` · Writes: ${assignment.writes.join(', ')}` : '')),
+			scope: !assignment.files.length ? plain(assignment.constraints) : plain(`Files: ${assignment.files.join(', ')}` + (assignment.writes ? ` · Writes: ${assignment.writes.join(', ')}` : '')),
 			history: [], omitted: 0
 		};
+		session.recording = this.archive?.start(session.manager, row);
+		if (session.recording) this.saved.add(row.id);
 		this.sessions.set(row.id, session);
 		this.entries.unshift(row);
 		// Git setup may share the first worker's checkout deadline. Only allow
@@ -142,13 +168,15 @@ export class WorkerMonitor {
 				} else if (lastTool) row.activity += ` · last: ${lastTool}`;
 			},
 			settle: () => {
+				if (this.sessions.get(row.id) !== session) return;
 				this.active.delete(row.id);
 				row.elapsedMs = slot.elapsedMs();
 				row.status = 'waiting';
 				row.activity = 'Awaiting batch validation';
 			},
 			finish: (result?: WorkerResult) => {
-				this.active.delete(row.id);
+				const current = this.sessions.get(row.id) === session;
+				if (current) this.active.delete(row.id);
 				row.status = result?.status ?? 'failed';
 				row.activity = '';
 				if (result) {
@@ -157,10 +185,14 @@ export class WorkerMonitor {
 					row.issue = workerIssue(result);
 					row.report = displayReport(result.report);
 				}
+				session.recording?.finish();
+				if (!current) return;
+				if (!session.recording?.saved) this.saved.delete(row.id);
 				active.transcript?.(`Finished · ${row.status} · ${row.usage}`, row.report);
 				let finished = 0;
 				this.entries = this.entries.filter(r => {
-					if (r.status === 'running' || r.status === 'waiting' || ++finished <= 32) return true;
+					if (r.status === 'running' || r.status === 'waiting' || ++finished <= this.pageSize) return true;
+					if (this.saved.delete(r.id)) this.archive?.defer(r);
 					this.sessions.delete(r.id);
 					return false;
 				});
@@ -168,8 +200,19 @@ export class WorkerMonitor {
 		};
 	}
 
+	followUpSource(id: number) {
+		const row = this.entries.find(r => r.id === id);
+		const session = this.sessions.get(id);
+		if (!row || !session || row.status !== 'reported') throw Error('Select a reported worker');
+		const model = session.manager.getBranch().find(e => e.type === 'model_change');
+		return { row, model, transcript: session.inspect(true).join('\n') };
+	}
+
+	file(row: WorkerRow) { return this.saved.has(row.id) ? this.archive?.path(row) : undefined; }
+
 	inspect(id: number, tools: boolean) {
-		return this.sessions.get(id)?.inspect(tools) ?? [];
+		try { return this.sessions.get(id)?.inspect(tools) ?? []; }
+		catch { return ['Cannot display this worker session.']; }
 	}
 
 	canSteer(id: number) {

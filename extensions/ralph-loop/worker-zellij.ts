@@ -21,6 +21,7 @@ export class WorkerPane {
 
 	async open(monitor: WorkerMonitor, settings: () => DelegationSettings, launch = openPane) {
 		if (this.cleanup) throw Error('A Ralph workers pane is already open.');
+		monitor.loadRecent();
 		const dir = mkdtempSync(join(tmpdir(), 'ralph-view-'));
 		const path = join(dir, 'view.sock');
 		const server = createServer();

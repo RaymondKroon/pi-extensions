@@ -1,5 +1,6 @@
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import type { Message, UserMessage } from '@earendil-works/pi-ai';
+import type { WorkerArchive } from './worker-archive.ts';
 import type { Selection } from './worker-runner.ts';
 import { workerTerminalText } from './worker-transcripts.ts';
 
@@ -12,9 +13,14 @@ export class WorkerSession {
 	private sending?: UserMessage;
 	private partial = '';
 	private missed = false;
+	recording?: ReturnType<WorkerArchive['start']>;
 
-	constructor(selection: Selection, cwd?: string) {
-		this.manager = SessionManager.inMemory(cwd);
+	constructor(selection: Selection | SessionManager, cwd?: string, parentSession?: string) {
+		if (selection instanceof SessionManager) {
+			this.manager = selection;
+			return;
+		}
+		this.manager = SessionManager.inMemory(cwd, { parentSession });
 		this.manager.appendModelChange(selection.model.provider, selection.model.id);
 		this.manager.appendThinkingLevelChange(selection.thinking);
 	}
@@ -56,6 +62,7 @@ export class WorkerSession {
 	stream(delta: string) { this.partial += delta; }
 	append(message: Message) {
 		this.manager.appendMessage(message);
+		this.recording?.append();
 		this.partial = '';
 	}
 
@@ -63,9 +70,10 @@ export class WorkerSession {
 	// than serializing Pi messages (thinking, signatures, provider errors…).
 	inspect(showTools: boolean) {
 		const lines: string[] = [];
-		const leaf = this.manager.getLeafId();
+		const branch = this.manager.getBranch();
+		const lastMessage = branch.findLast(e => e.type === 'message');
 		let assignment = true;
-		for (const entry of this.manager.getBranch()) {
+		for (const entry of branch) {
 			if (entry.type !== 'message') continue;
 			const m = entry.message;
 			if (m.role === 'user') {
@@ -77,7 +85,7 @@ export class WorkerSession {
 				assignment = false;
 			} else if (m.role === 'assistant' && m.stopReason !== 'error' && m.stopReason !== 'aborted') {
 				// Don't duplicate the final JSON beside the validated outcome.
-				if (!showTools && entry.id === leaf && m.stopReason === 'stop') continue;
+				if (!showTools && entry === lastMessage && m.stopReason === 'stop') continue;
 				for (const part of m.content) {
 					if (part.type === 'text' && part.text) lines.push(`Worker › ${part.text}`);
 					if (part.type === 'toolCall') {
