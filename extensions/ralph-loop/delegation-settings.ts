@@ -1,6 +1,7 @@
 import { clampThinkingLevel, getSupportedThinkingLevels, type ModelThinkingLevel, type OpenAICompletionsCompat } from '@earendil-works/pi-ai';
 import { getSelectListTheme, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { SelectList, type SettingItem } from '@earendil-works/pi-tui';
+import { UNSET } from './config-scopes.ts';
 
 export const roles = ['investigate', 'review', 'implement'] as const;
 export type Role = typeof roles[number];
@@ -109,13 +110,27 @@ export function isWorkerSetting(id: string) { return id.startsWith(prefix); }
 export function isWorkerModelSetting(id: string) {
 	return roles.some(role => id === `${prefix}${role}.model` || id === `${prefix}${role}.thinking`);
 }
-export function changeWorkerSetting(ctx: ExtensionContext, settings: DelegationSettings, items: SettingItem[], id: string, value: string, events: ModelEvents) {
+export function workerValues(settings: DelegationSettings) {
+	return Object.fromEntries([
+		...keys(flags).map(key => [prefix + key, settings[key] ? 'enabled' : 'disabled']),
+		...keys(limits).map(key => [prefix + key, String(settings[key])]),
+		...roles.flatMap(role => ['model', 'thinking'].map(field => [`${prefix}${role}.${field}`, settings.models[role][field as keyof Choice]]))
+	]) as Record<string, string>;
+}
+
+export function applyWorkerValue(settings: DelegationSettings, id: string, value: string) {
 	const [key, field] = id.slice(prefix.length).split('.');
-	if (Object.hasOwn(flags, key!)) return workerSettings({ ...settings, [key!]: value === 'enabled' });
+	if (Object.hasOwn(flags, key!) && (value === 'enabled' || value === 'disabled')) return workerSettings({ ...settings, [key!]: value === 'enabled' });
 	if (Object.hasOwn(limits, key!)) return workerSettings({ ...settings, [key!]: Number(value) });
 	const role = roles.find(r => r === key);
-	if (!role || (field !== 'model' && field !== 'thinking')) throw Error('Unknown worker setting');
-	const next = workerSettings({ ...settings, models: { ...settings.models, [role]: { ...settings.models[role], [field]: value } } });
+	if (!role || (field !== 'model' && field !== 'thinking')) throw Error('Unknown worker setting or value');
+	return workerSettings({ ...settings, models: { ...settings.models, [role]: { ...settings.models[role], [field]: value } } });
+}
+
+export function changeWorkerSetting(ctx: ExtensionContext, settings: DelegationSettings, items: SettingItem[], id: string, value: string, events: ModelEvents) {
+	const next = applyWorkerValue(settings, id, value);
+	if (!isWorkerModelSetting(id)) return next;
+	const [role, field] = id.slice(prefix.length).split('.') as [Role, keyof Choice];
 	const choice = next.models[role];
 	const values = thinkingChoices(ctx, choice.model, events);
 	if (field === 'thinking' && !values.includes(value)) throw Error('Unsupported thinking level for this model');
@@ -152,8 +167,8 @@ export function workerItems(ctx: ExtensionContext, settings: DelegationSettings,
 			{ id: `${prefix}${role}.model`, label: `${role.charAt(0).toUpperCase()}${role.slice(1)} model`,
 				get description() { return this.currentValue === 'inherit' ? 'Use the current Pi model, or select a specific model for this role.' : `Current model: ${this.currentValue}`; },
 				currentValue: settings.models[role].model, submenu: (current, done) => {
-					const values = ['inherit', ...available(ctx).map(modelKey)];
-					const list = new SelectList(values.map(value => ({ value, label: value })), 8, getSelectListTheme());
+					const values = ['inherit', ...available(ctx).map(modelKey), UNSET];
+					const list = new SelectList(values.map(value => ({ value, label: value === UNSET ? 'Unset (use next scope)' : value })), 8, getSelectListTheme());
 					list.setSelectedIndex(Math.max(0, values.indexOf(current)));
 					list.onSelect = item => done(item.value);
 					list.onCancel = () => done();

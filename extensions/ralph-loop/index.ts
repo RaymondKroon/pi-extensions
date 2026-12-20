@@ -50,7 +50,8 @@ import { WorkerTranscriptPanes } from './worker-transcripts.ts';
 import { createWorkerTool, DELEGATE } from './worker-tool.ts';
 import { canDelegate } from './worker-assignment.ts';
 import type { LaunchCounts } from './delegation.ts';
-import { changeWorkerSetting, isWorkerModelSetting, isWorkerSetting, workerItems, workerSettings, type WorkerModels } from './delegation-settings.ts';
+import { applyWorkerValue, changeWorkerSetting, isWorkerModelSetting, isWorkerSetting, workerItems, workerSettings, workerValues, type WorkerModels } from './delegation-settings.ts';
+import { changeOverride, configScopes, layer, overrideValue, resolveSetting, scopeNames, storedOverrides, UNSET, type ConfigScope, type SettingOverrides } from './config-scopes.ts';
 import type { RalphViewTheme } from './view-kit.ts';
 import { RALPH_COMMANDS, RALPH_COMMAND_SUMMARY } from './ralph-commands.ts';
 
@@ -748,6 +749,71 @@ function contextThresholdLabel(threshold: number): string {
 	return `${Number((threshold * 100).toFixed(10))}%`;
 }
 
+const thresholdPrefix = 'contextThreshold:';
+const configToggle = (enabled: boolean) => enabled ? 'enabled' : 'disabled';
+function loopValues(cfg: RalphConfig): Record<string, string> {
+	return {
+		autoMode: cfg.autoMode,
+		dndMode: configToggle(cfg.dndMode),
+		commitPolicy: cfg.commitPolicy,
+		maxIterations: String(cfg.maxIterations),
+		maxStalledIterations: String(cfg.maxStalledIterations),
+		checkpointCapChars: String(cfg.checkpointCapChars),
+		compactionMode: configToggle(cfg.compactionMode),
+		finishUpWorkToolLimit: String(cfg.finishUpWorkToolLimit),
+		cycleOnTasks: cfg.cycleOn.tasks,
+		cycleOnGoal: cfg.cycleOn.goal,
+		cycleOnAuto: cfg.cycleOn.auto,
+		rolloverEnabled: configToggle(cfg.rollover.enabled),
+		rolloverMaxMB: String(cfg.rollover.maxMB),
+		rolloverMaxMessages: String(cfg.rollover.maxMessages),
+		...Object.fromEntries(Object.entries(cfg.contextThresholds).map(([key, threshold]) => [thresholdPrefix + key, contextThresholdLabel(threshold)]))
+	};
+}
+
+function legacyLoopValues(raw: unknown) {
+	const config = normalizeConfig(raw);
+	if (!config || !isPlainObject(raw)) return {};
+	const values = loopValues(config);
+	return Object.fromEntries(Object.entries(values).filter(([key]) => {
+		if (key.startsWith(thresholdPrefix)) return true;
+		if (key.startsWith('cycleOn')) return raw.cycleOn !== undefined || raw.rotateOn !== undefined;
+		if (key.startsWith('rollover')) {
+			const field = key === 'rolloverEnabled' ? 'enabled' : key === 'rolloverMaxMB' ? 'maxMB' : 'maxMessages';
+			return isPlainObject(raw.rollover) && Object.hasOwn(raw.rollover, field);
+		}
+		return raw[key] !== undefined || (key === 'dndMode' && raw.autoApproveDecisions !== undefined);
+	}));
+}
+
+function applyLoopValue(cfg: RalphConfig, key: string, value: string): RalphConfig | undefined {
+	if (key.startsWith(thresholdPrefix) && value.endsWith('%')) {
+		const threshold = Number(value.slice(0, -1)) / 100;
+		if (isContextThreshold(threshold)) return { ...cfg, contextThresholds: { ...cfg.contextThresholds, [key.slice(thresholdPrefix.length)]: threshold } };
+	}
+	const n = Number(value);
+	const toggle = value === 'enabled' ? true : value === 'disabled' ? false : undefined;
+	switch (key) {
+		case 'autoMode': if (isAutoMode(value)) return { ...cfg, autoMode: value }; break;
+		case 'dndMode': if (toggle !== undefined) return { ...cfg, dndMode: toggle }; break;
+		case 'commitPolicy': if (isCommitPolicy(value)) return { ...cfg, commitPolicy: value }; break;
+		case 'maxIterations': if (isMaxIterations(n)) return { ...cfg, maxIterations: n }; break;
+		case 'maxStalledIterations': if (value && isCheckpointCapChars(n)) return { ...cfg, maxStalledIterations: n }; break;
+		case 'checkpointCapChars': if (value && isCheckpointCapChars(n)) return { ...cfg, checkpointCapChars: n }; break;
+		case 'compactionMode': if (toggle !== undefined) return { ...cfg, compactionMode: toggle }; break;
+		case 'finishUpWorkToolLimit': if (value && isFinishUpWorkToolLimit(n)) return { ...cfg, finishUpWorkToolLimit: n }; break;
+		case 'cycleOnTasks': case 'cycleOnGoal': case 'cycleOnAuto':
+			if (value === 'task' || value === 'budget') {
+				const mode = key === 'cycleOnTasks' ? 'tasks' : key === 'cycleOnGoal' ? 'goal' : 'auto';
+				return { ...cfg, cycleOn: { ...cfg.cycleOn, [mode]: value } };
+			}
+			break;
+		case 'rolloverEnabled': if (toggle !== undefined) return { ...cfg, rollover: { ...cfg.rollover, enabled: toggle } }; break;
+		case 'rolloverMaxMB': if (Number.isInteger(n) && n >= 1) return { ...cfg, rollover: { ...cfg.rollover, maxMB: n } }; break;
+		case 'rolloverMaxMessages': if (Number.isInteger(n) && n >= 10) return { ...cfg, rollover: { ...cfg.rollover, maxMessages: n } }; break;
+	}
+}
+
 function numericSettingSubmenu(
 	label: string,
 	currentValue: string,
@@ -761,7 +827,7 @@ function numericSettingSubmenu(
 	// cursor visible while it is open.
 	input.focused = true;
 	input.onSubmit = (value) => {
-		const normalized = validate(value);
+		const normalized = value.trim() ? validate(value) : UNSET;
 		if (normalized === undefined) return;
 		done(normalized);
 	};
@@ -771,7 +837,7 @@ function numericSettingSubmenu(
 		render: (width: number) => [
 			...new Text(label, 0, 0).render(width),
 			...input.render(width),
-			...new Text('Enter to save · Esc to cancel', 0, 0).render(width)
+			...new Text('Enter to save · empty to Unset · Esc to cancel', 0, 0).render(width)
 		],
 		invalidate: () => input.invalidate(),
 		handleInput: (data: string) => input.handleInput(data)
@@ -828,8 +894,8 @@ interface ScopedConfigStore {
 }
 
 interface RalphConfigStore extends ScopedConfigStore {
-	// Independent profiles: a local loop setting does not shadow global Models, or vice versa.
-	workerModels?: unknown;
+	workerModels?: unknown; // Model preferences saved before unified scopes.
+	overrides?: unknown; // The only durable source of worker authorization.
 }
 type WorkerModelProfiles = Partial<Record<'directory' | 'defaults', WorkerModels>>;
 
@@ -850,7 +916,7 @@ function parseScopedConfig(value: unknown): ScopedConfigStore | undefined {
 
 function parseConfigStore(value: unknown): RalphConfigStore | undefined {
 	const scoped = parseScopedConfig(value);
-	return scoped && isPlainObject(value) ? { ...scoped, workerModels: value.workerModels } : undefined;
+	return scoped && isPlainObject(value) ? { ...scoped, workerModels: value.workerModels, overrides: value.overrides } : undefined;
 }
 
 function globalConfigPath(): string {
@@ -893,9 +959,9 @@ function setDirectoryConfig(store: ScopedConfigStore, cwd: string, key: string, 
 	store.dirs = { ...store.dirs, [cwd]: { ...store.dirs?.[cwd], [key]: value } };
 }
 
-// Unlike legacy Loop settings, Models profiles are exact to their scope.
+// Unified settings and the previous Models profiles match the branch exactly.
 // A branch called "default" must not share the non-branch directory profile.
-function workerBranchKey(branch: string | undefined): string {
+function settingsBranchKey(branch: string | undefined): string {
 	return branch ? `refs/heads/${branch}` : DEFAULT_BRANCH_KEY;
 }
 
@@ -918,7 +984,7 @@ function workerProfilesFor(ctx: ExtensionContext, store: ScopedConfigStore, bran
 	};
 	return {
 		defaults: readProfile(store.defaults, 'global'),
-		directory: readProfile(store.dirs?.[ctx.cwd]?.[workerBranchKey(branch)], 'local')
+		directory: readProfile(store.dirs?.[ctx.cwd]?.[settingsBranchKey(branch)], 'local')
 	};
 }
 
@@ -2194,23 +2260,76 @@ export default function (pi: ExtensionAPI) {
 		return `Goal draft (not started). ${pausedForDraft() ? 'Auto work is paused. Do not continue the backlog. ' : ''}${guidance}\n\n${goalDraft.body}`;
 	};
 	let config = defaultConfig();
-	let workers = workerSettings();
+	const baseWorkers = workerSettings();
+	let workers = baseWorkers;
+	let configStore: RalphConfigStore = {};
+	let configOverrides: ScopedConfigStore = {};
 	let workerModelStore: ScopedConfigStore = {};
-	const baseWorkerModels = workerSettings().models;
-	const effectiveWorkerModels = (profiles: WorkerModelProfiles) => profiles.directory ?? profiles.defaults ?? baseWorkerModels;
+	let sessionConfig: SettingOverrides = {};
+	let legacyProjectConfig: unknown;
+	let legacyBase = defaultConfig();
+	let configBranch: string | undefined;
 	let dndOverride: boolean | undefined;
-	const effectiveDndMode = () => dndOverride ?? config.dndMode;
+	const effectiveDndMode = () => overrideValue(sessionConfig, 'dndMode') !== undefined ? config.dndMode : dndOverride ?? config.dndMode;
 	let autoOverride: AutoMode | undefined;
-	const autoModeEnabled = () => (autoOverride ?? config.autoMode) === 'on';
+	const autoModeEnabled = () => (overrideValue(sessionConfig, 'autoMode') !== undefined ? config.autoMode : autoOverride ?? config.autoMode) === 'on';
 	const persistAutoOverride = (mode: AutoMode) => {
+		delete sessionConfig.autoMode;
 		autoOverride = mode;
 		pi.appendEntry(AUTO_OVERRIDE_TYPE, mode);
 	};
-	// True while the current directory resolves its settings from the global
-	// store's defaults section (no directory entry, no legacy project file):
-	// editing the global defaults then applies to this session as well.
-	let configFromDefaults = false;
 	let configWrite = Promise.resolve();
+	const legacyValues = (ctx: ExtensionContext, branch: string | undefined) => {
+		const rawDirectory = directoryConfigFor(configStore, ctx.cwd, branch);
+		const directory = normalizeConfig(rawDirectory) ? rawDirectory : legacyProjectConfig;
+		const models = workerProfilesFor(ctx, workerModelStore, branch);
+		const modelValues = (profile?: WorkerModels) => profile
+			? Object.fromEntries(Object.entries(workerValues({ ...baseWorkers, models: profile })).filter(([key]) => isWorkerModelSetting(key))) : {};
+		return {
+			directory: { ...legacyLoopValues(directory), ...modelValues(models.directory) },
+			global: { ...legacyLoopValues(configStore.defaults), ...modelValues(models.defaults) }
+		};
+	};
+	const overrideProfile = (store: ScopedConfigStore, ctx: ExtensionContext, branch: string | undefined, scope: 'directory' | 'global') =>
+		storedOverrides(scope === 'global' ? store.defaults : store.dirs?.[ctx.cwd]?.[settingsBranchKey(branch)]);
+	const profileStack = (ctx: ExtensionContext, branch: string | undefined = configBranch) => {
+		const legacy = legacyValues(ctx, branch);
+		return {
+			builtIn: { ...loopValues(legacyBase), [thresholdPrefix + DEFAULT_MODEL_CONFIG_KEY]: contextThresholdLabel(legacyBase.contextThresholds[DEFAULT_MODEL_CONFIG_KEY] ?? DEFAULT_CONTEXT_THRESHOLD), ...workerValues(baseWorkers) },
+			global: layer(legacy.global, overrideProfile(configOverrides, ctx, branch, 'global')),
+			directory: layer(legacy.directory, overrideProfile(configOverrides, ctx, branch, 'directory')),
+			session: {
+				...(dndOverride === undefined ? {} : { dndMode: configToggle(dndOverride) }),
+				...(autoOverride === undefined ? {} : { autoMode: autoOverride }),
+				...sessionConfig
+			}
+		};
+	};
+	const validValue = (key: string, value: string) => {
+		if (!isWorkerSetting(key)) return !!applyLoopValue(legacyBase, key, value);
+		try { applyWorkerValue(baseWorkers, key, value); return true; }
+		catch { return false; }
+	};
+	const resolvedValue = (profiles: ReturnType<typeof profileStack>, key: string) =>
+		resolveSetting(profiles, key, value => validValue(key, value), key.startsWith(thresholdPrefix) ? thresholdPrefix + DEFAULT_MODEL_CONFIG_KEY : key);
+	const resolvedWorkers = (profiles: ReturnType<typeof profileStack>) => {
+		let next = baseWorkers;
+		for (const key of Object.keys(workerValues(baseWorkers))) {
+			const found = resolvedValue(profiles, key);
+			if (found) next = applyWorkerValue(next, key, found.value);
+		}
+		return next;
+	};
+	const resolvedLoop = (profiles: ReturnType<typeof profileStack>) => {
+		let next = legacyBase;
+		const keys = new Set(Object.values(profiles).flatMap(Object.keys));
+		for (const key of keys) {
+			if (isWorkerSetting(key)) continue;
+			const found = resolvedValue(profiles, key);
+			if (found) next = applyLoopValue(next, key, found.value) ?? next;
+		}
+		return next;
+	};
 	// Cached from the TODO file at each refresh point (start, settle, cycle) so
 	// the status widget can show the current task number without reading the file
 	// on every streamed message update.
@@ -2354,23 +2473,37 @@ export default function (pi: ExtensionAPI) {
 		});
 	};
 
-	const persistConfig = (ctx: ExtensionContext, next: RalphConfig) => {
-		config = next;
-		configFromDefaults = false;
-		pi.appendEntry(CONFIG_TYPE, next);
-		const branchKey = gitBranch(ctx.cwd) ?? DEFAULT_BRANCH_KEY;
-		saveScopedConfig(ctx, 'Ralph configuration', store => setDirectoryConfig(store, ctx.cwd, branchKey, next));
+	const saveOverrides = (ctx: ExtensionContext, branch: string | undefined, scope: ConfigScope,
+		changes: Record<string, string | undefined>, saved?: string) => {
+		if (scope === 'session') {
+			for (const [key, value] of Object.entries(changes)) sessionConfig = changeOverride(sessionConfig, key, value, false);
+			if (saved) ctx.ui.notify(saved, 'info');
+			return;
+		}
+		const legacy = legacyValues(ctx, branch)[scope];
+		const patch = (store: ScopedConfigStore) => {
+			let profile = overrideProfile(store, ctx, branch, scope);
+			for (const [key, value] of Object.entries(changes)) profile = changeOverride(profile, key, value, Object.hasOwn(legacy, key));
+			if (scope === 'global') store.defaults = profile;
+			else setDirectoryConfig(store, ctx.cwd, settingsBranchKey(branch), profile);
+		};
+		patch(configOverrides);
+		saveScopedConfig(ctx, 'Ralph configuration', store => {
+			const overrides = store.overrides === undefined ? {} : parseScopedConfig(store.overrides);
+			if (!overrides) throw Error('unrecognized overrides format');
+			patch(overrides);
+			store.overrides = overrides;
+		}, saved);
 	};
 
-	const persistConfigDefaults = (ctx: ExtensionContext, next: RalphConfig) =>
-		saveScopedConfig(ctx, 'Ralph global defaults', store => { store.defaults = { ...next }; });
-
+	let workerStatusCtx: ExtensionContext | undefined;
 	const workerPane = new WorkerPane();
 	const transcriptPanes = new WorkerTranscriptPanes();
 	const workerTool = createWorkerTool(pi, {
 		state: () => state,
 		settings: () => workers,
-		models: ctx => effectiveWorkerModels(workerProfilesFor(ctx, workerModelStore, gitBranch(ctx.cwd))),
+		beforeLaunch: ctx => { refreshConfigBranch(ctx); },
+		activityChanged: () => { if (workerStatusCtx) updateStatus(workerStatusCtx); },
 		openTranscript: (id, role) => transcriptPanes.start(id, role),
 		charge: workerLaunches => {
 			if (!canDelegate(state)) throw Error('Ralph is not running');
@@ -2472,6 +2605,8 @@ export default function (pi: ExtensionAPI) {
 		const contSuffix = state?.continuedFrom ? ` · ↩ ${state.continuedFrom.sessionId.slice(0, 8)}` : '';
 		const usage = contextUsageFraction(ctx);
 		const context = formatContextUsage(usage, state?.enabled ? state.contextThreshold : contextThresholdFor(config, ctx));
+		const workerMode = !workers.enabled ? 'off' : `${workers.parallel ? 'parallel' : 'serial'}${workers.patches ? '+patches' : ''}`;
+		const workerCount = `${workerTool.active()}${workers.enabled ? `/${workers.parallel ? workers.maxAgents : 1}` : ''}`;
 		const status = !state?.enabled
 			? `${label}: ${idleState}${modifierSuffix}${contSuffix}${cycleSuffix}`
 			: `${label}: ${mode}${modifierSuffix}${contSuffix}${cycleSuffix} · iteration ${state.iteration}/${state.maxIterations}${state.category ? ` · category: ${state.category}` : ''}${taskCount ? ` · task: ${taskCount.current}/${taskCount.total}${taskCount.done ? ' (done)' : ''} (iteration ${state.taskIteration})` : ''}${state.mode === 'goal' && goalState ? ` · goal: ${goalState}` : ''}${progressStatus(state)}`;
@@ -2498,7 +2633,7 @@ export default function (pi: ExtensionAPI) {
 					const cells = Math.max(3, Math.min(10, width - visibleWidth(context) - 10));
 					const meter = contextMeter(usage, theme, cells);
 					// The meter resets the foreground, so explicitly restore the status color.
-					const line = `${status} · context: ${meter} ${theme.fg('dim', context)}`;
+					const line = `${status} · context: ${meter} ${theme.fg('dim', context)} · workers: ${workerMode} (${workerCount})`;
 					return wrapStatusSegments(line, width).map((part) => rightAlign(theme.fg('dim', part), width));
 				}
 			}),
@@ -3768,6 +3903,20 @@ export default function (pi: ExtensionAPI) {
 		const oldSessionFile = ctx.sessionManager.getSessionFile() ?? '';
 		const carriedDndOverride = dndOverride;
 		const carriedAutoOverride = autoOverride;
+		// The transcript carries loop progress, not the config window's temporary
+		// settings. The slash commands retain their existing rollover behavior.
+		const durable = Object.keys(sessionConfig).some(key => !isWorkerSetting(key))
+			? resolvedLoop({ ...profileStack(ctx), session: {} }) : undefined;
+		const carriedLoop = durable ? {
+			...next,
+			cycleOn: durable.cycleOn[next.mode],
+			commitPolicy: next.configuredCommitPolicy === undefined ? durable.commitPolicy : next.commitPolicy,
+			dndMode: carriedDndOverride ?? durable.dndMode,
+			maxIterations: durable.maxIterations,
+			maxStalledIterations: durable.maxStalledIterations,
+			checkpointCapChars: durable.checkpointCapChars,
+			contextThreshold: contextThresholdFor(durable, ctx)
+		} : next;
 		// The old session's model selection: a new session resolves its model
 		// and thinking level from the configured defaults (an empty session
 		// has nothing to restore from), so the rollover carries the selection
@@ -3820,7 +3969,7 @@ export default function (pi: ExtensionAPI) {
 				// session_start runs, so its branch scan restores exactly this
 				// state (the loop keeps running in the new session).
 				sm.appendCustomEntry(STATE_TYPE, {
-					...next,
+					...carriedLoop,
 					todoPath: dest,
 					continuedFrom: { sessionId: oldSessionId, sessionPath: oldSessionFile, iteration: next.iteration },
 					carriedSelection
@@ -3838,7 +3987,7 @@ export default function (pi: ExtensionAPI) {
 			withSession: async (rctx) => {
 				const todoPath = autoTodoPath(rctx);
 				const carried: RalphState = {
-					...next,
+					...carriedLoop,
 					todoPath,
 					continuedFrom: { sessionId: oldSessionId, sessionPath: oldSessionFile, iteration: next.iteration },
 					carriedSelection
@@ -4231,6 +4380,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	pi.on('session_shutdown', async () => {
+		workerStatusCtx = undefined;
 		workerPane.close();
 		transcriptPanes.close();
 		workerTool.cancel();
@@ -4238,6 +4388,7 @@ export default function (pi: ExtensionAPI) {
 		await configWrite;
 	});
 	pi.on('session_start', async (event, ctx) => {
+		workerStatusCtx = ctx;
 		workerPane.close();
 		transcriptPanes.close();
 		workerTool.cancel();
@@ -4266,10 +4417,16 @@ export default function (pi: ExtensionAPI) {
 		config = defaultConfig();
 		// Even agent-directory files and saved sessions can be model-written.
 		// Only the live config UI can authorize workers in this session.
-		workers = workerSettings();
+		workers = baseWorkers;
 		workerModelStore = {};
-		configFromDefaults = false;
+		configStore = {};
+		configOverrides = {};
+		sessionConfig = {};
+		legacyProjectConfig = undefined;
+		legacyBase = defaultConfig();
+		configBranch = gitBranch(ctx.cwd);
 		let hasSessionConfig = false;
+		let usedScopedSettings = false;
 		// Only the last state entry matters: remember it and normalize once
 		// after the walk. Legacy entries carry full-text backlog snapshots that
 		// normalization rebuilds into the compact form — normalizing every entry
@@ -4284,14 +4441,15 @@ export default function (pi: ExtensionAPI) {
 					? { body: draft.body, returnedToChat: draft.returnedToChat } : undefined;
 			}
 			if (entry.customType === CONFIG_TYPE) {
+				if (isPlainObject(entry.data) && entry.data.usesScopedSettings === true) usedScopedSettings = hasSessionConfig = true;
 				const savedConfig = normalizeConfig(entry.data);
 				if (savedConfig) {
 					config = savedConfig;
 					hasSessionConfig = true;
 				}
 			}
-			if (entry.customType === DND_OVERRIDE_TYPE && typeof entry.data === 'boolean') dndOverride = entry.data;
-			if (entry.customType === AUTO_OVERRIDE_TYPE && isAutoMode(entry.data)) autoOverride = entry.data;
+			if (entry.customType === DND_OVERRIDE_TYPE) dndOverride = typeof entry.data === 'boolean' ? entry.data : undefined;
+			if (entry.customType === AUTO_OVERRIDE_TYPE) autoOverride = isAutoMode(entry.data) ? entry.data : undefined;
 			if (entry.customType === STATE_TYPE && isRalphState(entry.data)) {
 				lastStateData = entry.data;
 			}
@@ -4354,8 +4512,12 @@ export default function (pi: ExtensionAPI) {
 			const message = error instanceof Error ? error.message : String(error);
 			ctx.ui.notify(`Ralph configuration could not be loaded from ${globalPath}: ${message}`, 'warning');
 		}
+		configStore = store ?? {};
 		workerModelStore = loadWorkerModelStore(ctx, store?.workerModels);
-		let savedConfig = store ? normalizeConfig(directoryConfigFor(store, ctx.cwd, gitBranch(ctx.cwd))) : undefined;
+		const parsedOverrides = parseScopedConfig(store?.overrides);
+		if (store?.overrides !== undefined && !parsedOverrides) ctx.ui.notify('Invalid saved Ralph overrides. Check /ralph config.', 'warning');
+		configOverrides = parsedOverrides ?? {};
+		const savedConfig = store ? normalizeConfig(directoryConfigFor(store, ctx.cwd, configBranch)) : undefined;
 		// Legacy: the project file predates the global store. It is read but never
 		// updated, so point the user at it either way — in use (it shadows the
 		// defaults section) or ignored (a store entry wins), it can go away.
@@ -4372,9 +4534,9 @@ export default function (pi: ExtensionAPI) {
 			}
 		} else {
 			try {
-				const legacy = normalizeConfig(JSON.parse(await readFile(legacyPath, 'utf8')) as unknown);
-				if (legacy) {
-					savedConfig = legacy;
+				const legacy: unknown = JSON.parse(await readFile(legacyPath, 'utf8'));
+				if (normalizeConfig(legacy)) {
+					legacyProjectConfig = legacy;
 					ctx.ui.notify(
 						`Found a legacy Ralph config at ${legacyPath} — it is only read, never updated. Re-save your settings with /ralph config (global store: ${globalPath}), then delete the file.`,
 						'warning'
@@ -4387,19 +4549,26 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 		}
-		if (!savedConfig) {
-			savedConfig = normalizeConfig(store?.defaults);
-			configFromDefaults = savedConfig !== undefined;
-		}
-		if (savedConfig) {
-			config = savedConfig;
+		const legacyFormat = savedConfig ?? normalizeConfig(legacyProjectConfig) ?? normalizeConfig(store?.defaults);
+		// Preserve the compatibility defaults of old profiles without turning
+		// absent fields into stored Directory overrides.
+		legacyBase = legacyFormat ? { ...defaultConfig(), commitPolicy: 'task', cycleOn: { ...LEGACY_CYCLE_ON }, maxStalledIterations: 0 } : config;
+		const scopes = profileStack(ctx);
+		config = resolvedLoop(scopes);
+		workers = resolvedWorkers(scopes);
+		if (usedScopedSettings || savedConfig || legacyProjectConfig || store?.defaults || store?.overrides) {
 			if (state?.enabled) {
 				state = {
 					...state,
 					dndMode: effectiveDndMode(),
 					maxIterations: config.maxIterations,
 					checkpointCapChars: config.checkpointCapChars,
-					contextThreshold: contextThresholdFor(config, ctx)
+					contextThreshold: contextThresholdFor(config, ctx),
+					...(usedScopedSettings ? {
+						maxStalledIterations: config.maxStalledIterations,
+						cycleOn: config.cycleOn[state.mode],
+						commitPolicy: state.configuredCommitPolicy === undefined ? config.commitPolicy : state.commitPolicy
+					} : {})
 				};
 			}
 		}
@@ -4448,14 +4617,9 @@ export default function (pi: ExtensionAPI) {
 					// Both the active model's key and the default: the per-model
 					// entry wins in contextThresholdFor, so the override must
 					// shadow an explicit per-model setting.
-					config = {
-						...config,
-						contextThresholds: {
-							...config.contextThresholds,
-							[modelConfigKey(ctx)]: threshold,
-							[DEFAULT_MODEL_CONFIG_KEY]: threshold
-						}
-					};
+					sessionConfig[thresholdPrefix + modelConfigKey(ctx)] = contextThresholdLabel(threshold);
+					sessionConfig[thresholdPrefix + DEFAULT_MODEL_CONFIG_KEY] = contextThresholdLabel(threshold);
+					config = resolvedLoop(profileStack(ctx));
 				}
 			}
 			const cycleFlag = pi.getFlag('ralph-cycle');
@@ -4464,7 +4628,8 @@ export default function (pi: ExtensionAPI) {
 				if (policy === undefined) {
 					ctx.ui.notify(`--ralph-cycle: expected "task" or "budget" (got "${String(cycleFlag)}")`, 'error');
 				} else {
-					config = { ...config, cycleOn: { tasks: policy, goal: policy, auto: policy } };
+					Object.assign(sessionConfig, { cycleOnTasks: policy, cycleOnGoal: policy, cycleOnAuto: policy });
+					config = resolvedLoop(profileStack(ctx));
 				}
 			}
 		}
@@ -4583,7 +4748,8 @@ export default function (pi: ExtensionAPI) {
 	// top of every request for the whole run, which a one-off correction steer
 	// cannot be. Keep the prefix stable unless the loop starts/stops or the
 	// user explicitly changes the session's Do Not Disturb.
-	pi.on('before_agent_start', (event) => {
+	pi.on('before_agent_start', (event, ctx) => {
+		refreshConfigBranch(ctx);
 		if (!state?.enabled) return;
 		if (pausedForDraft()) {
 			return { systemPrompt: `${event.systemPrompt}\n\nRalph auto is paused for goal drafting. Stay in chat. Do not resume backlog work.` };
@@ -5399,130 +5565,68 @@ export default function (pi: ExtensionAPI) {
 		};
 	};
 
-	const prepareConfig = async (ctx: ExtensionCommandContext) => {
-		// The global defaults section (the general settings for directories
-		// without their own settings); the built-in defaults when it has none.
-		await configWrite;
-		let defaultsConfig = defaultConfig();
-		try {
-			const store = await readConfigStore(globalConfigPath());
-			defaultsConfig = normalizeConfig(store?.defaults) ?? defaultsConfig;
-			workerModelStore = loadWorkerModelStore(ctx, store?.workerModels);
-		} catch {
-			// A failed read must not clobber the current session's preferences.
+	const applyScopedConfig = (ctx: ExtensionContext) => {
+		const before = config;
+		const profiles = profileStack(ctx);
+		config = resolvedLoop(profiles);
+		const nextWorkers = resolvedWorkers(profiles);
+		if ((workers.enabled && !nextWorkers.enabled) || (workers.patches && !nextWorkers.patches)) workerTool.cancel();
+		workers = nextWorkers;
+		syncToolActivation();
+		if (state?.enabled) {
+			const next = {
+				...state,
+				cycleOn: before.cycleOn[state.mode] === config.cycleOn[state.mode] ? state.cycleOn : config.cycleOn[state.mode],
+				...(before.commitPolicy !== config.commitPolicy ? { commitPolicy: config.commitPolicy, configuredCommitPolicy: undefined } : {}),
+				dndMode: effectiveDndMode(),
+				maxIterations: config.maxIterations,
+				maxStalledIterations: config.maxStalledIterations,
+				checkpointCapChars: config.checkpointCapChars,
+				contextThreshold: contextThresholdFor(config, ctx)
+			};
+			if (next.cycleOn !== state.cycleOn || next.commitPolicy !== state.commitPolicy || next.dndMode !== state.dndMode ||
+				next.maxIterations !== state.maxIterations || next.maxStalledIterations !== state.maxStalledIterations ||
+				next.checkpointCapChars !== state.checkpointCapChars || next.contextThreshold !== state.contextThreshold) persistState(next);
 		}
+		updateStatus(ctx);
+	};
+	const refreshConfigBranch = (ctx: ExtensionContext) => {
 		const branch = gitBranch(ctx.cwd);
-		const profiles = workerProfilesFor(ctx, workerModelStore, branch);
-		// Where the next change is saved: the current directory's entry (per
-		// branch in git repositories) or the global defaults section.
-		let scope: 'directory' | 'defaults' = 'directory';
-		const sourceConfig = () => (scope === 'defaults' ? defaultsConfig : config);
-		const sourceWorkers = () => ({ ...workers, models: scope === 'defaults'
-			? profiles.defaults ?? baseWorkerModels : effectiveWorkerModels(profiles) });
-		const modelRows = () => workerItems(ctx, sourceWorkers(), numericSettingSubmenu, pi.events);
-		const displayValue = (id: string, cfg: RalphConfig): string =>
-			id === 'commitPolicy' ? cfg.commitPolicy
-			: id === 'rolloverEnabled' ? (cfg.rollover.enabled ? 'enabled' : 'disabled')
-			: id === 'rolloverMaxMB' ? String(cfg.rollover.maxMB)
-			: id === 'rolloverMaxMessages' ? String(cfg.rollover.maxMessages)
-			: id === 'contextThreshold'
-				? contextThresholdLabel(contextThresholdFor(cfg, ctx))
-			: id === 'maxStalledIterations'
-				? String(cfg.maxStalledIterations)
-			: id === 'maxIterations'
-				? String(cfg.maxIterations)
-				: id === 'checkpointCapChars'
-					? String(cfg.checkpointCapChars)
-			: id === 'compactionMode'
-					? cfg.compactionMode
-						? 'enabled'
-						: 'disabled'
-					: id === 'finishUpWorkToolLimit'
-						? String(cfg.finishUpWorkToolLimit)
-						: id === 'dndMode'
-							? cfg.dndMode
-								? 'enabled'
-								: 'disabled'
-						: id === 'autoMode'
-							? cfg.autoMode
-							: id === 'cycleOnTasks'
-								? cfg.cycleOn.tasks
-								: id === 'cycleOnGoal'
-									? cfg.cycleOn.goal
-									: cfg.cycleOn.auto;
-		const applySetting = (cfg: RalphConfig, id: string, value: string): RalphConfig =>
-			id === 'commitPolicy' && isCommitPolicy(value) ? { ...cfg, commitPolicy: value }
-			: id === 'contextThreshold'
-				? {
-						...cfg,
-						contextThresholds: {
-							...cfg.contextThresholds,
-							[modelConfigKey(ctx)]: Number.parseFloat(value) / 100
-						}
-					}
-				: id === 'maxIterations'
-					? { ...cfg, maxIterations: Number.parseInt(value, 10) }
-				: id === 'maxStalledIterations'
-					? { ...cfg, maxStalledIterations: Number(value) }
-					: id === 'checkpointCapChars'
-						? { ...cfg, checkpointCapChars: Number.parseInt(value, 10) }
-				: id === 'compactionMode'
-					? { ...cfg, compactionMode: value === 'enabled' }
-					: id === 'finishUpWorkToolLimit'
-						? { ...cfg, finishUpWorkToolLimit: Number.parseInt(value, 10) }
-						: id === 'autoMode'
-							? { ...cfg, autoMode: value as AutoMode }
-							: id === 'cycleOnTasks'
-								? { ...cfg, cycleOn: { ...cfg.cycleOn, tasks: value as CycleOnPolicy } }
-								: id === 'cycleOnGoal'
-									? { ...cfg, cycleOn: { ...cfg.cycleOn, goal: value as CycleOnPolicy } }
-						: id === 'cycleOnAuto'
-							? { ...cfg, cycleOn: { ...cfg.cycleOn, auto: value as CycleOnPolicy } }
-				: id === 'rolloverEnabled'
-						? { ...cfg, rollover: { ...cfg.rollover, enabled: value === 'enabled' } }
-						: id === 'rolloverMaxMB'
-							? { ...cfg, rollover: { ...cfg.rollover, maxMB: Number.parseInt(value, 10) } }
-							: id === 'rolloverMaxMessages'
-								? { ...cfg, rollover: { ...cfg.rollover, maxMessages: Number.parseInt(value, 10) } }
-								: { ...cfg, dndMode: value === 'enabled' };
-		const savedDescription = (id: string, next: RalphConfig): string =>
-			id === 'commitPolicy' ? `commit policy ${next.commitPolicy}`
-			: id === 'contextThreshold'
-				? contextThresholdLabel(contextThresholdFor(next, ctx))
-				: id === 'maxIterations'
-					? `maximum iterations ${next.maxIterations}`
-				: id === 'maxStalledIterations'
-					? `stalled iteration limit ${next.maxStalledIterations}`
-				: id === 'checkpointCapChars'
-					? `checkpoint note guideline ${next.checkpointCapChars} chars`
-					: id === 'compactionMode'
-						? `compaction mode ${next.compactionMode ? 'enabled' : 'disabled'}`
-						: id === 'finishUpWorkToolLimit'
-							? `finish-up work call limit ${next.finishUpWorkToolLimit}`
-							: id === 'autoMode'
-								? `auto mode ${next.autoMode}`
-					: id === 'cycleOnTasks'
-						? `cycle (task loop) ${next.cycleOn.tasks}`
-					: id === 'cycleOnGoal'
-						? `cycle (goal loop) ${next.cycleOn.goal}`
-					: id === 'cycleOnAuto'
-						? `cycle (auto loop) ${next.cycleOn.auto}`
-					: id === 'rolloverEnabled'
-							? `auto session rollover ${next.rollover.enabled ? 'enabled' : 'disabled'}`
-							: id === 'rolloverMaxMB'
-								? `rollover file limit ${next.rollover.maxMB}MB`
-								: id === 'rolloverMaxMessages'
-									? `rollover message limit ${next.rollover.maxMessages}`
-									: `Do Not Disturb ${next.dndMode ? 'enabled' : 'disabled'}`;
-
+		if (branch !== configBranch) {
+			configBranch = branch;
+			applyScopedConfig(ctx);
+		}
+		return branch;
+	};
+	const prepareConfig = async (ctx: ExtensionCommandContext) => {
+		const branch = refreshConfigBranch(ctx);
+		let scope: ConfigScope = 'directory';
+		const keyFor = (id: string) => id === 'contextThreshold' ? thresholdPrefix + modelConfigKey(ctx) : id;
+		const editProfiles = () => {
+			const profiles = profileStack(ctx);
+			if (scope !== 'session') profiles.session = {};
+			if (scope === 'global') profiles.directory = {};
+			return profiles;
+		};
+		const modelRows = () => workerItems(ctx, resolvedWorkers(editProfiles()), numericSettingSubmenu, pi.events);
+		let effectiveProfiles = profileStack(ctx);
+		const detail = (id: string) => {
+			const profiles = effectiveProfiles;
+			const key = keyFor(id);
+			const effective = resolvedValue(profiles, key);
+			const saved = overrideValue(profiles[scope], key);
+			return {
+				row: effective ? `${effective.value} (${scopeNames[effective.scope]})` : '',
+				summary: `Effective: ${effective?.value ?? 'unset'} (${scopeNames[effective?.scope ?? 'builtIn']}) · ${scopeNames[scope]}: ${saved ?? 'unset'}`
+			};
+		};
 		const items: SettingItem[] = [
 			{
 				id: 'scope',
 				label: 'Save to',
-				description:
-					'Local saves to this directory (and branch in Git). Global sets defaults where there is no local profile.',
-				currentValue: 'local',
-				values: ['local', 'global']
+				description: 'Session overrides Directory (and Git branch), which overrides Global. Unset reveals the next value.',
+				currentValue: 'directory',
+				values: [...configScopes]
 			},
 			{
 				id: 'contextThreshold',
@@ -5723,111 +5827,64 @@ export default function (pi: ExtensionAPI) {
 			},
 			...modelRows()
 		];
-		const refreshWorkerRows = () => {
-			for (const row of modelRows()) {
-				const item = items.find(item => item.id === row.id)!;
-				item.currentValue = row.currentValue;
-				item.values = row.values;
+		const choices = new Map(items.map(item => [item.id, item.values]));
+		const refreshRows = () => {
+			effectiveProfiles = profileStack(ctx);
+			const profiles = editProfiles();
+			const workerRows = modelRows();
+			for (const item of items) {
+				if (item.id === 'scope') continue;
+				const key = keyFor(item.id);
+				const workerRow = workerRows.find(row => row.id === item.id);
+				const values = workerRow ? workerRow.values : choices.get(item.id);
+				const saved = overrideValue(profiles[scope], key);
+				item.values = values && saved !== undefined ? [...values, UNSET] : values;
+				item.currentValue = resolvedValue(profiles, key)?.value ?? '';
 			}
 		};
-
+		for (const item of items) {
+			if (item.id === 'scope') continue;
+			const description = Object.getOwnPropertyDescriptor(item, 'description');
+			Object.defineProperty(item, 'description', {
+				get: () => `${detail(item.id).summary}. ${description?.get?.call(item) ?? description?.value ?? ''}`,
+				configurable: true
+			});
+		}
+		refreshRows();
 		return (theme: RalphViewTheme, onClose: () => void, requestRender: () => void, height: () => number) =>
-			createRalphSettings(
-				items,
-				theme,
-				(id, value) => {
-					if (isWorkerSetting(id)) {
-						try {
-							if (isWorkerModelSetting(id)) {
-								if (scope === 'directory' && gitBranch(ctx.cwd) !== branch) throw Error('Git branch changed; reopen /ralph config');
-								const { models } = changeWorkerSetting(ctx, sourceWorkers(), items, id, value, pi.events);
-								profiles[scope] = models;
-								const setModels = scope === 'defaults'
-									? (store: ScopedConfigStore) => { store.defaults = models; }
-									: (store: ScopedConfigStore) => setDirectoryConfig(store, ctx.cwd, workerBranchKey(branch), models);
-								setModels(workerModelStore);
-								const label = scope === 'defaults' ? 'Ralph global worker models' : 'Ralph local worker models';
-								saveScopedConfig(ctx, label, store => {
-									const target = store.workerModels === undefined ? {} : parseScopedConfig(store.workerModels);
-									if (!target) throw Error('unrecognized worker-model store format');
-									setModels(target);
-									store.workerModels = target;
-								}, `${label} saved. Applies to new launches.`);
-							} else {
-								const next = changeWorkerSetting(ctx, workers, items, id, value, pi.events);
-								if (!next.enabled || (workers.patches && !next.patches)) workerTool.cancel();
-								workers = next;
-								syncToolActivation();
-								ctx.ui.notify('Worker settings updated for this session only.', 'info');
-							}
-						} catch (error) {
-							refreshWorkerRows();
-							ctx.ui.notify(`Could not change worker settings: ${error}`, 'error');
-						}
-						return;
-					}
+			createRalphSettings(items, theme, (id, value) => {
+				try {
 					if (id === 'scope') {
-						scope = value === 'global' ? 'defaults' : 'directory';
-						// Show the selected source's values in the other rows.
-						for (const item of items) {
-							if (item.id !== 'scope' && !isWorkerSetting(item.id)) item.currentValue = displayValue(item.id, sourceConfig());
-						}
-						refreshWorkerRows();
+						scope = value as ConfigScope;
 						return;
 					}
-					const applyToSession = (next: RalphConfig, wasAutoEnabled: boolean) => {
-						if (id === 'autoMode' && autoModeEnabled() && !wasAutoEnabled) {
-							// Pre-activate the auto tool set the moment auto mode is turned
-							// on, so a mid-session switch never makes the arming at the
-							// context budget the moment the tool set changes (one cold
-							// prefix re-send, paid now on a small context instead of at
-							// the session's largest context).
-							syncToolActivation();
+					if (scope === 'directory' && gitBranch(ctx.cwd) !== branch) throw Error('Git branch changed; reopen /ralph config');
+					const key = keyFor(id);
+					const changes: Record<string, string | undefined> = { [key]: value === UNSET ? undefined : value };
+					if (value !== UNSET && !validValue(key, value)) throw Error('Invalid setting value');
+					if (value !== UNSET && isWorkerModelSetting(id)) {
+						const before = resolvedWorkers(editProfiles());
+						const next = changeWorkerSetting(ctx, before, items, id, value, pi.events);
+						if (id.endsWith('.model')) {
+							const thinking = id.replace(/\.model$/, '.thinking');
+							const oldValue = workerValues(before)[thinking];
+							const newValue = workerValues(next)[thinking];
+							if (oldValue !== newValue) changes[thinking] = newValue;
 						}
-						if (state?.enabled) {
-							const cycleOn =
-								state.mode === 'goal'
-									? next.cycleOn.goal
-									: state.mode === 'auto'
-										? next.cycleOn.auto
-										: next.cycleOn.tasks;
-							persistState({
-								...state,
-								cycleOn,
-								...(id === 'commitPolicy' ? { commitPolicy: next.commitPolicy, configuredCommitPolicy: undefined } : {}),
-								dndMode: effectiveDndMode(),
-								maxIterations: next.maxIterations,
-								maxStalledIterations: next.maxStalledIterations,
-								contextThreshold: contextThresholdFor(next, ctx)
-							});
-						}
-						// The status widget captures its label when updateStatus runs. Refresh it
-						// here so an active loop immediately reflects a changed threshold.
-						updateStatus(ctx);
-					};
-					const wasAutoEnabled = autoModeEnabled();
-					if (scope === 'defaults') {
-						const next = applySetting(defaultsConfig, id, value);
-						defaultsConfig = next;
-						persistConfigDefaults(ctx, next);
-						if (configFromDefaults) {
-							// This directory has no setting of its own: the new
-							// defaults are this session's settings as well.
-							config = next;
-							applyToSession(next, wasAutoEnabled);
-						}
-						ctx.ui.notify(`Ralph global defaults saved: ${savedDescription(id, next)}`, 'info');
-						return;
 					}
-					const next = applySetting(config, id, value);
-					persistConfig(ctx, next);
-					applyToSession(next, wasAutoEnabled);
-					ctx.ui.notify(`Ralph configuration saved: ${savedDescription(id, next)}`, 'info');
-				},
-				onClose,
-				requestRender,
-				height
-			);
+					if (scope === 'session' && value === UNSET) {
+						if (id === 'dndMode') { dndOverride = undefined; pi.appendEntry(DND_OVERRIDE_TYPE, null); }
+						if (id === 'autoMode') { autoOverride = undefined; pi.appendEntry(AUTO_OVERRIDE_TYPE, null); }
+					}
+					saveOverrides(ctx, branch, scope, changes, `Ralph ${scopeNames[scope]} setting ${value === UNSET ? 'unset' : 'saved'}.`);
+					if (!isWorkerSetting(id)) pi.appendEntry(CONFIG_TYPE, { usesScopedSettings: true });
+					applyScopedConfig(ctx);
+				} catch (error) {
+					ctx.ui.notify(`Could not change Ralph setting: ${error}`, 'error');
+				} finally {
+					refreshRows();
+				}
+			}, onClose, requestRender, height, detail);
 	};
 
 	const openConfig = async (ctx: ExtensionCommandContext) => {
@@ -6130,6 +6187,7 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 				dndOverride = value === undefined ? !effectiveDndMode() : value === 'on';
+				delete sessionConfig.dndMode;
 				pi.appendEntry(DND_OVERRIDE_TYPE, dndOverride);
 				if (state?.enabled) persistState({ ...state, dndMode: dndOverride });
 				updateStatus(ctx);
@@ -6280,7 +6338,13 @@ export default function (pi: ExtensionAPI) {
 					const autoModeOff = state.mode === 'auto' && autoModeEnabled();
 					if (autoModeOff) {
 						if (autoOverride !== undefined) persistAutoOverride('off');
-						else persistConfig(ctx, { ...config, autoMode: 'off' });
+						else {
+							const branch = refreshConfigBranch(ctx);
+							saveOverrides(ctx, branch, overrideValue(sessionConfig, 'autoMode') !== undefined ? 'session' : 'directory', { autoMode: 'off' });
+							pi.appendEntry(CONFIG_TYPE, { usesScopedSettings: true });
+							applyScopedConfig(ctx);
+							await configWrite;
+						}
 					}
 					stopLoop(ctx, autoModeOff ? 'Ralph loop stopped (forced); auto mode is now off' : 'Ralph loop stopped (forced)');
 					return;
@@ -6303,10 +6367,11 @@ export default function (pi: ExtensionAPI) {
 				if (commandArgs[1] === 'long-run') {
 					if (!ctx.hasUI || !await ctx.ui.confirm('Apply long-run preset to this directory?',
 						'Use budget cycling in all modes, 30 contexts and a stall limit of 3. Keep your context threshold.')) return;
-					const next = { ...config, cycleOn: { ...DEFAULT_CYCLE_ON }, maxIterations: 30, maxStalledIterations: 3 };
-					persistConfig(ctx, next);
-					if (state?.enabled) persistState({ ...state, cycleOn: 'budget', maxIterations: 30, maxStalledIterations: 3 });
-					updateStatus(ctx);
+					const branch = refreshConfigBranch(ctx);
+					saveOverrides(ctx, branch, 'directory', { cycleOnTasks: 'budget', cycleOnGoal: 'budget', cycleOnAuto: 'budget', maxIterations: '30', maxStalledIterations: '3' });
+					pi.appendEntry(CONFIG_TYPE, { usesScopedSettings: true });
+					applyScopedConfig(ctx);
+					await configWrite;
 					ctx.ui.notify('Ralph long-run preset applied.', 'info');
 					return;
 				}

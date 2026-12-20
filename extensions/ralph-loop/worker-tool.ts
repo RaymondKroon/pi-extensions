@@ -5,7 +5,7 @@ import { Backlog } from './backlog.ts';
 import { canDelegate, snapshot, taskScope, type ParentState } from './worker-assignment.ts';
 import { batchPrefix } from './worker-batch.ts';
 import { WorkerPool, type LaunchCounts, type Slot } from './delegation.ts';
-import { resolveWorkerModel, type DelegationSettings, type WorkerModels } from './delegation-settings.ts';
+import { resolveWorkerModel, type DelegationSettings } from './delegation-settings.ts';
 import { permissionEdit, permissionReader } from './worker-read.ts';
 import { Candidates, prepareImplementation } from './worker-candidates.ts';
 import { checkCandidate, checkout, type Candidate } from './worker-patches.ts';
@@ -41,7 +41,8 @@ interface Job {
 
 interface Parent {
 	settings(): DelegationSettings;
-	models(ctx: ExtensionContext): WorkerModels;
+	beforeLaunch?(ctx: ExtensionContext): void;
+	activityChanged?(): void;
 	state(): ParentState | undefined;
 	charge(counts: LaunchCounts): void;
 	openTranscript?(id: number, role: Assignment['role']): WorkerTranscript | undefined;
@@ -86,6 +87,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 				additional: Type.Optional(Type.Array(Type.Object(work, { additionalProperties: false }), { maxItems: 31 }))
 			}, { additionalProperties: false }),
 			async execute(id, params, signal, onUpdate, ctx) {
+				parent.beforeLaunch?.(ctx);
 				const settings = parent.settings();
 				if (!settings.enabled) throw Error('Delegation disabled');
 				if (ctx.tools?.some(tool => tool.name === DELEGATE)) throw Error('Delegation requires Pi model-only exposure. Continue directly.');
@@ -129,8 +131,6 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 						if (capacity < prefix.count) prefix = { count: capacity, reason: 'Task policy or insufficient integration headroom' };
 					}
 				}
-				// Snapshot the current branch's preferences for this launch only.
-				const models = parent.models(ctx);
 				const hostRead = permissionReader(pi, ctx, id);
 				// Keep the reader's tool_call fence attached for the whole
 				// delegate call: workers issue reads one after another, and
@@ -151,6 +151,12 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 				const results: (WorkerResult | undefined)[] = [];
 				const start = Date.now();
 				let delivered = false;
+				let lastCount = pool.active;
+				const updateActivity = () => {
+					if (lastCount === pool.active) return;
+					lastCount = pool.active;
+					parent.activityChanged?.();
+				};
 				try {
 					// No await during admission. Each successful reservation updates the
 					// durable count before the next sibling can observe the same key.
@@ -163,7 +169,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 							if (!implementation && request.task) throw Error('Read workers use the selected task');
 							const before = snapshot(parent.state(), request.role, request);
 							if (i === 0 && before.taskId !== before.selected) throw Error('Start with the selected task');
-							const selection = resolveWorkerModel(ctx, { ...settings, models }, request.role, pi.events);
+							const selection = resolveWorkerModel(ctx, settings, request.role, pi.events);
 							if (request.role !== 'implement' && request.writes) throw Error('Only implementation workers may write');
 							const assignment = { role: request.role, question: request.question, writes: request.writes, files: [...new Set([...request.files, ...(request.writes ?? [])])], constraints: before.constraints };
 							assignmentText(assignment);
@@ -185,6 +191,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 						const header = `${summary} · ${Date.now() - start}ms`;
 						onUpdate?.({ content: [{ type: 'text', text: [header, ...lines].join('\n') }], details: { summary } });
 					};
+					updateActivity();
 					update();
 					// Acquire one anchor for the entire batch after reservation. No
 					// sibling gets a new timeout while waiting for Git or another job.
@@ -227,6 +234,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 								if (results[i]) results[i]!.elapsedMs = slot.elapsedMs();
 								slot.release();
 								job.tracking.settle();
+								updateActivity();
 								update();
 							}
 						}
@@ -283,6 +291,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 						job.slot.release();
 						job.tracking.finish(delivered ? results[i] : undefined);
 					}
+					updateActivity();
 				}
 			}
 		});
@@ -290,6 +299,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 	}
 	return {
 		register, monitor,
+		active: () => pool.active,
 		cancel: () => { generation++; applying?.abort.abort(); pool.cancel(); candidates.clear(); },
 		ownsCall: (id?: string) => id !== undefined && (reading.has(id) || applying?.id === id)
 	};

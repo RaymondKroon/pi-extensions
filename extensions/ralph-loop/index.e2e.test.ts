@@ -394,7 +394,7 @@ async function waitForRequestContaining(text: string, timeoutMs = 30000): Promis
 // Exercise the real config component. Writing a fixture file must never
 // substitute for the user's keystrokes, including for SDK sessions.
 async function workerSession(
-	options: { parallel?: boolean; patches?: boolean; maxAgents?: number; dialogs?: string[]; inspectOnly?: boolean; explicitModel?: 'inherit' | 'xhigh'; parentModel?: string; codemode?: 'on' | 'only' } = {},
+	options: { parallel?: boolean; patches?: boolean; maxAgents?: number; dialogs?: string[]; inspectOnly?: boolean; grantScope?: 'directory' | 'global' | 'session'; explicitModel?: 'inherit' | 'xhigh'; parentModel?: string; codemode?: 'on' | 'only' } = {},
 	config: Record<string, unknown> = {},
 	onPi?: Parameters<typeof createRalphSession>[3]
 ) {
@@ -421,6 +421,10 @@ async function workerSession(
 					view.handleInput('\x1b');
 					return;
 				}
+				const grantScope = options.grantScope ?? 'session';
+				if (grantScope !== 'directory') view.handleInput('\r');
+				if (grantScope === 'session') view.handleInput('\r');
+				down();
 				view.handleInput('\r');
 				down();
 				if (options.parallel) view.handleInput('\r');
@@ -435,6 +439,8 @@ async function workerSession(
 				}
 				if (options.explicitModel) {
 					view.handleInput('\t'); // Models
+					if (grantScope !== 'directory') view.handleInput('\r');
+					if (grantScope === 'global') view.handleInput('\r'); // to Directory
 					down(); // past Save to
 					view.handleInput('\r');
 					down();
@@ -907,6 +913,25 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect(dialogs[1]).toMatch(/Allow candidate patches\s+disabled/);
 		expect(dialogs[1]).toMatch(/Maximum workers\s+3\b/);
 		expect(sess.getActiveToolNames()).not.toContain('ralph_delegate');
+		expect(endpoint.requests).toHaveLength(0);
+	});
+
+	test('explicitly saved worker permissions survive Pi reload and apply to a new instance', async () => {
+		endpoint = startMockEndpoint([]);
+		const dialogs: string[] = [];
+		const options = { dialogs, grantScope: 'global' as const, parallel: true, patches: true, maxAgents: 5, inspectOnly: false };
+		const sess = await workerSession(options);
+		options.inspectOnly = true;
+		await sess.reload();
+		expect(sess.getActiveToolNames()).toContain('ralph_delegate');
+		await sess.prompt('/ralph config');
+		expect(dialogs[1]).toMatch(/Delegate work\s+enabled \(Global\)/);
+		expect(dialogs[1]).toMatch(/Parallel workers\s+enabled \(Global\)/);
+		expect(dialogs[1]).toMatch(/Allow candidate patches\s+enabled \(Global\)/);
+		expect(dialogs[1]).toMatch(/Maximum workers\s+5 \(Global\)/);
+		sess.dispose();
+		await workerSession(options);
+		expect(dialogs[2]).toMatch(/Delegate work\s+enabled \(Global\)/);
 		expect(endpoint.requests).toHaveLength(0);
 	});
 

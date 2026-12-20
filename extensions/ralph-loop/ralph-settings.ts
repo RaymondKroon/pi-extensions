@@ -1,6 +1,7 @@
 import { stripVTControlCharacters } from 'node:util';
 import { getSettingsListTheme } from '@earendil-works/pi-coding-agent';
 import { CURSOR_MARKER, Key, matchesKey, SettingsList, truncateToWidth, visibleWidth, type SettingItem } from '@earendil-works/pi-tui';
+import { scopeNames, type ConfigScope } from './config-scopes.ts';
 import { isWorkerModelSetting, isWorkerSetting } from './delegation-settings.ts';
 import type { RalphViewTheme } from './view-kit.ts';
 
@@ -8,17 +9,17 @@ export const CONFIG_PANEL_WIDTH = 90;
 export const CONFIG_PANEL_HEIGHT = 20;
 
 const saved = (name: string, ...ids: string[]) => ({
-	name, scope: 'Changes apply immediately',
+	name,
 	rows: (items: SettingItem[]) => ['scope', ...ids].flatMap(id => items.filter(item => item.id === id))
 });
 const groups = [
 	saved('Loop', 'autoMode', 'dndMode', 'commitPolicy', 'maxIterations', 'maxStalledIterations'),
 	saved('Context', 'contextThreshold', 'compactionMode', 'checkpointCapChars', 'finishUpWorkToolLimit'),
 	saved('Cycling', 'cycleOnTasks', 'cycleOnGoal', 'cycleOnAuto'),
-	{ name: 'Workers', scope: 'Session only · resets on reload',
-		rows: (items: SettingItem[]) => items.filter(item => isWorkerSetting(item.id) && !isWorkerModelSetting(item.id)) },
-	{ name: 'Models', scope: 'Save to: Local (directory / branch)',
-		rows: (items: SettingItem[]) => items.filter(item => item.id === 'scope' || isWorkerModelSetting(item.id)) },
+	{ name: 'Workers', rows: (items: SettingItem[]) =>
+		items.filter(item => item.id === 'scope' || (isWorkerSetting(item.id) && !isWorkerModelSetting(item.id))) },
+	{ name: 'Models', rows: (items: SettingItem[]) =>
+		items.filter(item => item.id === 'scope' || isWorkerModelSetting(item.id)) },
 	saved('Rollover', 'rolloverEnabled', 'rolloverMaxMB', 'rolloverMaxMessages')
 ];
 
@@ -29,25 +30,28 @@ export function createRalphSettings(
 	onChange: (id: string, value: string) => void,
 	onClose: () => void,
 	requestRender: () => void,
-	height: () => number
+	height: () => number,
+	detail?: (id: string) => { row: string; summary: string }
 ) {
 	let tab = 0;
-	let editing = false;
+	let editing: string | undefined;
 	for (const item of items) {
 		const open = item.submenu;
 		if (!open) continue;
 		item.submenu = (value, done) => {
-			editing = true;
+			editing = item.id;
 			return open(value, (...args) => {
-				editing = false;
+				editing = undefined;
 				done(...args);
 			});
 		};
 	}
 	const scopeItem = items.find(item => item.id === 'scope');
-	const globalModelScope = 'Save to: Global defaults';
-	const lists = groups.map(group =>
-		new SettingsList(group.rows(items), Math.max(2, height() - 10), getSettingsListTheme(), onChange, onClose));
+	const rows = groups.map(group => group.rows(items));
+	const labels = { directory: 'Directory (Git branch)', global: 'Global', session: 'Session' } satisfies Record<ConfigScope, string>;
+	const saveLabel = (scope: ConfigScope) => `Save to: ${labels[scope]}`;
+	const lists = rows.map(items =>
+		new SettingsList(items, Math.max(2, height() - 10), getSettingsListTheme(), onChange, onClose));
 	return {
 		capturesViewportInput: true,
 		render(width: number) {
@@ -66,11 +70,10 @@ export function createRalphSettings(
 				: visibleWidth(fullNav) <= bodyWidth ? fullNav
 					: `${current} ${tab + 1}/${groups.length}    ${hint}`;
 			const title = theme.bold('Ralph configuration');
-			const scope = group.name === 'Models' && scopeItem?.currentValue === 'global' ? globalModelScope : group.scope;
-			const label = theme.fg('dim', scope);
+			const scope = scopeItem?.currentValue as ConfigScope | undefined;
+			const label = theme.fg('dim', scope ? saveLabel(scope) : 'Ralph settings');
 			// Reserve the same heading rows for every tab and its editors at this width.
-			const scopeBesideTitle = [...groups.map(group => group.scope), globalModelScope]
-				.every(scope => visibleWidth(`${title}    ${scope}`) <= bodyWidth);
+			const scopeBesideTitle = Object.keys(labels).every(scope => visibleWidth(`${title}    ${saveLabel(scope as ConfigScope)}`) <= bodyWidth);
 			const heading = scopeBesideTitle ? [`${title}    ${label}`] : [title, label];
 			// The frame takes space from the inside; all modes keep the same outer footprint.
 			const compact = innerHeight < 10;
@@ -78,7 +81,19 @@ export function createRalphSettings(
 			const header = compact && innerHeight < 5
 				? [label, nav].slice(0, innerHeight - 1) : [...heading, nav];
 			const bodyHeight = innerHeight - header.length - Number(divider);
-			const body = lists[tab]!.render(bodyWidth);
+			const currentRows = rows[tab]!;
+			const originals = currentRows.map(item => item.currentValue);
+			let body: readonly string[];
+			try {
+				if (detail && !editing) for (const item of currentRows) {
+					if (item.id === 'scope' && scope) item.currentValue = scopeNames[scope];
+					else item.currentValue = detail(item.id).row;
+				}
+				body = lists[tab]!.render(bodyWidth);
+			} finally {
+				currentRows.forEach((item, i) => { item.currentValue = originals[i]!; });
+			}
+			if (editing && detail && bodyHeight > 1) body = [theme.fg('dim', detail(editing).summary), ...body];
 			// A very short terminal can cut into the list itself, not just its help.
 			// Keep the Pi list selection or numeric input cursor in the viewport.
 			const focus = body.findIndex(line => line.includes(CURSOR_MARKER) || stripVTControlCharacters(line).startsWith('→ '));

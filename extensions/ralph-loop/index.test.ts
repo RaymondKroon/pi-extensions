@@ -587,6 +587,8 @@ describe('delegation lifecycle', () => {
 		const view = await openLoopSettings(fake, ui);
 		const down = () => view.handleInput('\x1b[B');
 		for (let i = 0; i < 3; i++) view.handleInput('\t');
+		view.handleInput('\r'); view.handleInput('\r'); // Session
+		down();
 		view.handleInput('\r');
 		down();
 		if (parallel) view.handleInput('\r');
@@ -655,20 +657,23 @@ describe('delegation lifecycle', () => {
 		const down = () => view.handleInput('\x1b[B');
 		const enter = () => view.handleInput('\r');
 		for (let i = 0; i < 3; i++) view.handleInput('\t'); // Workers
-		for (let i = 0; i < 4; i++) down(); // Delegations per task
+		enter(); enter(); // Session
+		for (let i = 0; i < 5; i++) down(); // Delegations per task
 		enter(); view.handleInput('\x7f'); view.handleInput('3'); enter();
 		view.handleInput('\t'); // Models
-		enter(); down(); enter(); down(); enter(); // Global: p/global
+		enter(); enter(); down(); enter(); down(); enter(); // Global: p/global
 		await call({ action: 'next' });
 		const first = call(params, 'ralph_delegate');
 		await flush();
 		expect(launches[0]?.id).toBe('global');
+		expect(statusLine(ui.widgets)).toContain('workers: serial (1/1)');
 
-		view.handleInput('\x1b[A'); enter(); // back to Local (inherits p/global)
+		view.handleInput('\x1b[A'); enter(); enter(); // back to Directory (inherits p/global)
 		down(); enter(); down(); enter(); // Local: p/local
 		expect(launches[0]?.signal.aborted).toBeFalse();
 		launches[0]!.reply();
 		expect(await first).toContain('Report from global');
+		expect(statusLine(ui.widgets)).toContain('workers: serial (0/1)');
 		const next = call(params, 'ralph_delegate');
 		await flush();
 		expect(launches[1]?.id).toBe('local');
@@ -705,6 +710,7 @@ describe('delegation lifecycle', () => {
 			reply();
 			const output = await run;
 			expect(output).toMatch(/reported[\s\S]*cancelled/);
+			expect(statusLine(ui.widgets)).toContain('workers: parallel (0/3)');
 			expect(render()).toContain('Worker cancelled');
 			expect(render()).not.toContain('stale answer');
 			view.handleInput('\x1b');
@@ -874,7 +880,9 @@ describe('delegation lifecycle', () => {
 		else if (action === 'disable') {
 			const view = await openLoopSettings(fake, ui);
 			for (let i = 0; i < 3; i++) view.handleInput('\t');
-			view.handleInput('\r');
+			view.handleInput('\r'); view.handleInput('\r'); // Session
+			view.handleInput('\x1b[B');
+			view.handleInput('\r'); // enabled → unset (built-in off)
 			expect(fake.pi.getActiveTools()).not.toContain('ralph_delegate');
 		} else await fake.commands.get('ralph')!.handler(action, ui.ctx);
 		const count = fake.userMessages.length;
@@ -1006,7 +1014,7 @@ test('configuration keeps grants and role models separate at wide and narrow wid
 	expect(text()).toContain('[Workers] 4/6');
 	expect(text()).toMatch(/Allow candidate patches\s+disabled/);
 	expect(text()).not.toContain('Investigate thinking');
-	for (let i = 0; i < 3; i++) view.handleInput('\x1b[B');
+	for (let i = 0; i < 4; i++) view.handleInput('\x1b[B');
 	expect(text()).toMatch(/→ Maximum workers\s+3/);
 	view.handleInput('\r'); // worker limit editor
 	view.handleInput('\t'); // editor owns this key until it closes
@@ -1015,21 +1023,21 @@ test('configuration keeps grants and role models separate at wide and narrow wid
 	view.handleInput('\x1b');
 	view.handleInput('\t');
 	expect(text()).toContain('[Models] 5/6');
-	expect(text()).toContain('Save to: Local (directory / branch)');
-	expect(text()).toMatch(/Save to\s+local/);
+	expect(text()).toContain('Save to: Directory (Git branch)');
+	expect(text()).toMatch(/Save to\s+Directory/);
 	expect(text()).toMatch(/Implement thinking\s+inherit/);
 	expect(text()).not.toContain('Delegate work');
 	view.handleInput('\x1b[B');
 	view.handleInput('\r'); // model picker
 	expect(text()).toContain('Esc: back');
-	expect(text()).toContain('Save to: Local');
+	expect(text()).toContain('Save to: Directory');
 	view.handleInput('\x1b');
 	view.handleInput('\x1b[A');
 	view.handleInput('\r'); // switch to Global without moving the panel
-	expect(text()).toMatch(/Save to\s+global/);
+	expect(text()).toMatch(/Save to\s+Global/);
 	view.handleInput('\x1b[B');
 	view.handleInput('\r');
-	expect(text()).toContain('Save to: Global defaults');
+	expect(text()).toContain('Save to: Global');
 	expect(text(112)).toContain('Esc: back');
 	view.handleInput('\x1b');
 	view.handleInput('\x1b[Z');
@@ -1058,30 +1066,66 @@ test('configuration keeps the focused setting visible after resizing to a short 
 	expect(changes).toEqual(['worker.test5=on']);
 });
 
-test('Workers tab applies session-only grants independently of Save to', async () => {
+test('Workers settings use Session, Directory and Global with Unset and no cross-session updates', async () => {
 	const { fake, ui } = await freshLoop();
-	const view = await openLoopSettings(fake, ui);
-	view.handleInput('\r'); // Save to global defaults
-	for (let i = 0; i < 3; i++) view.handleInput('\t');
-	expect(view.render(130).join(' ')).toContain('[Workers]');
+	const existing = createFakePi();
+	const existingUi = createFakeCtx(dir);
+	extension(existing.pi as never);
+	await existing.fire('session_start', existingUi.ctx, { reason: 'startup' });
+	const open = async (target = fake, ctx = ui) => {
+		const view = await openLoopSettings(target, ctx);
+		for (let i = 0; i < 3; i++) view.handleInput('\t');
+		return view;
+	};
+	let view = await open();
+	const enter = () => view.handleInput('\r');
 	const down = () => view.handleInput('\x1b[B');
-	view.handleInput('\r');
-	down();
-	view.handleInput('\r');
-	down(); down();
-	view.handleInput('\r');
-	view.handleInput('\x7f');
-	view.handleInput('5');
-	view.handleInput('\r');
+	const up = () => view.handleInput('\x1b[A');
+	const text = () => stripVTControlCharacters(view.render(130).join('\n'));
+	const status = () => statusLine(ui.widgets);
+	expect(status()).toContain('workers: off (0)');
+	enter(); // Global
+	for (let i = 0; i < 3; i++) { down(); enter(); }
+	down(); enter(); view.handleInput('\x7f'); view.handleInput('5'); enter();
+	expect(text()).toMatch(/Maximum workers\s+5 \(Global\)/);
+	expect(status()).toContain('workers: parallel+patches (0/5)');
 	expect(fake.pi.getActiveTools()).toContain('ralph_delegate');
-	const current = await openLoopSettings(fake, ui);
-	for (let i = 0; i < 3; i++) current.handleInput('\t');
-	const rows = stripVTControlCharacters(current.render(130).join('\n'));
-	expect(rows).toMatch(/Parallel workers\s+enabled/);
-	expect(rows).toMatch(/Allow candidate patches\s+disabled/);
-	expect(rows).toMatch(/Maximum workers\s+5/);
-	await fake.fire('session_start', ui.ctx, { reason: 'new' });
+	// Opening config in an existing session does not reread another session's save.
+	expect(stripVTControlCharacters((await open(existing, existingUi)).render(130).join('\n'))).toMatch(/Delegate work\s+disabled \(Built-in\)/);
+	expect(existing.pi.getActiveTools()).not.toContain('ralph_delegate');
+
+	await fake.fire('session_shutdown', ui.ctx);
+	await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+	expect(fake.pi.getActiveTools()).toContain('ralph_delegate');
+	expect(status()).toContain('workers: parallel+patches (0/5)');
+	view = await open();
+	down(); enter(); // Directory disables delegation even with Global enabled.
+	expect(text()).toMatch(/Delegate work\s+disabled \(Directory\)/);
 	expect(fake.pi.getActiveTools()).not.toContain('ralph_delegate');
+	up(); enter(); enter(); // Session
+	down(); enter(); // Session enables delegation for now.
+	expect(text()).toMatch(/Delegate work\s+enabled \(Session\)/);
+	expect(status()).toContain('workers: parallel+patches (0/5)');
+	enter(); // Unset Session, back to Directory disabled.
+	expect(text()).toMatch(/Delegate work\s+disabled \(Directory\)/);
+	expect(status()).toContain('workers: off (0)');
+	up(); enter(); // Directory
+	down(); enter(); enter(); // Directory enabled, then Unset → Global enabled.
+	expect(text()).toMatch(/Delegate work\s+enabled \(Global\)/);
+	expect(fake.pi.getActiveTools()).toContain('ralph_delegate');
+
+	// A temporary limit is applied, then clearing the input unsets it.
+	up(); enter(); enter(); // Session
+	for (let i = 0; i < 4; i++) down();
+	enter(); view.handleInput('\x7f'); view.handleInput('2'); enter();
+	expect(status()).toContain('workers: parallel+patches (0/2)');
+	enter(); view.handleInput('\x7f'); enter();
+	expect(status()).toContain('workers: parallel+patches (0/5)');
+	// An override not cleared by the user still disappears on reload.
+	enter(); view.handleInput('\x7f'); view.handleInput('2'); enter();
+	await fake.fire('session_shutdown', ui.ctx);
+	await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+	expect(status()).toContain('workers: parallel+patches (0/5)');
 });
 
 describe('commit policy', () => {
@@ -3042,6 +3086,18 @@ describe('ralph-loop extension (SQLite-backed ralph format)', () => {
 			expect(fakeCtx.notifications.at(-1)?.message).toContain(
 				'continued from session test-session (iteration 2 carried over)'
 			);
+		});
+
+		test('rollover does not carry temporary config-window settings into the next loop', async () => {
+			const { fake, ui } = await freshLoop();
+			const view = await openLoopSettings(fake, ui);
+			for (const key of ['\r', '\r', '\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\r', '\x15', '7', '\r']) view.handleInput(key);
+			expect(statusLine(ui.widgets)).toContain('iteration 1/7');
+			await runRollover(fake, ui, '--now');
+			const carried = (ui.branchEntries as { type: string; customType?: string; data?: unknown }[])
+				.find(entry => entry.type === 'custom' && entry.customType === 'ralph-loop-state');
+			expect(carried?.data).toMatchObject({ iteration: 2, maxIterations: 10 });
+			expect(statusLine(ui.widgets)).toContain('iteration 2/10');
 		});
 
 		test('--now waits for the run to finish', async () => {
@@ -5086,7 +5142,7 @@ GE "All routes render."
 		// Change DND, not the configured milestone policy.
 		for (const key of ['\x1b[B', '\x1b[B', '\r']) view.handleInput(key);
 		expect(lastState(fake)).toMatchObject({ dndMode: true, commitPolicy: 'manual' });
-		expect(fake.entries.filter(entry => entry.customType === 'ralph-loop-config').at(-1)?.data).toMatchObject({ commitPolicy: 'milestone' });
+		expect(fake.entries.filter(entry => entry.customType === 'ralph-loop-config').at(-1)?.data).toEqual({ usesScopedSettings: true });
 		await flush();
 		const command = fake.commands.get('ralph')!.handler;
 		await command('stop', ui.ctx);
@@ -8442,12 +8498,11 @@ GB
 		expect(statusLine(fakeCtx.widgets)).toContain('Ralph: off');
 		expect(fakeCtx.notifications.at(-1)?.message).toBe('Ralph loop stopped (forced); auto mode is now off');
 
-		// The setting change is persisted: session audit trail and global store.
+		// Only the specific setting is persisted, not a session snapshot.
 		const configEntry = fake.entries.filter((entry) => entry.customType === 'ralph-loop-config').at(-1);
-		expect(configEntry?.data).toMatchObject({ autoMode: 'off' });
-		await flush();
-		const store = JSON.parse(await readFile(join(agentDir, 'ralph', 'config.json'), 'utf8')) as { dirs?: Record<string, Record<string, { autoMode: string }>> };
-		expect(store.dirs![dir]!.default!.autoMode).toBe('off');
+		expect(configEntry?.data).toEqual({ usesScopedSettings: true });
+		const store = JSON.parse(await readFile(join(agentDir, 'ralph', 'config.json'), 'utf8'));
+		expect(store.overrides.dirs[dir].default).toEqual({ autoMode: 'off' });
 
 		// And the intercept stays off even above the budget.
 		fakeCtx.usagePercent.value = 55;
@@ -9267,7 +9322,10 @@ describe('ralph-loop extension (global config store)', () => {
 
 	const readStore = () =>
 		readFile(storePath(), 'utf8').then(
-			(raw) => JSON.parse(raw) as { defaults?: Record<string, unknown>; dirs?: Record<string, Record<string, unknown>> }
+			(raw) => JSON.parse(raw) as {
+				defaults?: Record<string, unknown>; dirs?: Record<string, Record<string, unknown>>;
+				overrides?: { defaults?: Record<string, string>; dirs?: Record<string, Record<string, Record<string, string>>> };
+			}
 		);
 
 	test('config changes are saved to the dirs section, keyed by directory and default branch', async () => {
@@ -9283,8 +9341,9 @@ describe('ralph-loop extension (global config store)', () => {
 		await flush();
 
 		const store = await readStore();
-		expect(Object.keys(store.dirs!)).toEqual([dir]);
-		expect(store.dirs![dir]!.default).toMatchObject({ autoMode: 'off' });
+		expect(Object.keys(store.overrides!.dirs!)).toEqual([dir]);
+		expect(store.overrides!.dirs![dir]!.default).toEqual({ autoMode: 'off' });
+		expect(store.dirs![dir]!.default).toMatchObject({ autoMode: 'on' });
 		// The legacy project file is no longer rewritten.
 		const project = JSON.parse(await readFile(join(dir, '.pi', 'ralph-loop.json'), 'utf8')) as { autoMode?: string };
 		expect(project.autoMode).toBeUndefined();
@@ -9307,7 +9366,7 @@ describe('ralph-loop extension (global config store)', () => {
 		await flush();
 
 		const store = await readStore();
-		expect(store.dirs![repo]!.feature).toMatchObject({ autoMode: 'off' });
+		expect(store.overrides!.dirs![repo]!['refs/heads/feature']).toEqual({ autoMode: 'off' });
 		expect(store.dirs![repo]!.default).toMatchObject({ autoMode: 'on' });
 	});
 
@@ -9369,7 +9428,7 @@ describe('ralph-loop extension (global config store)', () => {
 		expect(statusLine(fakeCtx.widgets)).toContain('iteration 1/8');
 	});
 
-	test('a store entry with the old rotateOn key migrates to cycleOn and is re-saved without the old key', async () => {
+	test('a store entry with rotateOn stays readable after saving an unrelated override', async () => {
 		await writeFile(autoFile(), RALPH_V1);
 		// A config saved before the rename: the per-mode policy under the old key, no cycleOn.
 		const { cycleOn: _cycleOn, ...noCycleOn } = fullConfig({ autoMode: 'on' });
@@ -9382,13 +9441,12 @@ describe('ralph-loop extension (global config store)', () => {
 		// The old-key policy is in effect for the loop…
 		expect(statusLine(fakeCtx.widgets)).toContain('cycle: budget');
 
-		// …and a save re-persists the migrated form without the old key.
+		// A save writes only the edited value and leaves the legacy policy intact.
 		await fake.commands.get('ralph')!.handler('stop --force', fakeCtx.ctx);
-		await flush();
 
 		const store = await readStore();
-		expect(store.dirs![dir]!.default).toMatchObject({ autoMode: 'off', cycleOn: { tasks: 'budget', goal: 'budget', auto: 'budget' } });
-		expect(store.dirs![dir]!.default).not.toHaveProperty('rotateOn');
+		expect(store.overrides!.dirs![dir]!.default).toEqual({ autoMode: 'off' });
+		expect(store.dirs![dir]!.default).toMatchObject({ rotateOn: { tasks: 'budget', goal: 'budget', auto: 'budget' } });
 	});
 
 	test('saving a config keeps the defaults section intact', async () => {
@@ -9407,7 +9465,7 @@ describe('ralph-loop extension (global config store)', () => {
 
 		const store = await readStore();
 		expect(store.defaults).toMatchObject({ maxIterations: 5 });
-		expect(store.dirs![dir]!.default).toMatchObject({ autoMode: 'off' });
+		expect(store.overrides!.dirs![dir]!.default).toEqual({ autoMode: 'off' });
 	});
 
 	test('the legacy project file beats the defaults section', async () => {
@@ -9503,10 +9561,11 @@ describe('ralph-loop extension (global config store)', () => {
 		await flush();
 
 		const store = await readStore();
-		expect(store.defaults).toMatchObject({ maxIterations: 7 });
+		expect(store.overrides!.defaults).toEqual({ maxIterations: '7' });
+		expect(store.defaults).toMatchObject({ maxIterations: 5 });
 		// The directory's own setting is untouched.
 		expect(store.dirs![dir]!.default).toMatchObject({ maxIterations: 8 });
-		expect(fakeCtx.notifications.at(-1)?.message).toContain('Ralph global defaults saved');
+		expect(fakeCtx.notifications.at(-1)?.message).toContain('Ralph Global setting saved');
 		// The directory has its own setting: this session keeps it.
 		expect(statusLine(fakeCtx.widgets)).toContain('iteration 1/8');
 	});
@@ -9529,12 +9588,12 @@ describe('ralph-loop extension (global config store)', () => {
 		// The directory resolves from the defaults: the change applies here too.
 		expect(statusLine(fakeCtx.widgets)).toContain('iteration 1/7');
 		const store = await readStore();
-		expect(store.defaults).toMatchObject({ maxIterations: 7 });
+		expect(store.overrides!.defaults).toEqual({ maxIterations: '7' });
 		// No directory entry was created by the defaults edit.
-		expect(store.dirs).toBeUndefined();
+		expect(store.overrides!.dirs).toBeUndefined();
 	});
 
-	test('switching the config UI scope shows the defaults section values', async () => {
+	test('config shows effective settings in rows and selected-scope settings in the editor', async () => {
 		initTheme();
 		await writeFile(autoFile(), RALPH_V1);
 		await writeStore({
@@ -9549,12 +9608,12 @@ describe('ralph-loop extension (global config store)', () => {
 		const view = await openConfigUi(fake, fakeCtx);
 		const stripAnsi = (line: string) => line.replace(/\u001b\[[0-9;]*m/g, '');
 		const maxLine = (lines: string[]) => stripAnsi(lines.find((line) => line.includes('Maximum iterations'))!);
-		// The directory scope shows the directory's values.
-		expect(maxLine(view.render(200))).toMatch(/Maximum iterations\s+8\s*│$/);
-		view.handleInput('\r'); // Save to → global defaults
-		const lines = view.render(200);
-		expect(maxLine(lines)).toMatch(/Maximum iterations\s+5\s*│$/);
-		expect(stripAnsi(lines.find((line) => line.includes('Auto mode'))!)).toMatch(/Auto mode\s+on\s*│$/);
+		expect(maxLine(view.render(200))).toMatch(/Maximum iterations\s+8 \(Directory\)/);
+		view.handleInput('\r'); // Save to → Global
+		expect(maxLine(view.render(200))).toMatch(/Maximum iterations\s+8 \(Directory\)/);
+		for (let i = 0; i < 4; i++) view.handleInput('\x1b[B');
+		view.handleInput('\r');
+		expect(stripAnsi(view.render(100).join('\n'))).toContain('Effective: 8 (Directory) · Global: 5');
 	});
 
 	test('Models keyboard edits persist independent local and global profiles across sessions and Git branches', async () => {
@@ -9580,7 +9639,7 @@ describe('ralph-loop extension (global config store)', () => {
 		const models = () => { key('\x1b[Z'); key('\x1b[Z'); };
 		setMaxIterationsInDefaults(view, '7'); // also sets scope to Global
 		models();
-		expect(rows()).toMatch(/Save to\s+global/);
+		expect(rows()).toMatch(/Save to\s+Global/);
 		down(); enter(); down(); enter(); // Global: Investigate = p/strong
 		down(); enter(); // Global: Investigate thinking = off
 		expect(rows()).toMatch(/Investigate model\s+p\/strong/);
@@ -9590,18 +9649,20 @@ describe('ralph-loop extension (global config store)', () => {
 		view = await openSession();
 		expect(rows()).toMatch(/Maximum iterations\s+7\b/);
 		models();
-		expect(rows()).toMatch(/Save to\s+local/);
+		expect(rows()).toMatch(/Save to\s+Directory/);
 		expect(rows()).toMatch(/Investigate model\s+p\/strong/); // new session falls back to Global
 		down(); enter(); down(); enter(); // Local: Investigate = p/fast
 		down(); enter(); // Local: Investigate thinking = inherit (fast only supports off)
 		key('\x1b[A'); key('\x1b[A'); enter(); // view Global again
-		expect(rows()).toMatch(/Investigate model\s+p\/strong/);
-		expect(rows()).toMatch(/Investigate thinking\s+off/);
-		enter(); // back to Local
-		expect(rows()).toMatch(/Investigate model\s+p\/fast/);
-		expect(rows()).toMatch(/Investigate thinking\s+inherit/);
+		expect(rows()).toMatch(/Investigate model\s+p\/fast \(Directory\)/);
+		expect(rows()).toMatch(/Investigate thinking\s+inherit \(Directory\)/);
+		down(); enter();
+		expect(rows()).toContain('Effective: p/fast (Directory) · Global: p/strong');
+		key('\x1b');
 		await view.fake.fire('session_shutdown', view.ui.ctx);
-		expect((await readStore()).dirs).toBeUndefined(); // Local Models did not create a Local Loop profile
+		expect((await readStore()).overrides!.dirs![dir]!['refs/heads/primary']).toEqual({
+			'worker.investigate.model': 'p/fast', 'worker.investigate.thinking': 'inherit'
+		});
 		expect(view.fake.entries.some(entry => entry.customType === 'ralph-worker-models')).toBeFalse();
 
 		git('switch', '-qc', 'other');
@@ -9626,6 +9687,28 @@ describe('ralph-loop extension (global config store)', () => {
 		expect(rows()).toMatch(/Investigate thinking\s+inherit/);
 	});
 
+	test('Session overrides in Loop and Models do not become durable when reloading an active loop', async () => {
+		const { fake, ui } = await freshLoop();
+		Object.assign(ui.ctx, { modelRegistry: { getAvailable: () => [{ provider: 'p', id: 'm', reasoning: false }] } });
+		let view = await openLoopSettings(fake, ui);
+		const input = (...keys: string[]) => keys.forEach(key => view.handleInput(key));
+		const text = () => stripVTControlCharacters(view.render(110).join('\n'));
+		input('\r', '\r'); // Session
+		input('\x1b[B', '\x1b[B', '\x1b[B', '\x1b[B', '\r', '\x15', '7', '\r');
+		expect(text()).toMatch(/Maximum iterations\s+7 \(Session\)/);
+		expect(statusLine(ui.widgets)).toContain('iteration 1/7');
+		input('\x1b[Z', '\x1b[Z', '\x1b[B', '\r', '\x1b[B', '\r');
+		expect(text()).toMatch(/Investigate model\s+p\/m \(Session\)/);
+		expect(existsSync(storePath())).toBeFalse();
+		ui.branchEntries.push(...fake.entries);
+		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+		view = await openLoopSettings(fake, ui);
+		expect(text()).toMatch(/Maximum iterations\s+10 \(Built-in\)/);
+		expect(statusLine(ui.widgets)).toContain('iteration 1/10');
+		input('\x1b[Z', '\x1b[Z');
+		expect(text()).toMatch(/Investigate model\s+inherit \(Built-in\)/);
+	});
+
 	test('settings tabs share the selected scope and display that scope’s rollover limits', async () => {
 		initTheme();
 		await writeStore({
@@ -9647,9 +9730,9 @@ describe('ralph-loop extension (global config store)', () => {
 		view.handleInput('\r');
 		view.handleInput('\t');
 		expect(text()).toContain('[Loop]');
-		expect(text()).toMatch(/Save to\s+local/);
+		expect(text()).toMatch(/Save to\s+Session/);
 		view.handleInput('\x1b[Z');
-		expect(text()).toMatch(/Auto session rollover\s+disabled/);
+		expect(text()).toMatch(/Auto session rollover\s+enabled \(Global\)/);
 	});
 
 	test('the config UI edits the per-mode cycle policies', async () => {
@@ -9668,11 +9751,9 @@ describe('ralph-loop extension (global config store)', () => {
 		await flush();
 
 		const store = await readStore();
-		expect(store.dirs![dir]!.default).toMatchObject({
-			cycleOn: { tasks: 'budget', goal: 'task', auto: 'budget' }
-		});
+		expect(store.overrides!.dirs![dir]!.default).toEqual({ cycleOnTasks: 'budget' });
 		expect(fake.entries.filter((entry) => entry.customType === 'ralph-loop-state').at(-1)!.data).toMatchObject({ cycleOn: 'budget' });
-		expect(fakeCtx.notifications.at(-1)?.message).toContain('cycle (task loop) budget');
+		expect(fakeCtx.notifications.at(-1)?.message).toContain('Ralph Directory setting saved');
 	});
 });
 
