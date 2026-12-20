@@ -704,13 +704,13 @@ describe('delegation lifecycle', () => {
 		const run = tool.execute('job', { ...params, additional: [{ ...params, question: '界'.repeat(1500) }] }, undefined,
 			(result: unknown) => updates.push(render(result)), ui.ctx);
 		await flush();
-		expect(updates.some(text => text.includes('#1 1/8 req · investigate') && text.includes('Find main'))).toBeTrue();
-		expect(updates[0]).toContain('#2 0/8 req');
+		expect(updates.some(text => text.includes('#1 1 req · investigate') && text.includes('Find main'))).toBeTrue();
+		expect(updates[0]).toContain('#2 0 req');
 		expect(updates[0]).toContain('/ralph workers');
 		reply();
 		const result = await run;
 		expect(render(result)).toContain('1 reported · 1 failed · ctrl+o details');
-		expect(render(result)).toContain('#2 0/8 req · Context limit');
+		expect(render(result)).toContain('#2 0 req · Context limit');
 		expect(render(result)).not.toContain('stale answer');
 		expect(render(result, true)).toContain('stale answer');
 		expect(render(result, true)).toContain('estimated');

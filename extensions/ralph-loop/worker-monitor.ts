@@ -1,10 +1,10 @@
 import type { Slot } from './delegation.ts';
-import { MAX_REQUESTS, MAX_TOOL_CALLS, type Assignment, type Selection, type WorkerResult, type WorkerUsage } from './worker-runner.ts';
+import type { Assignment, Selection, WorkerResult, WorkerUsage } from './worker-runner.ts';
 import type { WorkerTranscript } from './worker-transcripts.ts';
 
 export function usageLabel(usage: WorkerUsage) {
 	const cost = usage.cost == null ? 'cost unknown' : `~$${usage.cost.toFixed(5)}`;
-	return `${usage.requests}/${MAX_REQUESTS} requests · ${usage.calls}/${MAX_TOOL_CALLS} tools · ${usage.tokens ?? '?'} tokens · ${cost}`;
+	return `${usage.requests} request${usage.requests === 1 ? '' : 's'} · ${usage.calls} tool call${usage.calls === 1 ? '' : 's'} · ${usage.tokens ?? '?'} tokens · ${cost}`;
 }
 
 // Model-supplied strings are data, never terminal control sequences.
@@ -17,8 +17,6 @@ function workerIssue(result: WorkerResult) {
 	if (status === 'stale') return 'Assignment changed';
 	if (status === 'cancelled') return report === 'Worker timed out' ? 'Timed out' : 'Cancelled';
 	if (status === 'blocked') return report === 'Worker tool or file access denied' ? 'Access denied' : 'Blocked · check gaps';
-	if (report.startsWith('Worker request limit')) return 'Request limit · no report';
-	if (report.startsWith('Worker tool limit')) return 'Tool limit · no report';
 	if (report.startsWith('Worker context budget')) return 'No room for reply';
 	if (report.startsWith('Worker context')) return 'Context limit · narrow scope';
 	if (report.startsWith('Worker payload')) return 'Payload limit · narrow scope';
@@ -82,7 +80,7 @@ export class WorkerMonitor {
 			`Files: ${assignment.files.join(', ')}`, ...(assignment.writes ? [`Writes: ${assignment.writes.join(', ')}`] : [])
 		].filter(Boolean).join('\n\n'));
 		let requests = 0, calls = 0;
-		const preview = (used: number, activity: string) => `#${row.id} ${used}/${MAX_REQUESTS} req · ${activity}`;
+		const preview = (used: number, activity: string) => `#${row.id} ${used} req · ${activity}`;
 		return {
 			id: row.id, transcript,
 			preview: () => {

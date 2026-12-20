@@ -139,35 +139,22 @@ test('never invoke other tools, undeclared files or leak arbitrary provider outp
 	expect(() => assignmentText({ ...assignment, constraints: 'X'.repeat(12000) })).toThrow('too large');
 });
 
-test('request eight is report-only; even a provider returning another edit cannot spend a ninth request or run it', async () => {
-	const seen: Context[] = [];
-	let edits = 0;
-	const edit = { ...readCall('edit'), arguments: { path: 'app.ts', oldText: 'old', newText: 'new' } };
-	const result = await runWorker(provider([...Array(7).fill([readCall()]), [edit], [report]], seen), selection,
-		{ ...assignment, role: 'implement', writes: assignment.files }, async () => 'old', budget(signal), () => {}, () => { edits++; });
-	expect(seen).toHaveLength(8);
-	expect(edits).toBe(0);
-	expect(getCurrentTools(seen[6]!.messages).map(t => t.name)).toEqual(['read', 'edit']);
-	expect(getCurrentTools(seen[7]!.messages)).toEqual([]);
-	expect(result).toMatchObject({ status: 'failed', requests: 8, calls: 7, tokens: 240 });
-	expect(result.report).toContain('Worker request limit reached');
-	expect(result.report).toContain('continue directly');
-});
-
-test('the last tool allowance also triggers a report-only turn; excess batches are not partially executed', async () => {
-	for (const count of [16, 17]) {
+for (const batched of [false, true]) {
+	test(`worker counts requests and tool calls without capping either (batched: ${batched})`, async () => {
 		const seen: Context[] = [];
-		const calls = Array.from({ length: count }, (_, i) => ({ ...readCall(), id: `page-${i}` }));
-		const result = await runWorker(provider([calls, [report]], seen), selection, assignment, async () => 'short', budget(signal), () => {});
-		if (count === 16) {
-			expect(result).toMatchObject({ status: 'reported', requests: 2, calls: 16 });
-			expect(getCurrentTools(seen[1]!.messages)).toEqual([]);
-		} else {
-			expect(result).toMatchObject({ status: 'failed', requests: 1, calls: 0 });
-			expect(result.report).toContain('Worker tool limit');
-		}
-	}
-});
+		let edits = 0;
+		const reads = Array.from({ length: 17 }, (_, i) => ({ ...readCall(), id: `page-${i}`, arguments: { path: 'app.ts', offset: i + 1 } }));
+		const rounds = batched ? [reads] : reads.map(call => [call]);
+		const edit = { ...readCall('edit'), arguments: { path: 'app.ts', oldText: 'old', newText: 'new' } };
+		const result = await runWorker(provider([...rounds, [edit], [report]], seen), selection,
+			{ ...assignment, role: 'implement', writes: assignment.files }, async () => 'old', budget(signal), () => {}, () => { edits++; });
+		const requests = rounds.length + 2;
+		expect(seen).toHaveLength(requests);
+		expect(edits).toBe(1);
+		expect(getCurrentTools(seen[rounds.length]!.messages).map(t => t.name)).toEqual(['read', 'edit']);
+		expect(result).toMatchObject({ status: 'reported', requests, calls: 18, tokens: requests * 30 });
+	});
+}
 
 test('agent-core stops a sequential batch on the first denial without retrying or running a sibling call', async () => {
 	const seen: Context[] = [];

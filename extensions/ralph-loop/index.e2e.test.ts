@@ -985,23 +985,23 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await sess.prompt('/ralph stop');
 	});
 
-	test('Pi sends request eight without tools and delivers a blocked report without retrying', async () => {
+	test('Pi keeps tools available past request eight and delivers a blocked report without retrying', async () => {
 		await writeFile(join(projectDir, 'app.ts'), 'PRIVATE_WORKER_TEXT');
 		const report = JSON.stringify({ answer: 'Partial finding', evidence: ['app.ts:1'], gaps: ['Need caller'], blocked: true });
 		endpoint = startMockEndpoint([
 			toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
 			toolCallResponder('ralph_delegate', { role: 'investigate', files: ['app.ts'], question: 'Find the caller.' }, 'call_delegate'),
-			...Array.from({ length: 7 }, (_, i) => toolCallResponder('read', { path: 'app.ts' }, `call_read_${i}`)),
+			...Array.from({ length: 9 }, (_, i) => toolCallResponder('read', { path: 'app.ts' }, `call_read_${i}`)),
 			textResponder(report), textResponder('Parent will continue directly.')
 		]);
 		const sess = await workerSession();
 		await sess.prompt('/ralph start');
-		await waitFor(() => endpoint!.requests.length >= 11, 'parent receives blocked report');
-		const last = endpoint.requests[9]!;
-		expect(last.body.tools ?? []).toEqual([]);
-		expect(requestText(last)).toContain('Final request (request limit)');
+		await waitFor(() => endpoint!.requests.length >= 13, 'parent receives blocked report');
+		const last = endpoint.requests[11]!;
+		expect(last.body.tools?.map(t => (t.function as {name: string}).name)).toEqual(['read']);
 		expect(requestText(last)).toContain('PRIVATE_WORKER_TEXT');
-		const parent = requestText(endpoint.requests[10]!);
+		const parent = requestText(endpoint.requests[12]!);
+		expect(parent).toContain('10 requests · 9 tool calls');
 		expect(parent).toContain('blocked');
 		expect(parent).toContain('Need caller');
 		expect(parent).not.toContain('PRIVATE_WORKER_TEXT');
