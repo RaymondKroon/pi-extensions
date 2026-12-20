@@ -8,9 +8,10 @@ export type Role = typeof roles[number];
 const flags = { enabled: 'Delegate work', parallel: 'Parallel workers', patches: 'Allow candidate patches' };
 const limits = {
 	maxAgents: ['Maximum workers', 3, 32],
-	maxDelegationsPerTask: ['Delegations per task', 3, 100],
+	maxDelegationsPerTask: ['Delegations per task', 0, 100],
 	maxAgentRuntimeSeconds: ['Worker timeout (seconds)', 300, 3600]
 } as const;
+const minimum = (key: keyof typeof limits) => key === 'maxDelegationsPerTask' ? 0 : 1;
 const levels = ['inherit', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 type Choice = { model: string; thinking: typeof levels[number] };
 export type WorkerModels = Record<Role, Choice>;
@@ -33,7 +34,7 @@ export function workerSettings(value: unknown = {}): DelegationSettings {
 	}
 	for (const key of keys(limits)) {
 		const n = raw[key] === undefined ? limits[key][1] : raw[key];
-		if (typeof n !== 'number' || !Number.isInteger(n) || n < 1 || n > limits[key][2]) throw Error(`Invalid ${key}`);
+		if (typeof n !== 'number' || !Number.isInteger(n) || n < minimum(key) || n > limits[key][2]) throw Error(`Invalid ${key}`);
 		config[key] = n;
 	}
 	const models = object(raw.models === undefined ? {} : raw.models);
@@ -121,7 +122,7 @@ export function workerValues(settings: DelegationSettings) {
 export function applyWorkerValue(settings: DelegationSettings, id: string, value: string) {
 	const [key, field] = id.slice(prefix.length).split('.');
 	if (Object.hasOwn(flags, key!) && (value === 'enabled' || value === 'disabled')) return workerSettings({ ...settings, [key!]: value === 'enabled' });
-	if (Object.hasOwn(limits, key!)) return workerSettings({ ...settings, [key!]: Number(value) });
+	if (Object.hasOwn(limits, key!) && value.trim()) return workerSettings({ ...settings, [key!]: Number(value) });
 	const role = roles.find(r => r === key);
 	if (!role || (field !== 'model' && field !== 'thinking')) throw Error('Unknown worker setting or value');
 	return workerSettings({ ...settings, models: { ...settings.models, [role]: { ...settings.models[role], [field]: value } } });
@@ -156,11 +157,14 @@ export function workerItems(ctx: ExtensionContext, settings: DelegationSettings,
 		})),
 		...keys(limits).map((key): SettingItem => {
 			const [label, , max] = limits[key];
-			return { id: prefix + key, label, description: `Set a session limit from 1 to ${max}.`, currentValue: String(settings[key]),
-				submenu: (current, done) => numeric(`${label} (1–${max})`, current, v => {
+			const min = minimum(key);
+			const range = min === 0 ? `1–${max}, 0 for unlimited` : `1–${max}`;
+			const description = min === 0 ? `Starts per task or phase, including failures. ${range}.` : `Set a session limit from 1 to ${max}.`;
+			return { id: prefix + key, label, description, currentValue: String(settings[key]),
+				submenu: (current, done) => numeric(`${label} (${range})`, current, v => {
 					const n = Number(v);
-					if (Number.isInteger(n) && n > 0 && n <= max) return String(n);
-					ctx.ui.notify(`Enter a whole number from 1 to ${max}.`, 'error');
+					if (Number.isInteger(n) && n >= min && n <= max) return String(n);
+					ctx.ui.notify(`Enter a whole number from ${min} to ${max}.`, 'error');
 				}, done) };
 		}),
 		...roles.flatMap((role): SettingItem[] => [

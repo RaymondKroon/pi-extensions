@@ -771,6 +771,31 @@ describe('delegation lifecycle', () => {
 		expect(state()).not.toHaveProperty('workerLaunches');
 	});
 
+	test('an unlimited session overrides a saved delegation cap; clearing it restores the cap and launch count', async () => {
+		const { fake, ui, call, reply } = await workerLoop();
+		await call({ action: 'next' });
+		reply();
+		const editCap = async (session: boolean, value: string) => {
+			const view = await openLoopSettings(fake, ui);
+			for (let i = 0; i < 3; i++) view.handleInput('\t');
+			if (session) { view.handleInput('\r'); view.handleInput('\r'); }
+			for (let i = 0; i < 5; i++) view.handleInput('\x1b[B');
+			view.handleInput('\r');
+			expect(stripVTControlCharacters(view.render(110).join('\n'))).toContain('0 for unlimited');
+			view.handleInput('\x7f');
+			if (value) view.handleInput(value);
+			view.handleInput('\r');
+			const rows = stripVTControlCharacters(view.render(110).join('\n'));
+			view.handleInput('\x1b');
+			return rows;
+		};
+		await editCap(false, '3');
+		expect(await editCap(true, '0')).toMatch(/Delegations per task\s+Unlimited\s+·\s+In use: Unlimited \(Session\)/);
+		for (let i = 0; i < 4; i++) expect(await call(params, 'ralph_delegate')).toContain('reported');
+		expect(await editCap(true, '')).toMatch(/Delegations per task\s+Unset\s+·\s+In use: 3 \(Directory\)/);
+		await expect(call(params, 'ralph_delegate')).rejects.toThrow('Delegations per task: 3');
+	});
+
 	test('selected task and unchanged assignment required; reported work never increments parent iteration', async () => {
 		const { call, state, reply } = await workerLoop();
 		await expect(call(params, 'ralph_delegate')).rejects.toThrow('Select');
@@ -1008,7 +1033,7 @@ test('only the scoped store supplies model preferences, and no persisted source 
 	expect(rows).toMatch(/Parallel workers\s+Unset\s+·\s+In use: disabled \(Default\)/);
 	expect(rows).toMatch(/Allow candidate patches\s+Unset\s+·\s+In use: disabled \(Default\)/);
 	expect(rows).toMatch(/Maximum workers\s+Unset\s+·\s+In use: 3 \(Default\)/);
-	expect(rows).toMatch(/Delegations per task\s+Unset\s+·\s+In use: 3 \(Default\)/);
+	expect(rows).toMatch(/Delegations per task\s+Unset\s+·\s+In use: Unlimited \(Default\)/);
 	expect(rows).toMatch(/Worker timeout \(seconds\)\s+Unset\s+·\s+In use: 300 \(Default\)/);
 });
 

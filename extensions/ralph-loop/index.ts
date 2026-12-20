@@ -5615,9 +5615,10 @@ export default function (pi: ExtensionAPI) {
 			const key = keyFor(id);
 			const effective = resolvedValue(profiles, key);
 			const saved = overrideValue(profiles[scope], key);
+			const display = (value: string) => key === 'worker.maxDelegationsPerTask' && value === '0' ? 'Unlimited' : value;
 			return {
-				saved: saved ?? 'Unset',
-				inUse: effective ? `${effective.value} (${scopeNames[effective.scope]})` : 'None'
+				saved: display(saved ?? 'Unset'),
+				inUse: effective ? `${display(effective.value)} (${scopeNames[effective.scope]})` : 'None'
 			};
 		};
 		const items: SettingItem[] = [

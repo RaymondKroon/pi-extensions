@@ -1,11 +1,12 @@
 import { expect, test } from 'bun:test';
 import { resolveWorkerModel, workerSettings } from './delegation-settings.ts';
 
-test('disabled, serial, bounded defaults and invalid values fail closed', () => {
+test('workers default to disabled, serial and uncapped per task; invalid values fail closed', () => {
 	expect(workerSettings()).toMatchObject({ enabled: false, patches: false, parallel: false, maxAgents: 3,
-		maxDelegationsPerTask: 3, maxAgentRuntimeSeconds: 300 });
+		maxDelegationsPerTask: 0, maxAgentRuntimeSeconds: 300 });
 	for (const v of [{ enabled: 'true' }, { parallel: 1 }, { patches: [] }, { maxAgents: 0 }, { maxAgents: 1.5 },
-		{ maxAgentRuntimeSeconds: Infinity }, { maxDelegationsPerTask: null }, { models: { implement: { model: 'bad' } } }]) {
+		{ maxAgentRuntimeSeconds: Infinity }, { maxAgentRuntimeSeconds: 0 }, { maxDelegationsPerTask: null },
+		{ maxDelegationsPerTask: -1 }, { maxDelegationsPerTask: 101 }, { models: { implement: { model: 'bad' } } }]) {
 		expect(() => workerSettings(v)).toThrow();
 	}
 });

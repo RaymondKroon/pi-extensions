@@ -387,7 +387,7 @@ Each setting resolves from Session → Directory → Global → Default. The row
 | Worker control | Default | Effect |
 | --- | --- | --- |
 | Maximum workers | 3 | 1–32 simultaneous workers per Pi session, excluding the parent. Parallel off always means 1. |
-| Delegations per task | 3 | 1–100 starts per task per loop, shared by roles, including failures. Editing, moving or reopening a task keeps its count. A replacement task gets a fresh count and cannot use the old candidate. Planning and re-evaluation each have their own allowance. |
+| Delegations per task | Unlimited | Enter 1–100 to cap starts per task per loop, or 0 for unlimited. Clear the field to inherit. Saved caps still apply. All roles share the count, including failures and starts made while unlimited. Editing, moving or reopening a task keeps its count. A replacement task gets a fresh count and cannot use the old candidate. Planning and re-evaluation each have their own allowance. |
 | Worker timeout (seconds) | 300 | 1–3600 per launch, from slot reservation through setup and report delivery. Timed-out work is discarded. No automatic retries. |
 | Model / thinking per role | inherit | Select an available Pi model or use the parent's selection at dispatch. Selecting the active Pi model explicitly also uses its live thinking levels, request settings and inherited thinking. For another model, inherited thinking uses its scoped level or a supported medium setting. The picker offers only levels Pi reports for the selected model. Switching models resets an incompatible level to inherit. If availability changes later, unsupported selections block delegation. |
 

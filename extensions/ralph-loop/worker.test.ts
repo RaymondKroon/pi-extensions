@@ -330,9 +330,23 @@ for (const phase of ['dispatch', 'after read', 'before edit', 'reply']) {
 	});
 }
 
+test('default worker launches are unlimited but still count toward a later explicit cap', () => {
+	const pool = new WorkerPool();
+	const settings = workerSettings({ enabled: true });
+	let counts: LaunchCounts = {};
+	const start = () => pool.reserve(settings, 'task:1', counts, next => { counts = next; });
+	for (let i = 0; i < 101; i++) start().release();
+	expect(counts['task:1']).toBe(101);
+	settings.maxDelegationsPerTask = 3;
+	expect(start).toThrow('Delegations per task: 3');
+	settings.maxDelegationsPerTask = 0;
+	start().release();
+	expect(counts['task:1']).toBe(102);
+});
+
 test('changing concurrency limits governs starts, never evicts or refunds admitted workers', () => {
 	const pool = new WorkerPool();
-	const settings = workerSettings({ enabled: true, parallel: true, maxAgents: 2 });
+	const settings = workerSettings({ enabled: true, parallel: true, maxAgents: 2, maxDelegationsPerTask: 3 });
 	let counts: LaunchCounts = {};
 	const start = (key = 'task:1') => pool.reserve(settings, key, counts, next => { counts = next; });
 	const a = start(), b = start();
