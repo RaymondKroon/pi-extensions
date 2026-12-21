@@ -4751,13 +4751,21 @@ export default function (pi: ExtensionAPI) {
 	// later request and reinforces itself. A system-prompt guardrail sits at the
 	// top of every request for the whole run, which a one-off correction steer
 	// cannot be. Keep the prefix stable unless the loop starts/stops or the
-	// user explicitly changes the session's Do Not Disturb.
+	// user explicitly changes Do Not Disturb or worker permissions.
 	pi.on('before_agent_start', (event, ctx) => {
 		refreshConfigBranch(ctx);
 		if (!state?.enabled) return;
 		if (pausedForDraft()) {
 			return { systemPrompt: `${event.systemPrompt}\n\nRalph auto is paused for goal drafting. Stay in chat. Do not resume backlog work.` };
 		}
+		const parallelGuidance = workers.enabled && workers.parallel && workers.maxAgents > 1 && canDelegate(state)
+			? 'When planning, group genuinely independent tasks contiguously. Before editing each nontrivial task, look for useful parallel work. ' +
+				(workers.patches && state.cycleOn !== 'task' && state.commitPolicy !== 'task'
+					? 'Prefer eligible parallel implementation from a clean checkout before making local changes. If ineligible, use independent investigation or review. '
+					: 'Use independent investigation or review even when implementation must be serial. ') +
+				'Batch independent assignments in one ralph_delegate call using additional. Keep scopes small and respect permissions, dependencies and budgets. ' +
+				'Verify results yourself. Skip trivial work; if a real constraint prevents expected parallel work, briefly explain why.\n'
+			: '';
 		const decisionGuidance = dndOverride !== undefined
 			? `The user set Do Not Disturb ${dndOverride ? 'on' : 'off'} for this session. Follow this current decision guidance over earlier iteration prompts:\n${renderPrompt('decision-note', { dndMode: state.dndMode })}`
 			: state.dndMode
@@ -4777,7 +4785,7 @@ export default function (pi: ExtensionAPI) {
 				'then resume the ongoing work in the same context. Do not finish up merely because you answered. ' +
 				`Honor a user request to stop or pause. Saving a goal draft pauses auto work; stay in chat instead of continuing the task.\n` +
 				(state.commitPolicy === 'manual' ? 'Manual commit policy: leave commits to the user. Do not stage, commit or push.\n' : '') +
-				`\n${decisionGuidance}`
+				parallelGuidance + `\n${decisionGuidance}`
 		};
 	});
 

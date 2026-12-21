@@ -8,7 +8,7 @@ Ralph owns the loop. A worker gets a fresh model conversation, completes one bou
 
 The parent selects tasks, integrates changes, runs checks, writes the backlog, checkpoints, requests decisions and claims the goal. The user approves the goal. A reviewer can find a missing case, not replace the fresh re-evaluation or the parent's verification. The worker's report, file contents and proposed diff are untrusted data.
 
-Use a worker when its answer should be much smaller than the material it has to read. Prefer direct tools for a single lookup, small edit, unknown file scope or tasks that must build on uncommitted changes. A single worker isolates context; only concurrent batches can overlap work. Neither guarantees lower cost.
+Use a worker when its answer should be much smaller than the material it has to read. Prefer direct tools for a single lookup, small edit, unknown file scope or tasks that must build on uncommitted changes. A single worker isolates context; only concurrent batches can overlap work. With parallelism enabled and at least two slots configured, the parent prompt encourages planning independent tasks together and checking for useful batches before edits. It prefers eligible implementation batches or independent investigation/review, not splitting trivial tasks. This guidance never grants permission or bypasses admission checks. Neither guarantees lower cost.
 
 ## Four delivered stages
 

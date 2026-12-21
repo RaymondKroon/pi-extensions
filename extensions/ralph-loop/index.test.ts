@@ -843,6 +843,17 @@ describe('delegation lifecycle', () => {
 		} finally { view.dispose(); }
 	});
 
+	for (const parallel of [true, false]) test('parent parallel planning guidance follows worker permissions: ' + parallel, async () => {
+		const { fake, ui } = await workerLoop(parallel);
+		const prompt = await fake.fire('before_agent_start', ui.ctx, { systemPrompt: 'BASE' }) as { systemPrompt: string };
+		expect(prompt.systemPrompt.includes('one ralph_delegate call using additional')).toBe(parallel);
+		expect(prompt.systemPrompt).not.toContain('Prefer eligible parallel implementation');
+		if (parallel) {
+			expect(prompt.systemPrompt).toContain('Before editing each nontrivial task');
+			expect(prompt.systemPrompt).toContain('Verify results yourself');
+		}
+	});
+
 	test('disabled sessions do not register or prompt for workers', async () => {
 		const { fake } = await freshLoop();
 		expect(fake.tools.has('ralph_delegate')).toBeFalse();
