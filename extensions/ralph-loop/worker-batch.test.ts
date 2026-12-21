@@ -17,6 +17,16 @@ test('resolve display numbers to scoped IDs, permit shared reads but never skip 
 	expect(batchPrefix(tasks, 12, [propose('2', { dependsOn: ['9'] })]).reason).toContain('Missing prerequisite');
 });
 
+test('standalone proposals retain conflict checks without pretending to have backlog identities', () => {
+	const proposal = (file: string) => propose(file, { task: undefined, dependsOn: undefined });
+	const first = proposal('a');
+	const second = proposal('b');
+	expect(batchPrefix(undefined, undefined, [first, second]).count).toBe(2);
+	for (const change of [{ task: '2' }, { dependsOn: ['1'] }, { files: ['a.ts'] }, { writes: ['A.ts'] }, { independent: '' }, { resources: undefined }]) {
+		expect(batchPrefix(undefined, undefined, [first, { ...second, ...change }]).count).toBe(1);
+	}
+});
+
 test('disallow both read/write directions, overlapping paths, aliases and shared resources', () => {
 	for (const changes of [{ files: ['2.ts'] }, { writes: ['2.ts'] }, { writes: ['SHARED.ts'] }, { files: ['2.ts/a'] },
 		{ writes: ['a/../x'] }, { resources: ['DB'] }, { dependsOn: undefined }, { independent: ' ' }, { resources: ['*'] }, { writes: [] }]) {

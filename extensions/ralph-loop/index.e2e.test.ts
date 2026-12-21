@@ -757,6 +757,107 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await sess.prompt('/ralph stop');
 	});
 
+	test('standalone goal review lets a worker checkpoint and resume while approval stays pending', async () => {
+		const path = join(agentDir, 'ralph', 'e2e-session.ralph');
+		await writeFile(path, RALPH_GOAL_ONLY + '\nT 1 - "Finish"\nD 1\n');
+		await writeFile(join(projectDir, 'app.ts'), 'export const limit = 5;');
+		const assignment = { role: 'review', question: 'Verify the limit.', files: ['app.ts'] };
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_goal', { action: 'complete', note: 'Checked the criteria' }, 'claim'),
+			toolCallResponder('ralph_delegate', { ...assignment, role: 'implement', writes: assignment.files }, 'denied'),
+			toolCallResponder('ralph_delegate', assignment, 'review'),
+			body => toolCallResponder('read', { path: 'app.ts' }, 'first')(body)
+				.map(line => line.replace('"prompt_tokens":100', '"prompt_tokens":15000').replace('"total_tokens":110', '"total_tokens":15010')),
+			textResponder(JSON.stringify({ progress: 'Found the exported limit', next: 'Confirm its value', concern: false })),
+			body => {
+				const handle = JSON.stringify(body.messages?.at(-1)).match(/[\da-f-]{36}/)?.[0];
+				return toolCallResponder('ralph_delegate', { action: 'decide', decisions: [{ handle, action: 'continue', steer: 'Re-read the export' }] }, 'resume')(body);
+			},
+			toolCallResponder('read', { path: 'app.ts' }, 'second'),
+			textResponder(JSON.stringify({ answer: 'The limit is 5', evidence: ['app.ts:1'], gaps: [], blocked: false })),
+			textResponder('Review complete.')
+		]);
+		const sess = await workerSession({ patches: true });
+		await sess.prompt('/ralph start --goal');
+		await waitFor(() => endpoint!.requests.length >= 1, 'claim', 2500);
+		await sess.waitForIdle();
+		const claimed = Backlog.open(path).goal();
+		expect(claimed?.status).toBe('claimed');
+		await sess.prompt('Show me the checkpoint from a review worker');
+		const requests = endpoint.requests.map(requestText);
+		expect(requests[2]).toContain('only read-only workers');
+		expect(requests[4]).toContain('Context checkpoint');
+		expect(requests[5]).toContain('1 paused');
+		expect(requests[6]).toContain('Re-read the export');
+		expect(requests[6]).toContain('Found the exported limit');
+		expect(requests[6]).not.toMatch(/export const limit|Checked the criteria|Criterion one/);
+		expect(requests[7]).toContain('export const limit');
+		expect(requests[8]).toContain('The limit is 5');
+		expect(Backlog.open(path).goal()).toEqual(claimed);
+		await sess.prompt('/ralph approve');
+		expect(Backlog.open(path).goal()?.status).toBe('done');
+	});
+
+	test('standalone chat workers edit in parallel, checkpoint and integrate in proposal order without a backlog', async () => {
+		const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
+		git('init', '-q');
+		for (const file of ['a','b']) await writeFile(join(projectDir, file), file + '=1\n');
+		git('add', 'a', 'b');
+		git('-c', 'user.name=Tester', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base');
+		await writeFile(join(projectDir, '.git', 'info', 'exclude'), '.pi/\n');
+		await rm(join(agentDir, 'ralph', 'e2e-session.ralph'));
+		const proposal = (file: string) => ({
+			role: 'implement', question: 'Bump ' + file, files: [file], writes: [file], independent: 'Different package', resources: []
+		});
+		const worker: ScriptedResponder = body => {
+			const text = JSON.stringify(body.messages);
+			const path = text.includes('Bump a') ? 'a' : 'b';
+			if (text.includes('Context checkpoint')) return textResponder(JSON.stringify({ progress: 'Edited ' + path, next: 'verify', concern: false }))(body);
+			if (text.includes(path + '=2')) return textResponder(JSON.stringify({ answer: 'Changed ' + path, evidence: [path], gaps: [], blocked: false }))(body);
+			if (text.includes(path + '=1')) return toolCallResponder('edit', { path, oldText: '=1', newText: '=2' }, 'edit_' + path)(body)
+				.map(line => line.replace('"prompt_tokens":100', '"prompt_tokens":15000').replace('"total_tokens":110', '"total_tokens":15010'));
+			return toolCallResponder('read', { path }, 'read_' + path)(body);
+		};
+		const review = (action: string, index: number, id: string): ScriptedResponder => body => {
+			const handles = [...JSON.stringify(body.messages).matchAll(/Candidate ([\da-f-]{36})/g)];
+			return toolCallResponder('ralph_delegate', { action, handle: handles[index]?.[1] ?? 'missing' }, id)(body);
+		};
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_delegate', { ...proposal('a'), additional: [proposal('b')] }, 'batch'),
+			...Array<ScriptedResponder>(6).fill(worker),
+			body => {
+				const handles = JSON.stringify(body.messages?.at(-1)).match(/[\da-f-]{36}/g) ?? [];
+				const decisions = handles.map((handle, i) => ({ handle, action: 'continue', steer: i ? 'verify B' : 'verify A' })).reverse();
+				return toolCallResponder('ralph_delegate', { action: 'decide', decisions }, 'resume')(body);
+			},
+			...Array<ScriptedResponder>(4).fill(worker),
+			review('inspect', 1, 'wrong_order'), review('accept', 0, 'too_early'),
+			review('inspect', 0, 'first'), review('accept', 0, 'apply_first'),
+			toolCallResponder('bash', { command: "grep 'a=2' a" }, 'check_first'),
+			review('inspect', 1, 'second'), review('accept', 1, 'apply_second'),
+			textResponder('Parent finished.')
+		]);
+		const sess = await workerSession({ patches: true, parallel: true }, { autoMode: 'off' });
+		await sess.prompt('Delegate both changes.');
+		const requests = endpoint.requests.map(requestText);
+		expect(requests[7]).toContain('2 paused');
+		for (const text of requests.slice(8, 12)) {
+			expect(text).toContain(text.includes('Bump a') ? 'verify A' : 'verify B');
+			expect(text).not.toContain('Applied to the private candidate');
+		}
+		const final = requests.at(-1)!;
+		expect(final).toContain('proposal order');
+		expect(final).toContain('Inspect the diff');
+		expect(final.match(/Applied and checked candidate bytes/g)).toHaveLength(2);
+		expect(final).not.toContain('Task still open');
+		expect(await readFile(join(projectDir, 'a'), 'utf8')).toBe('a=2\n');
+		expect(await readFile(join(projectDir, 'b'), 'utf8')).toBe('b=2\n');
+		expect(git('diff', '--cached')).toBe('');
+		expect(await readdir(join(agentDir, 'ralph', 'worktrees'))).toEqual([]);
+		expect((await readdir(join(agentDir, 'ralph'))).filter(name => name.startsWith('e2e-session'))).toEqual([]);
+		expect(sess.sessionManager.getEntries().some(e => e.type === 'custom' && e.customType === 'ralph-loop-state')).toBeFalse();
+	}, 12000);
+
 	test('a worker edit needs inspection and explicit acceptance; only parent verifies and completes', async () => {
 		const file = join(projectDir, 'app.ts');
 		await writeFile(file, 'export const value = 1;\n');

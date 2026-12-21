@@ -640,9 +640,13 @@ describe('delegation lifecycle', () => {
 		expect(output).toMatch(/stale[\s\S]*cancelled[\s\S]*3\. skipped.*limit/);
 	});
 
-	async function checkpointBatch(firstSettled = false) {
-		const { fake, ui, call, state } = await workerLoop(true);
-		await call({ action: 'next' });
+	async function checkpointBatch(firstSettled = false, mode: 'task' | 'chat' | 'claim' | 'decision' | 'pause' = 'task') {
+		const { fake, ui, call, state } = await workerLoop(true, mode === 'claim' ?
+			'# ralph v2\n\nG "PRIVATE_GOAL" open\n\nT 1 - "Finish"\nD 1\n' : undefined);
+		if (mode === 'claim') await call({ action: 'complete', note: 'Verified' }, 'ralph_goal');
+		else if (mode === 'decision') await call({ question: 'PRIVATE_QUESTION?' }, 'ralph_request_decision');
+		else if (mode === 'task') await call({ action: 'next' });
+		else await fake.commands.get('ralph')!.handler(mode === 'pause' ? 'pause' : 'stop', ui.ctx);
 		await writeFile(join(dir, 'app.ts'), 'private page');
 		Object.assign(ui.ctx, { executeTool: async () => ({ result: { content: [{ type: 'text', text: 'private page' }] } }) });
 		const seen: string[] = [];
@@ -664,6 +668,54 @@ describe('delegation lifecycle', () => {
 		const decide = (answers = decisions) => call({ action: 'decide', decisions: answers }, 'ralph_delegate');
 		return { fake, ui, call, state, decisions, decide, seen };
 	}
+
+	for (const mode of ['chat', 'claim', 'decision', 'pause'] as const) test('standalone checkpoint and decisions: ' + mode, async () => {
+		const { fake, call, state, decisions, decide, seen } = await checkpointBatch(false, mode);
+		const before = state();
+		expect(before).toMatchObject(mode === 'chat' ? { enabled: false } : mode === 'pause' ? { paused: true } : { blocked: true });
+		const backlog = renderFile();
+		if (mode === 'claim') expect(readBacklog().goal()?.status).toBe('claimed');
+		expect(await decide(decisions.reverse())).toContain('reported');
+		expect(seen).toHaveLength(6);
+		expect(seen.join(' ')).not.toMatch(/PRIVATE_GOAL|PRIVATE_QUESTION|Task one/);
+		expect(seen.filter(text => text.includes('focus-0'))).toHaveLength(1);
+		expect(state()).toBe(before);
+		expect(renderFile()).toBe(backlog);
+		expect(fake.entries.filter(e => e.customType === 'ralph-standalone-launches').map(e => e.data)).toEqual([1, 2]);
+		await expect(decide()).rejects.toThrow('expired');
+		await expect(call(params, 'ralph_delegate')).rejects.toThrow('limit');
+		if (mode !== 'chat') {
+			await expect(call({ ...params, role: 'implement', writes: params.files }, 'ralph_delegate')).rejects.toThrow('read-only');
+			await expect(call({ action: 'accept', handle: 'fake' }, 'ralph_delegate')).rejects.toThrow('read-only');
+		}
+	});
+
+	for (const mode of ['chat', 'claim', 'decision', 'pause'] as const) test('leaving standalone scope expires checkpoints: ' + mode, async () => {
+		const { fake, ui, call, decide, seen } = await checkpointBatch(false, mode);
+		if (mode === 'decision') await call({ resolution: 'Resolved' }, 'ralph_resolve_decision');
+		else if (mode === 'claim') await call({ action: 'withdraw', note: 'More work' }, 'ralph_goal');
+		else await fake.commands.get('ralph')!.handler(mode === 'pause' ? 'resume' : 'start', ui.ctx);
+		await flush();
+		await expect(decide()).rejects.toThrow('expired');
+		expect(seen).toHaveLength(4);
+	});
+
+	test('standalone counts survive reload without granting permissions or consuming a task allowance', async () => {
+		const { fake, ui, call, reply } = await workerLoop();
+		const command = (cmd: string) => fake.commands.get('ralph')!.handler(cmd, ui.ctx);
+		await command('stop');
+		reply();
+		await expect(call({ ...params, dependsOn: ['1'] }, 'ralph_delegate')).rejects.toThrow('backlog');
+		expect(await call(params, 'ralph_delegate')).toContain('reported');
+		ui.branchEntries.push(...fake.entries);
+		await fake.fire('session_start', ui.ctx, { reason: 'reload' });
+		expect(fake.pi.getActiveTools()).not.toContain('ralph_delegate');
+		await enable(fake, ui);
+		await expect(call(params, 'ralph_delegate')).rejects.toThrow('limit');
+		await command('start');
+		await call({ action: 'next' });
+		expect(await call(params, 'ralph_delegate')).toContain('reported');
+	});
 
 	for (const mode of ['original handles', 'remaining handle', 'cancel both', 'settled sibling']) test('dashboard cancellation at checkpoint: ' + mode, async () => {
 		const { fake, ui, decisions, decide, seen } = await checkpointBatch(mode === 'settled sibling');
@@ -832,9 +884,10 @@ describe('delegation lifecycle', () => {
 		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 2 } });
 	});
 
-	test('a user follow-up is a separate charged history-only worker with no tool access or parent output', async () => {
+	for (const chat of [false, true]) test('a user follow-up is a separate charged history-only worker with no tool access or parent output, chat: ' + chat, async () => {
 		const { fake, ui, call, reply, state } = await workerLoop(true);
-		await call({ action: 'next' });
+		if (chat) await fake.commands.get('ralph')!.handler('stop', ui.ctx);
+		else await call({ action: 'next' });
 		reply();
 		await call(params, 'ralph_delegate');
 		const requests: unknown[] = [];
@@ -866,7 +919,8 @@ describe('delegation lifecycle', () => {
 			expect(JSON.stringify(requests)).toContain('PRIVATE_QUESTION');
 			expect(JSON.stringify(requests)).not.toContain('toolsAdded');
 			expect(render()).toContain('Worker tool or file access denied');
-			expect(state()).toMatchObject({ workerLaunches: { 'task:1': 2 } });
+			if (chat) expect(fake.entries.filter(e => e.customType === 'ralph-standalone-launches').at(-1)?.data).toBe(2);
+			else expect(state()).toMatchObject({ workerLaunches: { 'task:1': 2 } });
 			expect(JSON.stringify([fake.entries, fake.userMessages])).not.toContain('PRIVATE_QUESTION');
 			for (const key of ['\x1b[C', 'f', 'Too many', '\r']) view.handleInput(key);
 			expect(render()).toContain('Delegation limit reached');

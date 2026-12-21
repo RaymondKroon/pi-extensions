@@ -23,8 +23,12 @@ export interface ParentState {
 	workerLaunches?: LaunchCounts;
 }
 
-export function canDelegate(state?: ParentState): state is ParentState {
-	return !!state?.enabled && !state.paused && !state.blocked && !state.stopRequested && !state.cycleQueued && !state.cycleCheckpointing;
+// Derived from the parent, never a caller-selected escape from task checks.
+export function workerMode(state?: ParentState) {
+	if (!state?.enabled) return 'chat';
+	if (state.stopRequested) return 'handoff';
+	if (state.blocked || state.paused) return 'waiting';
+	return state.cycleQueued || state.cycleCheckpointing ? 'handoff' : 'work';
 }
 
 export function taskScope(state: ParentState) {
@@ -32,7 +36,18 @@ export function taskScope(state: ParentState) {
 }
 
 export function snapshot(state: ParentState | undefined, role: Assignment['role'], proposal?: { task?: string; dependsOn?: string[] }, prior: number[] = []) {
-	if (!canDelegate(state)) throw Error('Delegation requires an active work turn');
+	const modeNow = workerMode(state);
+	if (modeNow === 'handoff') throw Error('Wait for the Ralph handoff to finish');
+	if (!state || modeNow !== 'work') {
+		if (proposal?.task !== undefined || proposal?.dependsOn?.length || prior.length) throw Error('Standalone workers cannot target backlog tasks');
+		if (modeNow === 'waiting' && role === 'implement') throw Error('Ralph is waiting; only read-only workers are available');
+		return {
+			key: 'standalone', label: modeNow === 'chat' ? 'chat' : 'paused review',
+			constraints: 'Standalone assignment. Do not change Ralph state or act on backlog tasks.',
+			fingerprint: JSON.stringify({ standalone: modeNow }), taskId: undefined, selected: undefined,
+			dependencies: [], counts: undefined
+		};
+	}
 	const { todoPath, iteration, mode, baseline } = state;
 	const scope = taskScope(state);
 	const backlog = Backlog.open(todoPath);

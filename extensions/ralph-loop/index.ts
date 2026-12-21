@@ -49,7 +49,7 @@ import { workerView } from './worker-view.ts';
 import { WorkerPane } from './worker-zellij.ts';
 import { WorkerTranscriptPanes } from './worker-transcripts.ts';
 import { createWorkerTool, DELEGATE } from './worker-tool.ts';
-import { canDelegate } from './worker-assignment.ts';
+import { workerMode } from './worker-assignment.ts';
 import type { LaunchCounts } from './delegation.ts';
 import { applyWorkerValue, changeWorkerSetting, isWorkerModelSetting, isWorkerSetting, workerItems, workerSettings, workerValues, type WorkerModels } from './delegation-settings.ts';
 import { changeOverride, configScopes, layer, overrideValue, resolveSetting, scopeNames, storedOverrides, UNSET, type ConfigScope, type SettingOverrides } from './config-scopes.ts';
@@ -62,6 +62,7 @@ const Finding = Type.Optional(Type.Object({
 }, { description: 'Optional checkpoint evidence: a reproducible experiment and observed result, including a failed approach.' }));
 
 const STATE_TYPE = 'ralph-loop-state';
+const STANDALONE_LAUNCHES_TYPE = 'ralph-standalone-launches';
 const CONFIG_TYPE = 'ralph-loop-config';
 const DRAFT_TYPE = 'ralph-goal-draft';
 const DND_OVERRIDE_TYPE = 'ralph-dnd-override';
@@ -2498,6 +2499,7 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	let workerStatusCtx: ExtensionContext | undefined;
+	let standaloneLaunches = 0;
 	const workerPane = new WorkerPane();
 	const transcriptPanes = new WorkerTranscriptPanes();
 	const workerTool = createWorkerTool(pi, {
@@ -2507,14 +2509,22 @@ export default function (pi: ExtensionAPI) {
 		beforeLaunch: ctx => { refreshConfigBranch(ctx); },
 		activityChanged: () => { if (workerStatusCtx) updateStatus(workerStatusCtx); },
 		openTranscript: (id, role) => transcriptPanes.start(id, role),
+		standaloneLaunches: () => standaloneLaunches,
 		charge: workerLaunches => {
-			if (!canDelegate(state)) throw Error('Ralph is not running');
-			persistState({ ...state, workerLaunches });
+			if (state && workerMode(state) === 'work') {
+				persistState({ ...state, workerLaunches });
+				return;
+			}
+			// Don't arm auto, append loop state or unblock a decision for a chat launch.
+			if (workerLaunches.standalone !== standaloneLaunches + 1) throw Error('Worker scope changed');
+			standaloneLaunches = workerLaunches.standalone;
+			pi.appendEntry(STANDALONE_LAUNCHES_TYPE, standaloneLaunches);
 		}
 	});
 
 	const persistState = (next: RalphState) => {
-		if (!canDelegate(next) || next.iteration !== state?.iteration || next.todoPath !== state?.todoPath) workerTool.cancel();
+		if (workerMode(next) !== workerMode(state) || next.iteration !== state?.iteration || next.todoPath !== state?.todoPath ||
+			next.blockedItem !== state?.blockedItem || next.paused !== state?.paused) workerTool.cancel();
 		state = next;
 		workerTool.revalidatePaused();
 		pi.appendEntry(STATE_TYPE, next);
@@ -4440,6 +4450,7 @@ export default function (pi: ExtensionAPI) {
 		// after the walk. Legacy entries carry full-text backlog snapshots that
 		// normalization rebuilds into the compact form — normalizing every entry
 		// would re-parse the whole backlog history for nothing.
+		standaloneLaunches = 0;
 		let lastStateData: unknown;
 		let savedDraft: GoalDraft | undefined;
 		for (const entry of ctx.sessionManager.getBranch()) {
@@ -4459,6 +4470,9 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (entry.customType === DND_OVERRIDE_TYPE) dndOverride = typeof entry.data === 'boolean' ? entry.data : undefined;
 			if (entry.customType === AUTO_OVERRIDE_TYPE) autoOverride = isAutoMode(entry.data) ? entry.data : undefined;
+			if (entry.customType === STANDALONE_LAUNCHES_TYPE && typeof entry.data === 'number' && Number.isSafeInteger(entry.data)) {
+				standaloneLaunches = Math.max(standaloneLaunches, entry.data);
+			}
 			if (entry.customType === STATE_TYPE && isRalphState(entry.data)) {
 				lastStateData = entry.data;
 			}
@@ -4763,7 +4777,7 @@ export default function (pi: ExtensionAPI) {
 		if (pausedForDraft()) {
 			return { systemPrompt: `${event.systemPrompt}\n\nRalph auto is paused for goal drafting. Stay in chat. Do not resume backlog work.` };
 		}
-		const parallelGuidance = workers.enabled && workers.parallel && workers.maxAgents > 1 && canDelegate(state)
+		const parallelGuidance = workers.enabled && workers.parallel && workers.maxAgents > 1 && workerMode(state) === 'work'
 			? 'When planning, group genuinely independent tasks contiguously. Before editing each nontrivial task, look for useful parallel work. ' +
 				(workers.patches && state.cycleOn !== 'task' && state.commitPolicy !== 'task'
 					? 'Prefer eligible parallel implementation from a clean checkout before making local changes. If ineligible, use independent investigation or review. '

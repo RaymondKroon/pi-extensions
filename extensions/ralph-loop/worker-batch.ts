@@ -30,18 +30,21 @@ export function prerequisiteIds(tasks: Task[], numbers: string[]) {
 
 /** Admit only the verified prefix. No task selection changes, graph inference,
  * automatic scheduling or promises of semantic independence. */
-export function batchPrefix(tasks: Task[], selected: number | undefined, proposals: Proposal[]) {
-	const open = tasks.filter(t => !t.done && !t.title.startsWith('Findings: '));
+export function batchPrefix(tasks: Task[] | undefined, selected: number | undefined, proposals: Proposal[]) {
+	const open = tasks?.filter(t => !t.done && !t.title.startsWith('Findings: '));
 	const taken: { number: string; access: Access[]; resources: string[] }[] = [];
 	for (const [i, proposal] of proposals.entries()) {
 		const { task, files, writes, dependsOn, resources, independent } = proposal;
 		try {
-			if (!task || !/^[1-9]\d*$/.test(task) || !writes?.length || !dependsOn || !resources || !independent?.trim()) {
-				throw Error('Missing task, writes, prerequisites, resources or independence rationale');
+			if (!writes?.length || !resources || !independent?.trim()) {
+				throw Error('Missing writes, resources or independence rationale');
 			}
-			const target = tasks[Number(task) - 1];
-			if (!target || target !== open[i] || (!i && target.id !== selected)) throw Error(`Expected the next selected backlog sequence, not #${task}`);
-			prerequisiteIds(tasks, dependsOn);
+			if (tasks) {
+				if (!task || !/^[1-9]\d*$/.test(task) || !dependsOn) throw Error('Missing task or prerequisites');
+				const target = tasks[Number(task) - 1];
+				if (!target || target !== open?.[i] || (!i && target.id !== selected)) throw Error(`Expected the next selected backlog sequence, not #${task}`);
+				prerequisiteIds(tasks, dependsOn);
+			} else if (task !== undefined || dependsOn?.length) throw Error('Standalone workers cannot target backlog tasks');
 			const normalized = resources.map(r => r.trim().toLowerCase());
 			if (normalized.some(r => !/^[a-z0-9][a-z0-9:_.-]*$/.test(r))) throw Error('Name each exclusive resource precisely');
 			const access = [...files, ...writes].map(file => ({ path: workspacePath(file).toLowerCase(), write: writes.includes(file) }));
@@ -54,7 +57,7 @@ export function batchPrefix(tasks: Task[], selected: number | undefined, proposa
 					if (conflict) throw Error(`File conflict with #${sibling.number}: ${conflict.path}`);
 				}
 			}
-			taken.push({ number: task, access, resources: normalized });
+			taken.push({ number: task ?? String(i + 1), access, resources: normalized });
 		} catch (error) {
 			return { count: i, reason: (error as Error).message };
 		}

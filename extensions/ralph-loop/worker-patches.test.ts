@@ -237,7 +237,7 @@ for (const phase of ['setup', 'candidate', 'delivery', 'success', 'resume', 'inv
 				registerTool: (tool: { execute: typeof run }) => { run = tool.execute; }, on: () => {},
 				getAllTools: () => [{ name: 'read', sourceInfo: { source: 'builtin' } }]
 			} as never, {
-				settings: () => settings,
+				settings: () => settings, standaloneLaunches: () => 0,
 				charge: () => { charged++; },
 				state: () => ({ todoPath, enabled: true, activeTaskId: 1, activeTaskTitle: 'Edit', mode: 'tasks', iteration: 1,
 					paused: false, blocked: false, stopRequested: false, cycleQueued: false, cycleCheckpointing: false,

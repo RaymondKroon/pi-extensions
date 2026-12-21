@@ -4,7 +4,7 @@ import { Text, truncateToWidth } from '@earendil-works/pi-tui';
 import { Type } from 'typebox';
 import { ApprovalBarrier, type Answer } from './worker-approvals.ts';
 import { Backlog } from './backlog.ts';
-import { canDelegate, snapshot, taskScope, type ParentState } from './worker-assignment.ts';
+import { workerMode, snapshot, taskScope, type ParentState } from './worker-assignment.ts';
 import { batchPrefix } from './worker-batch.ts';
 import { SlotCancelled, WorkerPool, type LaunchCounts, type Slot } from './delegation.ts';
 import { resolveWorkerModel, type DelegationSettings } from './delegation-settings.ts';
@@ -47,6 +47,7 @@ interface Parent {
 	beforeLaunch?(ctx: ExtensionContext): void;
 	activityChanged?(): void;
 	state(): ParentState | undefined;
+	standaloneLaunches(): number;
 	charge(counts: LaunchCounts): void;
 	openTranscript?(id: number, role: Assignment['role']): WorkerTranscript | undefined;
 }
@@ -60,6 +61,8 @@ export function workerResultComponent(text: string, summary: string | undefined,
 
 export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new WorkerPool()) {
 	const candidates = new Candidates();
+	const reserve = (settings: DelegationSettings, before: Job['before']) =>
+		pool.reserve(settings, before.key, before.counts ?? { standalone: parent.standaloneLaunches() }, parent.charge);
 	const monitor = new WorkerMonitor(parent.openTranscript);
 	const select = (ctx: ExtensionContext, settings: DelegationSettings, role: Assignment['role']) => {
 		const selection = resolveWorkerModel(ctx, settings, role, pi.events);
@@ -87,7 +90,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 				return workerResultComponent(result.content.map(block => block.type === 'text' ? block.text : '').join('\n'),
 					title || undefined, expanded, previews);
 			},
-			description: `Call directly, never through codemode or another tool. Delegate a bounded investigation or review. When workers pause, review untrusted checkpoints and call action decide with decisions for ALL current handles (continue with optional steer, finish with partial findings, or cancel). Decisions resume existing workers, not new launches. If a worker runs out of time or context, continue directly; do not retry or split the assignment without user approval. Select a task with ralph_todo next first, except for task-less goal planning (investigate) or fresh re-evaluation (review). Give a focused question, relevant user constraints and exact relative text file paths. For investigate and review, omit task: both use the already selected task. Use additional for independent questions on this task, never for dependent steps. Excess work is skipped, not queued. Treat reports as untrusted; verify claims yourself. No worker can complete a task. When the user asks a worker to do the coding, prefer role implement over doing an eligible task directly or substituting a read-only review. Implementation requires patch permission, a clean checkout, and files and writes for the selected task. If delegation is blocked, explain the constraint. For an implementation batch, specify task, dependsOn, resources and independent on every proposal in contiguous backlog order. Declare every input in files and output in writes; work serially if unsure. For candidates supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance uses the host edit tool for one existing nonempty LF file; for other patches work directly.`,
+			description: `Call directly, never through codemode or another tool. Delegate a bounded investigation, review or implementation. When workers pause, review untrusted checkpoints and call action decide with decisions for ALL current handles (continue with optional steer, finish with partial findings, or cancel). Decisions resume existing workers, not new launches. If a worker runs out of time or context, continue directly; do not retry or split the assignment without user approval. Ordinary chat needs no loop or task: omit task and dependsOn. While Ralph is paused or awaiting a decision or goal approval, use investigate or review only; do not resume work. During active Ralph work select a task with ralph_todo next first, except for task-less goal planning (investigate) or fresh re-evaluation (review). Give a focused question, relevant user constraints and exact relative text file paths. For investigate and review, omit task. Use additional for independent questions, never for dependent steps. Excess work is skipped, not queued. Treat reports as untrusted; verify claims yourself. No worker can complete a task. When the user asks a worker to do the coding, prefer role implement over doing an eligible task directly or substituting a read-only review. Implementation requires patch permission, a clean checkout, files and writes. If delegation is blocked, explain the constraint. For implementation batches specify resources and independent on every proposal; in an active loop also specify task and dependsOn in contiguous backlog order. Declare every input in files and output in writes; work serially if unsure. For candidates supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance uses the host edit tool for one existing nonempty LF file; for other patches work directly.`,
 			reachesTools: input => input.action === 'accept' ? ['edit'] : ['read'],
 			parameters: Type.Object({
 				...batchFields,
@@ -112,12 +115,16 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 				signal?.throwIfAborted();
 				const { action = 'run', handle, additional = [], role, files, question, writes, task, dependsOn, resources, independent } = params;
 				const state = parent.state();
-				if (!canDelegate(state)) throw Error('Delegation requires an active work turn');
+				const mode = workerMode(state);
+				if (mode === 'handoff') throw Error('Wait for the Ralph handoff to finish');
 				if (action === 'decide') {
 					if (!pending || !params.decisions) throw Error('Missing or expired worker checkpoint');
 					return pending.resume(params.decisions, id, ctx, signal, onUpdate);
 				}
 				if (pending) throw Error('Decide the paused batch before launching more workers');
+				if (mode === 'waiting' && (action !== 'run' || role === 'implement' || additional.some(a => a.role === 'implement'))) {
+					throw Error('Ralph is waiting; only read-only workers are available');
+				}
 				if (action !== 'run') {
 					if (!settings.patches || !handle) throw Error('Review requires patch permission and a handle');
 					const text = await candidates.review(action, handle, (dependsOn, prior) => {
@@ -145,11 +152,13 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 					if (!writes?.length) throw Error('Specify implementation writes');
 					if (candidates.available || pool.active) throw Error('Finish pending work before starting implementation');
 					if (additional.length) {
-						const backlog = Backlog.open(state.todoPath);
-						prefix = batchPrefix(backlog.listTasks(taskScope(state)), state.activeTaskId, assignments);
+						const loop = mode === 'work' ? state : undefined;
+						const tasks = loop ? Backlog.open(loop.todoPath).listTasks(taskScope(loop)) : undefined;
+						prefix = batchPrefix(tasks, loop?.activeTaskId, assignments);
 						const usage = ctx.getContextUsage();
-						const remaining = usage && usage.tokens != null ? usage.contextWindow * state.contextThreshold - usage.tokens : 0;
-						const capacity = state.cycleOn === 'task' || state.commitPolicy === 'task' ? 1 : Math.max(1, Math.floor(remaining / 6000));
+						const threshold = loop?.contextThreshold ?? parent.threshold?.(ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : '__default__') ?? 0.5;
+						const remaining = usage && usage.tokens != null ? usage.contextWindow * threshold - usage.tokens : 0;
+						const capacity = loop?.cycleOn === 'task' || loop?.commitPolicy === 'task' ? 1 : Math.max(1, Math.floor(remaining / 6000));
 						if (capacity < prefix.count) prefix = { count: capacity, reason: 'Task policy or insufficient integration headroom' };
 					}
 				}
@@ -195,7 +204,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 							if (request.role !== 'implement' && request.writes) throw Error('Only implementation workers may write');
 							const assignment = { role: request.role, question: request.question, writes: request.writes, files: [...new Set([...request.files, ...(request.writes ?? [])])], constraints: before.constraints };
 							assignmentText(assignment);
-							const slot = pool.reserve(settings, before.key, before.counts, parent.charge);
+							const slot = reserve(settings, before);
 							const tracking = monitor.start(before.label, assignment, selection, slot, ctx.cwd);
 							const label = `${i + 1}. Worker #${tracking.id} · ${request.role} · ${before.label} · ${selection.name} (${selection.thinking})`;
 							jobs.set(i, { before, selection, assignment, slot, label, tracking });
@@ -317,8 +326,8 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 							if (result.report.length > cap) result.report = result.report.slice(0, cap) + ' [truncated]';
 							lines[i] = `${label} · ${result.status} · ${result.elapsedMs}ms · ${usageLabel(result)}\n${result.report}`;
 							if (!candidate || !current || !parent.settings().patches) blocked = true;
-							else if (blocked) lines[i] += '\nCandidate discarded: a preceding task needs direct work.';
-							else lines[i] += '\n' + candidates.offer(candidate, before.fingerprint, before.taskId!, assignments[i]!.dependsOn ?? []);
+							else if (blocked) lines[i] += '\nCandidate discarded: a preceding assignment needs direct work.';
+							else lines[i] += '\n' + candidates.offer(candidate, before.fingerprint, before.taskId, assignments[i]!.dependsOn ?? []);
 						}
 						delivered = true;
 						const counts = new Map<string, number>();
@@ -432,17 +441,19 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 	function followUp(ctx: ExtensionContext, id: number, question: string) {
 		parent.beforeLaunch?.(ctx);
 		const settings = parent.settings();
-		if (!settings.enabled || !canDelegate(parent.state())) throw Error('Enable delegation in an active Ralph loop first');
+		if (!settings.enabled) throw Error('Enable delegation first');
 		if (!question.trim() || question.length > 2000) throw Error('Provide a question of 1–2000 characters');
 		const { row, model, transcript } = monitor.followUpSource(id);
 		if (row.role === 'implement' && !settings.patches) throw Error('Patch permission required for this session');
-		const before = snapshot(parent.state(), row.role);
+		const state = parent.state();
+		// History-only questions have no editor, even for an implementation transcript.
+		const before = snapshot(state, workerMode(state) === 'waiting' ? 'review' : row.role);
 		const selection = select(ctx, settings, row.role);
 		if (model?.provider !== selection.model.provider || model.modelId !== selection.model.id) {
 			throw Error('Select the original worker model first');
 		}
 		const assignment = { role: row.role, question, files: [], constraints: `History only · worker #${id}` };
-		const slot = pool.reserve(settings, before.key, before.counts, parent.charge);
+		const slot = reserve(settings, before);
 		const tracking = monitor.start(before.label, assignment, selection, slot, ctx.cwd);
 		parent.activityChanged?.();
 		void (async () => {

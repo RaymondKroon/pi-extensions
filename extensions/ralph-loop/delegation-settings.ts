@@ -169,7 +169,7 @@ export function workerItems(ctx: ExtensionContext, settings: DelegationSettings,
 			const [label, , max] = limits[key];
 			const min = minimum(key);
 			const range = min === 0 ? `1–${max}, 0 for unlimited` : `1–${max}`;
-			const description = min === 0 ? `Starts per task or phase, including failures. ${range}.` : `Set a session limit from 1 to ${max}.`;
+			const description = min === 0 ? `Starts per task or phase; standalone starts share a session cap. ${range}.` : `Set a session limit from 1 to ${max}.`;
 			return { id: prefix + key, label, description, currentValue: String(settings[key]),
 				submenu: (current, done) => numeric(`${label} (${range})`, current, v => {
 					const n = Number(v);

@@ -60,7 +60,7 @@ type Editor = (cwd: string, change: Change, revalidate: () => void) => Promise<v
 interface Pending {
 	candidate: Candidate;
 	fingerprint: string;
-	taskId: number;
+	taskId: number | undefined;
 	dependsOn: string[];
 	inspected: boolean;
 }
@@ -78,7 +78,7 @@ export class Candidates {
 		this.prior = [];
 	}
 
-	offer(candidate: Candidate, fingerprint: string, taskId: number, dependsOn: string[]) {
+	offer(candidate: Candidate, fingerprint: string, taskId: number | undefined, dependsOn: string[]) {
 		this.pending.push({ candidate, fingerprint, taskId, dependsOn, inspected: false });
 		return `Candidate ${candidate.handle} (${candidate.changes.map(c => c.path).join(', ')}). No checkout changes. Use action inspect with this handle, then explicitly accept or discard.`;
 	}
@@ -91,7 +91,7 @@ export class Candidates {
 			this.clear();
 			return 'Remaining candidates discarded. Unfinished tasks are still open.';
 		}
-		if (pending.candidate.handle !== handle) throw Error('Inspect and integrate in backlog order');
+		if (pending.candidate.handle !== handle) throw Error(pending.taskId === undefined ? 'Inspect and integrate in proposal order' : 'Inspect and integrate in backlog order');
 		const { candidate, fingerprint } = pending;
 		if (action === 'accept' && !pending.inspected) throw Error('Inspect the diff before accepting');
 		this.applying = true;
@@ -121,10 +121,14 @@ export class Candidates {
 			await checkApplied(candidate, this.integrated);
 			checkTask();
 			this.pending.shift();
-			this.prior.push(pending.taskId);
+			if (pending.taskId !== undefined) this.prior.push(pending.taskId);
 			this.integrated.push(...candidate.changes);
 			const next = this.pending[0];
 			if (!next) this.clear();
+			if (pending.taskId === undefined) {
+				return 'Applied and checked candidate bytes, unstaged. Verify the integrated checkout now.' +
+					(next ? ` If checks pass, inspect ${next.candidate.handle} next; otherwise discard remaining candidates.` : '');
+			}
 			return 'Applied and checked candidate bytes, unstaged. Task still open. Run relevant checks in the integrated checkout now. Only complete with a verification note after they pass. On failure keep the task open, checkpoint and fix directly. Follow the parent commit policy.' +
 				(next ? ` After completion, use ralph_todo next, then inspect ${next.candidate.handle}. Discard remaining candidates if checks fail or the base changes.` : ' Run the combined regression checks before finishing.');
 		} catch (error) {
