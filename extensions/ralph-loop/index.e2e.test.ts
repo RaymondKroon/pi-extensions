@@ -757,6 +757,41 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await sess.prompt('/ralph stop');
 	});
 
+	test('delegate advertises a valid read example and corrects missing files and task together before dispatch', async () => {
+		const read = { role: 'review', question: 'Check the parser.' };
+		const valid = { ...read, files: ['src/parser.ts'] };
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_delegate', { ...read, task: '1' }, 'both'),
+			toolCallResponder('ralph_delegate', { ...valid, task: '1' }, 'task'),
+			toolCallResponder('ralph_delegate', { ...valid, additional: [{ ...valid, task: '2' }] }, 'sibling'),
+			toolCallResponder('ralph_delegate', valid, 'corrected'),
+			textResponder(JSON.stringify({ answer: 'Reviewed', evidence: [], gaps: [], blocked: false })),
+			textResponder('Parent finished.')
+		]);
+		const sess = await workerSession({ parallel: true });
+		await sess.prompt('Delegate a parser review.');
+		const requests = endpoint.requests;
+		const tools = requests[0]!.body.tools as { function: { name: string; description: string; parameters: unknown } }[];
+		const tool = tools.find(t => t.function.name === 'ralph_delegate')!.function;
+		expect(tool.description).toContain('"role":"review"');
+		expect(tool.description).toContain('"files":["src/parser.ts"]');
+		expect(tool.parameters).toMatchObject({
+			type: 'object',
+			properties: {
+				files: { description: expect.stringContaining('Required to run') },
+				task: { description: expect.stringContaining('implementation only') },
+				additional: { items: { required: expect.arrayContaining(['files']) } }
+			}
+		});
+		const last = (i: number) => requests[i]!.body.messages!.at(-1)!.content;
+		expect(last(1)).toMatch(/Provide files.*Omit task.*Example:/);
+		expect(last(2)).toContain('Omit task');
+		expect(last(2)).not.toContain('selected task');
+		expect(last(3)).toContain('additional[0]: Omit task');
+		expect(last(5)).toContain('Reviewed');
+		expect(sess.sessionManager.getEntries().filter(e => e.type === 'custom' && e.customType === 'ralph-standalone-launches')).toHaveLength(1);
+	});
+
 	test('standalone goal review lets a worker checkpoint and resume while approval stays pending', async () => {
 		const path = join(agentDir, 'ralph', 'e2e-session.ralph');
 		await writeFile(path, RALPH_GOAL_ONLY + '\nT 1 - "Finish"\nD 1\n');

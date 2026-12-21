@@ -1021,6 +1021,24 @@ describe('delegation lifecycle', () => {
 		await expect(call(params, 'ralph_delegate')).rejects.toThrow('Delegations per task: 3');
 	});
 
+	test('malformed delegate calls do not charge the selected task or launch valid siblings', async () => {
+		const { call, state, reply, signal } = await workerLoop();
+		await call({ action: 'next' });
+		const run = (input: Record<string, unknown>) => call(input, 'ralph_delegate');
+		await expect(run({ ...params, files: [], task: '1' })).rejects.toThrow(/Provide files.*Omit task/);
+		await expect(run({ ...params, task: '1' })).rejects.toThrow('Omit task');
+		await expect(run({ ...params, additional: [{ ...params, files: [] }] })).rejects.toThrow('additional[0]: Provide files');
+		await expect(run({ ...params, additional: [{ ...params, writes: params.files }] })).rejects.toThrow('additional[0]: Omit writes');
+		await expect(run({ role: 'implement', question: 'Fix' })).rejects.toThrow('Provide files, writes');
+		await expect(run({ ...params, action: 'accept', handle: 'fake' })).rejects.toThrow('Use only action "accept" and handle');
+		await expect(run({ ...params, action: 'decide', decisions: [] })).rejects.toThrow('Use only action "decide" and decisions');
+		expect(signal()).toBeUndefined();
+		expect(state()).not.toHaveProperty('workerLaunches');
+		reply();
+		expect(await run(params)).toContain('reported');
+		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 1 } });
+	});
+
 	test('selected task and unchanged assignment required; reported work never increments parent iteration', async () => {
 		const { call, state, reply } = await workerLoop();
 		await expect(call(params, 'ralph_delegate')).rejects.toThrow('Select');

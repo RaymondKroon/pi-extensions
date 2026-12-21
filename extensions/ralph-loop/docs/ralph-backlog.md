@@ -431,7 +431,7 @@ Use Pi with model-only tool exposure, nested permission checks (tested with 1.10
 
 ### Investigate or review
 
-In an active loop, select work with `ralph_todo {"action":"next"}` first. Give the worker a question, relevant user constraints and exact workspace-relative text file paths. It receives no chat history. Use `additional` only for independent questions; the batch waits and reports in input order. For example:
+Each read assignment takes exactly `role`, `question` and `files`. Locate 1–16 workspace-relative text files first; workers cannot discover files or infer them from the chat. Put user constraints in `question`. **Never pass `task` to investigate or review**, even when a loop task is selected. During loop execution, use `ralph_todo {"action":"next"}` first and Ralph supplies that task automatically. Ordinary chat and approval questions need no task. Use `additional` only for independent questions; the batch waits and reports in input order. For example:
 
 ```json
 {
