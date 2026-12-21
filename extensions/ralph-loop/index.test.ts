@@ -9872,6 +9872,38 @@ describe('ralph-loop extension (global config store)', () => {
 		expect(rows()).toMatch(/Investigate thinking\s+inherit/);
 	});
 
+	test('Model overrides help and loop status follow the active provider/model and default fallback', async () => {
+		const { fake, ui, state } = await freshLoop();
+		const model = { provider: 'openai', id: 'gpt-4o', contextWindow: 128000 };
+		const other = { ...model, provider: 'other' };
+		Object.assign(ui.ctx, { model, modelRegistry: { getAvailable: () => [model, other] } });
+		const view = await openLoopSettings(fake, ui);
+		const input = (...keys: string[]) => keys.forEach(key => view.handleInput(key));
+		const text = () => stripVTControlCharacters(view.render(90).join('\n'));
+		const down = '\x1b[B';
+		input('\t', down, down, down, down, down, '\r', '\r');
+		expect(text()).toContain('Search available models');
+		input('openai', '\r', '\x15', '67', '\r');
+		expect(text()).toMatch(/Model overrides\s+1 configured/);
+		const check = (provider: string, percent: number, source: string) => {
+			expect(text()).not.toContain('In use: None');
+			expect(text()).toContain(`In use: ${percent}% (${source}) for ${provider}/gpt-4o`);
+			expect(statusLine(ui.widgets)).toContain(`10% / ${percent}%`);
+			expect(state()).toMatchObject({ contextThreshold: percent / 100 });
+		};
+		check('openai', 67, 'Directory');
+		for (const next of [other, model]) {
+			Object.assign(ui.ctx, { model: next });
+			await fake.fire('model_select', ui.ctx, { model: next });
+			if (next === other) check('other', 50, 'Default');
+			else check('openai', 67, 'Directory');
+		}
+		input('\r', down, '\r', '\x15', '\r'); // clear the Directory override
+		expect(text()).toMatch(/Model overrides\s+0 configured/);
+		check('openai', 50, 'Default');
+		await fake.fire('session_shutdown', ui.ctx);
+	});
+
 	test('Session overrides in Loop and Models do not become durable when reloading an active loop', async () => {
 		const { fake, ui } = await freshLoop();
 		Object.assign(ui.ctx, { modelRegistry: { getAvailable: () => [{ provider: 'p', id: 'm', reasoning: false }] } });

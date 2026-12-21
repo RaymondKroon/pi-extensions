@@ -5845,7 +5845,11 @@ export default function (pi: ExtensionAPI) {
 			},
 			{
 				id: 'contextModels', label: 'Model overrides', currentValue: '',
-				description: 'Search all models, edit a percentage or clear it to remove the override in this scope.',
+				get description() {
+					const model = modelConfigKey(ctx);
+					const active = safeModel(model) ? `In use: ${detail(thresholdPrefix + model).inUse} for ${model}. ` : '';
+					return active + 'Search all models, edit a percentage or clear it to remove the override in this scope.';
+				},
 				submenu: (_, done) => contextModels(
 					ctx.modelRegistry.getAvailable().map(m => `${m.provider}/${m.id}`).filter(safeModel).sort(), configured(),
 					model => detail(thresholdPrefix + model), thresholdEditor,
@@ -5875,7 +5879,7 @@ export default function (pi: ExtensionAPI) {
 			}
 		};
 		for (const item of items) {
-			if (item.id === 'scope') continue;
+			if (item.id === 'scope' || item.id === 'contextModels') continue;
 			const description = Object.getOwnPropertyDescriptor(item, 'description');
 			Object.defineProperty(item, 'description', {
 				get: () => `In use: ${detail(item.id).inUse}. ${description?.get?.call(item) ?? description?.value ?? ''}`,
