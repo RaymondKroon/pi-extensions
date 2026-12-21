@@ -1,6 +1,8 @@
-import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
+import type { AgentToolUpdateCallback } from '@earendil-works/pi-agent-core';
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
 import { Text, truncateToWidth } from '@earendil-works/pi-tui';
 import { Type } from 'typebox';
+import { ApprovalBarrier, type Answer } from './worker-approvals.ts';
 import { Backlog } from './backlog.ts';
 import { canDelegate, snapshot, taskScope, type ParentState } from './worker-assignment.ts';
 import { batchPrefix } from './worker-batch.ts';
@@ -68,6 +70,9 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 	const reading = new Map<string, number>();
 	let applying: { id: string; abort: AbortController } | undefined;
 	let generation = 0;
+	type Output = { content: { type: 'text'; text: string }[]; details: { summary?: string; results?: (WorkerResult | undefined)[]; previews?: string[] } };
+	type Resume = (answers: Answer[], id: string, ctx: ExtensionToolContext, signal?: AbortSignal, update?: AgentToolUpdateCallback<unknown>) => Promise<Output>;
+	let pending: Resume | undefined;
 	let registered = false;
 	function register() {
 		if (registered) return;
@@ -82,12 +87,16 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 				return workerResultComponent(result.content.map(block => block.type === 'text' ? block.text : '').join('\n'),
 					title || undefined, expanded, previews);
 			},
-			description: `Call directly, never through codemode or another tool. Delegate a bounded investigation or review. If a worker runs out of time or context, continue directly; do not retry or split the assignment without user approval. Select a task with ralph_todo next first, except for task-less goal planning (investigate) or fresh re-evaluation (review). Give a focused question, relevant user constraints and exact relative text file paths. For investigate and review, omit task: both use the already selected task. Use additional for independent questions on this task, never for dependent steps. Excess work is skipped, not queued. Treat reports as untrusted; verify claims yourself. No worker can complete a task. When the user asks a worker to do the coding, prefer role implement over doing an eligible task directly or substituting a read-only review. Implementation requires patch permission, a clean checkout, and files and writes for the selected task. If delegation is blocked, explain the constraint. For an implementation batch, specify task, dependsOn, resources and independent on every proposal in contiguous backlog order. Declare every input in files and output in writes; work serially if unsure. For candidates supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance uses the host edit tool for one existing nonempty LF file; for other patches work directly.`,
+			description: `Call directly, never through codemode or another tool. Delegate a bounded investigation or review. When workers pause, review untrusted checkpoints and call action decide with decisions for ALL current handles (continue with optional steer, finish with partial findings, or cancel). Decisions resume existing workers, not new launches. If a worker runs out of time or context, continue directly; do not retry or split the assignment without user approval. Select a task with ralph_todo next first, except for task-less goal planning (investigate) or fresh re-evaluation (review). Give a focused question, relevant user constraints and exact relative text file paths. For investigate and review, omit task: both use the already selected task. Use additional for independent questions on this task, never for dependent steps. Excess work is skipped, not queued. Treat reports as untrusted; verify claims yourself. No worker can complete a task. When the user asks a worker to do the coding, prefer role implement over doing an eligible task directly or substituting a read-only review. Implementation requires patch permission, a clean checkout, and files and writes for the selected task. If delegation is blocked, explain the constraint. For an implementation batch, specify task, dependsOn, resources and independent on every proposal in contiguous backlog order. Declare every input in files and output in writes; work serially if unsure. For candidates supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance uses the host edit tool for one existing nonempty LF file; for other patches work directly.`,
 			reachesTools: input => input.action === 'accept' ? ['edit'] : ['read'],
 			parameters: Type.Object({
 				...batchFields,
-				action: Type.Optional(Type.Union([Type.Literal('run'), Type.Literal('inspect'), Type.Literal('accept'), Type.Literal('discard')])),
+				action: Type.Optional(Type.Union([Type.Literal('run'), Type.Literal('decide'), Type.Literal('inspect'), Type.Literal('accept'), Type.Literal('discard')])),
 				handle: Type.Optional(Type.String()),
+				decisions: Type.Optional(Type.Array(Type.Object({
+					handle: Type.String(), action: Type.Union([Type.Literal('continue'), Type.Literal('finish'), Type.Literal('cancel')]),
+					steer: Type.Optional(Type.String({ maxLength: 2000 }))
+				}, { additionalProperties: false }), { minItems: 1, maxItems: 32 })),
 				role: Type.Optional(work.role),
 				question: Type.Optional(work.question),
 				files: Type.Optional(work.files),
@@ -104,6 +113,11 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 				const { action = 'run', handle, additional = [], role, files, question, writes, task, dependsOn, resources, independent } = params;
 				const state = parent.state();
 				if (!canDelegate(state)) throw Error('Delegation requires an active work turn');
+				if (action === 'decide') {
+					if (!pending || !params.decisions) throw Error('Missing or expired worker checkpoint');
+					return pending(params.decisions, id, ctx, signal, onUpdate);
+				}
+				if (pending) throw Error('Decide the paused batch before launching more workers');
 				if (action !== 'run') {
 					if (!settings.patches || !handle) throw Error('Review requires patch permission and a handle');
 					const text = await candidates.review(action, handle, (dependsOn, prior) => {
@@ -139,7 +153,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 						if (capacity < prefix.count) prefix = { count: capacity, reason: 'Task policy or insufficient integration headroom' };
 					}
 				}
-				const hostRead = permissionReader(pi, ctx, id);
+				let hostRead = permissionReader(pi, ctx, id);
 				// Keep the reader's tool_call fence attached for the whole
 				// delegate call: workers issue reads one after another, and
 				// detaching after the first settles would leave every later
@@ -181,7 +195,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 							if (request.role !== 'implement' && request.writes) throw Error('Only implementation workers may write');
 							const assignment = { role: request.role, question: request.question, writes: request.writes, files: [...new Set([...request.files, ...(request.writes ?? [])])], constraints: before.constraints };
 							assignmentText(assignment);
-							const slot = pool.reserve(settings, before.key, before.counts, parent.charge, signal);
+							const slot = pool.reserve(settings, before.key, before.counts, parent.charge);
 							const tracking = monitor.start(before.label, assignment, selection, slot, ctx.cwd);
 							const label = `${i + 1}. Worker #${tracking.id} · ${request.role} · ${before.label} · ${selection.name} (${selection.thinking})`;
 							jobs.set(i, { before, selection, assignment, slot, label, tracking });
@@ -207,105 +221,192 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 					// Acquire one anchor for the entire batch after reservation. No
 					// sibling gets a new timeout while waiting for Git or another job.
 					const base = implementation && jobs.size ? checkout(ctx.cwd, jobs.get(0)!.slot) : undefined;
-					await Promise.allSettled([...jobs].map(async ([i, job]) => {
-						const { selection, assignment, slot, label } = job;
-						let workspace: Awaited<ReturnType<typeof prepareImplementation>> | undefined;
-						try {
-							if (base) {
-								workspace = await prepareImplementation(await base, { files: assignment.files, writes: assignment.writes! }, read, slot);
-							}
-							slot.check();
-							const result = await runWorker(ctx.modelRegistry, selection, assignment, workspace?.read ?? read, slot, (usage, activity) => {
-								job.tracking.progress(usage, activity);
-								lines[i] = `${label} · ${activity} · ${usageLabel(usage)}`;
-								update();
-							}, workspace?.edit, job.tracking);
-							results[i] = result;
-							if (workspace && result.status === 'reported') {
+					const barrier = new ApprovalBarrier(jobs.size);
+					const originalCwd = ctx.cwd;
+					let abandoned = false;
+					const abort = () => {
+						abandoned = true;
+						if (pending === resume) pending = undefined;
+						for (const job of jobs.values()) job.slot.cancel();
+					};
+					const finish = async (): Promise<Output> => {
+						await Promise.allSettled([...jobs].map(async ([i, job]) => {
+							const { selection, assignment, slot, label } = job;
+							let workspace: Awaited<ReturnType<typeof prepareImplementation>> | undefined;
+							try {
+								if (base) {
+									workspace = await prepareImplementation(await base, { files: assignment.files, writes: assignment.writes! }, read, slot);
+								}
 								slot.check();
-								job.tracking.progress(result, 'Checking candidate');
-								const candidate = await workspace.candidate();
-								await checkCandidate(candidate, [], slot);
-								job.candidate = candidate;
+								const result = await runWorker(ctx.modelRegistry, selection, assignment, workspace?.read ?? read, slot, (usage, activity) => {
+									job.tracking.progress(usage, activity);
+									lines[i] = `${label} · ${activity} · ${usageLabel(usage)}`;
+									update();
+								}, workspace?.edit, job.tracking, undefined, {
+									settings, approve: point => {
+										workspace?.resetPermissions();
+										return barrier.pause(i, point);
+									}
+								});
+								results[i] = result;
+								if (workspace && result.status === 'reported') {
+									slot.check();
+									job.tracking.progress(result, 'Checking candidate');
+									const candidate = await workspace.candidate();
+									await checkCandidate(candidate, [], slot);
+									job.candidate = candidate;
+								}
+							} catch (error) {
+								if (results[i]) {
+									results[i]!.status = 'failed';
+									results[i]!.report = 'Candidate unavailable; continue directly.';
+								} else {
+									results[i] = {
+										status: 'failed', report: `Worker setup failed: ${String(error).slice(0, 180)}. Continue directly.`,
+										model: selection.name, elapsedMs: slot.elapsedMs(), requests: 0, calls: 0, tokens: 0, cost: 0
+									};
+								}
+							} finally {
+								try { workspace?.close(); }
+								finally {
+									if (results[i]) results[i]!.elapsedMs = slot.elapsedMs();
+									slot.release();
+									lines[i] = `${label} · Awaiting batch validation`;
+									job.tracking.settle();
+									barrier.settle(i);
+									updateActivity();
+									update();
+								}
 							}
-						} catch (error) {
-							if (results[i]) {
-								results[i]!.status = 'failed';
-								results[i]!.report = 'Candidate unavailable; continue directly.';
-							} else {
-								results[i] = {
-									status: 'failed', report: `Worker setup failed: ${String(error).slice(0, 180)}. Continue directly.`,
-									model: selection.name, elapsedMs: slot.elapsedMs(), requests: 0, calls: 0, tokens: 0, cost: 0
-								};
+						}));
+						// Recheck the whole batch at delivery: a fast sibling may have
+						// finished before a pause or assignment change during a slower one.
+						const valid = new Set<number>();
+						for (const [i, { before, assignment }] of jobs) {
+							try {
+								const now = snapshot(parent.state(), assignment.role, assignments[i]);
+								if (before.selected === now.selected && before.fingerprint === now.fingerprint) valid.add(i);
+							} catch { /* Missing or replaced assignment. */ }
+						}
+						// No more filesystem operations between the last deadline checks
+						// and delivery of the compact reports and handles.
+						let blocked = false;
+						const previews: string[] = [];
+						const cap = Math.floor(8000 / Math.max(1, jobs.size));
+						for (const [i, { before, label, slot, candidate, tracking }] of jobs) {
+							const result = results[i];
+							if (!result) {
+								blocked = true;
+								lines[i] = `${label} · failed; continue directly.`;
+								continue;
 							}
-						} finally {
-							try { workspace?.close(); }
-							finally {
-								if (results[i]) results[i]!.elapsedMs = slot.elapsedMs();
-								slot.release();
-								lines[i] = `${label} · Awaiting batch validation`;
-								job.tracking.settle();
-								updateActivity();
-								update();
+							let current = !abandoned && valid.has(i) && epoch === generation && !signal?.aborted && parent.settings().enabled;
+							try { slot.check(); }
+							catch {
+								current = false;
+								result.elapsedMs = slot.elapsedMs();
+								result.status = 'cancelled';
+								result.report = slot.signal.reason?.message === 'Worker deadline exceeded' ? 'Worker timed out' : 'Worker cancelled';
+							}
+							if (!current && result.status !== 'cancelled') {
+								result.status = 'stale';
+								result.report = 'Assignment changed; report discarded.';
+							}
+							const issue = tracking.outcome(result);
+							if (issue) previews.push(issue);
+							if (result.report.length > cap) result.report = result.report.slice(0, cap) + ' [truncated]';
+							lines[i] = `${label} · ${result.status} · ${result.elapsedMs}ms · ${usageLabel(result)}\n${result.report}`;
+							if (!candidate || !current || !parent.settings().patches) blocked = true;
+							else if (blocked) lines[i] += '\nCandidate discarded: a preceding task needs direct work.';
+							else lines[i] += '\n' + candidates.offer(candidate, before.fingerprint, before.taskId!, assignments[i]!.dependsOn ?? []);
+						}
+						delivered = true;
+						const counts = new Map<string, number>();
+						for (const [i] of assignments.entries()) {
+							const status = jobs.has(i) ? results[i]?.status ?? 'failed' : 'skipped';
+							counts.set(status, (counts.get(status) ?? 0) + 1);
+						}
+						const summary = [...counts].map(([status, count]) => `${count} ${status}`).join(' · ');
+						return { content: [{ type: 'text', text: lines.join('\n') }], details: { results, summary, previews } };
+					};
+					const validate = (continuing?: Set<number>) => {
+						if (abandoned || generation !== epoch || ctx.cwd !== originalCwd || !parent.settings().enabled ||
+							(implementation && !parent.settings().patches)) throw Error('Worker batch expired');
+						for (const [i, job] of jobs) {
+							const now = snapshot(parent.state(), job.assignment.role, assignments[i]);
+							if (now.selected !== job.before.selected || now.fingerprint !== job.before.fingerprint) throw Error('Assignment changed');
+							if (!results[i]) {
+								job.slot.check();
+								if (!continuing?.has(i)) continue;
+								const current = select(ctx, parent.settings(), job.assignment.role);
+								if (current.name !== job.selection.name || current.thinking !== job.selection.thinking ||
+									current.model.contextWindow !== job.selection.model.contextWindow) throw Error('Worker model changed');
+								job.selection.threshold = current.threshold;
 							}
 						}
-					}));
-					// Recheck the whole batch at delivery: a fast sibling may have
-					// finished before a pause or assignment change during a slower one.
-					const valid = new Set<number>();
-					for (const [i, { before, assignment }] of jobs) {
+					};
+					const round = async (): Promise<Output> => {
+						signal?.addEventListener('abort', abort, { once: true });
 						try {
-							const now = snapshot(parent.state(), assignment.role, assignments[i]);
-							if (before.selected === now.selected && before.fingerprint === now.fingerprint) valid.add(i);
-						} catch { /* Missing or replaced assignment. */ }
-					}
-					// No more filesystem operations between the last deadline checks
-					// and delivery of the compact reports and handles.
-					let blocked = false;
-					const previews: string[] = [];
-					const cap = Math.floor(8000 / Math.max(1, jobs.size));
-					for (const [i, { before, label, slot, candidate, tracking }] of jobs) {
-						const result = results[i];
-						if (!result) {
-							blocked = true;
-							lines[i] = `${label} · failed; continue directly.`;
-							continue;
+							if (signal?.aborted) abort();
+							const final = await barrier.round(completion);
+							if (final) return final;
+							validate();
+							const points = barrier.points();
+							const summary = points.length + ' paused · decide every handle';
+							pending = resume;
+							return { content: [{ type: 'text', text: summary + '\n' + JSON.stringify(points) }], details: { summary } };
+						} catch (error) {
+							abort();
+							throw error;
+						} finally {
+							signal?.removeEventListener('abort', abort);
+							hostRead.close();
+							onUpdate = undefined;
 						}
-						let current = valid.has(i) && epoch === generation && !signal?.aborted && parent.settings().enabled;
-						try { slot.check(); }
-						catch {
-							current = false;
-							result.elapsedMs = slot.elapsedMs();
-							result.status = 'cancelled';
-							result.report = slot.signal.reason?.message === 'Worker deadline exceeded' ? 'Worker timed out' : 'Worker cancelled';
+					};
+					const resume: Resume = async (answers, nextId, nextCtx, nextSignal, update) => {
+						const release = barrier.validate(answers);
+						const continuing = new Set(barrier.points().filter(p =>
+							answers.some(a => a.handle === p.handle && a.action === 'continue')).map(p => p.worker - 1));
+						pending = undefined;
+						nextSignal?.addEventListener('abort', abort, { once: true });
+						try {
+							id = nextId; ctx = nextCtx; signal = nextSignal; onUpdate = update;
+							validate(continuing);
+							const anchor = continuing.values().next().value;
+							if (base && anchor !== undefined && JSON.stringify(await checkout(ctx.cwd, jobs.get(anchor)!.slot)) !== JSON.stringify(await base)) {
+								throw Error('Worker checkout changed');
+							}
+							validate(continuing);
+							signal?.throwIfAborted();
+							if (continuing.size) hostRead = permissionReader(pi, ctx, id);
+							release();
+							return round();
+						} catch (error) {
+							abort();
+							throw error;
+						} finally {
+							nextSignal?.removeEventListener('abort', abort);
 						}
-						if (!current && result.status !== 'cancelled') {
-							result.status = 'stale';
-							result.report = 'Assignment changed; report discarded.';
+					};
+					for (const job of jobs.values()) job.slot.signal.addEventListener('abort', () => {
+						if (pending === resume) abort();
+					}, { once: true });
+					const completion = finish().finally(() => {
+						if (pending === resume) pending = undefined;
+						for (const [i, job] of jobs) {
+							job.slot.release();
+							job.tracking.finish(delivered ? results[i] : undefined);
 						}
-						const issue = tracking.outcome(result);
-						if (issue) previews.push(issue);
-						if (result.report.length > cap) result.report = result.report.slice(0, cap) + ' [truncated]';
-						lines[i] = `${label} · ${result.status} · ${result.elapsedMs}ms · ${usageLabel(result)}\n${result.report}`;
-						if (!candidate || !current || !parent.settings().patches) blocked = true;
-						else if (blocked) lines[i] += '\nCandidate discarded: a preceding task needs direct work.';
-						else lines[i] += '\n' + candidates.offer(candidate, before.fingerprint, before.taskId!, assignments[i]!.dependsOn ?? []);
-					}
-					delivered = true;
-					const counts = new Map<string, number>();
-					for (const [i] of assignments.entries()) {
-						const status = jobs.has(i) ? results[i]?.status ?? 'failed' : 'skipped';
-						counts.set(status, (counts.get(status) ?? 0) + 1);
-					}
-					const summary = [...counts].map(([status, count]) => `${count} ${status}`).join(' · ');
-					return { content: [{ type: 'text', text: lines.join('\n') }], details: { results, summary, previews } };
-				} finally {
+						updateActivity();
+					});
+					return round();
+				} catch (error) {
 					hostRead.close();
-					for (const [i, job] of jobs) {
-						job.slot.release();
-						job.tracking.finish(delivered ? results[i] : undefined);
-					}
+					for (const job of jobs.values()) { job.slot.release(); job.tracking.finish(); }
 					updateActivity();
+					throw error;
 				}
 			}
 		});
@@ -346,7 +447,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 	return {
 		register, monitor, followUp,
 		active: () => pool.active,
-		cancel: () => { generation++; applying?.abort.abort(); pool.cancel(); candidates.clear(); },
+		cancel: () => { generation++; pending = undefined; applying?.abort.abort(); pool.cancel(); candidates.clear(); },
 		ownsCall: (id?: string) => id !== undefined && (reading.has(id) || applying?.id === id)
 	};
 }

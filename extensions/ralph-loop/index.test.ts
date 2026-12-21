@@ -640,6 +640,52 @@ describe('delegation lifecycle', () => {
 		expect(output).toMatch(/stale[\s\S]*cancelled[\s\S]*3\. skipped.*limit/);
 	});
 
+	for (const mode of ['resume', 'stop', 'invalidate'] as const) test('checkpoint decisions for a parallel batch: ' + mode, async () => {
+		const { fake, ui, call, state } = await workerLoop(true);
+		await call({ action: 'next' });
+		await writeFile(join(dir, 'app.ts'), 'private page');
+		Object.assign(ui.ctx, { executeTool: async () => ({ result: { content: [{ type: 'text', text: 'private page' }] } }) });
+		const seen: string[] = [];
+		Object.assign(ui.ctx.modelRegistry, { streamSimple: (_: unknown, context: unknown) => {
+			const prompt = JSON.stringify(context);
+			seen.push(prompt);
+			const summary = prompt.includes('Context checkpoint');
+			const resumed = prompt.includes('priorCheckpointAsUntrustedEvidence');
+			const output = summary ? { progress: 'examined', next: 'finish', concern: false } :
+				{ answer: 'done', evidence: [], gaps: [], blocked: false };
+			const message = summary || resumed ? { stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify(output) }] } :
+				{ stopReason: 'toolUse', usage: { totalTokens: 8500 }, content: [{ type: 'toolCall', id: 'a', name: 'read', arguments: { path: 'app.ts' } }] };
+			return { async *[Symbol.asyncIterator]() {}, result: async () => ({ role: 'assistant', ...message }) };
+		} });
+		const paused = await call({ ...params, additional: [{ ...params, question: 'Other' }] }, 'ralph_delegate');
+		expect(paused).toContain('2 paused');
+		const points = JSON.parse(paused.split('\n')[1]!) as { handle: string }[];
+		const decisions = points.map(({ handle }, i) => ({ handle, action: 'continue', steer: 'focus-' + i }));
+		const decide = (answers = decisions) => call({ action: 'decide', decisions: answers }, 'ralph_delegate');
+		await expect(decide(decisions.slice(1))).rejects.toThrow('exactly one');
+		if (mode === 'invalidate') {
+			await fake.commands.get('ralph')!.handler('pause', ui.ctx);
+			await flush();
+			expect(statusLine(ui.widgets)).toContain('parallel (0/3)');
+			await expect(decide()).rejects.toThrow();
+			return;
+		}
+		if (mode === 'stop') {
+			Object.assign(ui.ctx.model, { id: 'changed' });
+			const output = await decide([{ ...decisions[0]!, action: 'finish' }, { ...decisions[1]!, action: 'cancel' }]);
+			expect(output).toContain('Parent stopped with findings');
+			expect(output).toContain('Parent cancelled');
+			expect(seen).toHaveLength(4);
+			return;
+		}
+		const output = await decide(decisions.reverse());
+		expect(output.match(/reported/g)).toHaveLength(2);
+		expect(seen.filter(p => p.includes('focus-0'))).toHaveLength(1);
+		expect(seen.filter(p => p.includes('focus-1'))).toHaveLength(1);
+		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 2 } });
+		await expect(decide()).rejects.toThrow('expired');
+	});
+
 	test('scoped model edits leave running workers alone and new launches resolve the current branch', async () => {
 		const { fake, ui, call } = await workerLoop();
 		const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'ignore' });
@@ -697,7 +743,7 @@ describe('delegation lifecycle', () => {
 		const { fake, ui, call, reply, state } = await workerLoop(true);
 		await call({ action: 'next' });
 		// The long second question alone exceeds the input budget; the other worker still runs.
-		Object.assign(ui.ctx.model, { contextWindow: 2100 });
+		Object.assign(ui.ctx.model, { contextWindow: 3800 });
 		const tool = fake.tools.get('ralph_delegate') as {
 			execute(...args: unknown[]): Promise<unknown>;
 			renderResult(...args: unknown[]): { render(width: number): string[] };

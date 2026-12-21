@@ -239,7 +239,7 @@ export async function runWorker(
 					session.append(instruction);
 					const messages: Message[] = context.messages.map(m => m.role === 'system' ? { ...m, toolsAdded: [] } : m);
 					messages.push(instruction);
-					context = { messages, tools: [], systemPrompt: context.systemPrompt };
+					context = { ...context, messages };
 					// Keep edit confirmations and earlier evidence. Trim only as
 					// many of the newest read pages as necessary, preserving IDs.
 					for (let i = messages.length - 1; i >= 0; i--) {
