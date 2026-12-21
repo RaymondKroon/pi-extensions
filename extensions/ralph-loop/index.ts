@@ -2503,6 +2503,7 @@ export default function (pi: ExtensionAPI) {
 	const workerTool = createWorkerTool(pi, {
 		state: () => state,
 		settings: () => workers,
+		threshold: model => config.contextThresholds[model] ?? config.contextThresholds[DEFAULT_MODEL_CONFIG_KEY] ?? DEFAULT_CONTEXT_THRESHOLD,
 		beforeLaunch: ctx => { refreshConfigBranch(ctx); },
 		activityChanged: () => { if (workerStatusCtx) updateStatus(workerStatusCtx); },
 		openTranscript: (id, role) => transcriptPanes.start(id, role),

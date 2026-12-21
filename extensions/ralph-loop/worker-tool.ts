@@ -41,6 +41,7 @@ interface Job {
 
 interface Parent {
 	settings(): DelegationSettings;
+	threshold?(model: string): number;
 	beforeLaunch?(ctx: ExtensionContext): void;
 	activityChanged?(): void;
 	state(): ParentState | undefined;
@@ -58,6 +59,10 @@ export function workerResultComponent(text: string, summary: string | undefined,
 export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new WorkerPool()) {
 	const candidates = new Candidates();
 	const monitor = new WorkerMonitor(parent.openTranscript);
+	const select = (ctx: ExtensionContext, settings: DelegationSettings, role: Assignment['role']) => {
+		const selection = resolveWorkerModel(ctx, settings, role, pi.events);
+		return { ...selection, threshold: parent.threshold?.(selection.name) };
+	};
 	// A cancelled worker can finish before a nested permission dialog
 	// settles. Track the host calls themselves through tool_execution_end.
 	const reading = new Map<string, number>();
@@ -172,7 +177,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 							if (!implementation && request.task) throw Error('Read workers use the selected task');
 							const before = snapshot(parent.state(), request.role, request);
 							if (i === 0 && before.taskId !== before.selected) throw Error('Start with the selected task');
-							const selection = resolveWorkerModel(ctx, settings, request.role, pi.events);
+							const selection = select(ctx, settings, request.role);
 							if (request.role !== 'implement' && request.writes) throw Error('Only implementation workers may write');
 							const assignment = { role: request.role, question: request.question, writes: request.writes, files: [...new Set([...request.files, ...(request.writes ?? [])])], constraints: before.constraints };
 							assignmentText(assignment);
@@ -316,7 +321,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 		const { row, model, transcript } = monitor.followUpSource(id);
 		if (row.role === 'implement' && !settings.patches) throw Error('Patch permission required for this session');
 		const before = snapshot(parent.state(), row.role);
-		const selection = resolveWorkerModel(ctx, settings, row.role, pi.events);
+		const selection = select(ctx, settings, row.role);
 		if (model?.provider !== selection.model.provider || model.modelId !== selection.model.id) {
 			throw Error('Select the original worker model first');
 		}

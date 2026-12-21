@@ -184,6 +184,8 @@ test('worker context estimates account for provider usage, multibyte input and r
 	expect(workerContextError({ messages: [assistant, tail] }, 8000, 1024)).toBeUndefined();
 	const context = (content: string): Context => ({ messages: [{ ...tail, content }] });
 	expect(workerContextError(context('x'.repeat(4000)), 8000, 2048)).toBeUndefined();
+	expect(workerContextError(context('x'.repeat(4000)), 8000, 2048, 0.5, 800)).toContain('budget 1152');
+	expect(workerContextError(context('x'.repeat(200000)), 256000, 2048, 0.5)).toBeUndefined();
 	expect(workerContextError(context('漢'.repeat(4000)), 8000, 2048)).toContain('estimated 6679 input tokens');
 	expect(workerContextError(context('漢'.repeat(90_000)), 256_000, 2048)).toMatch(/payload limit reached \(\d+ bytes, Ralph limit 256000 bytes/);
 });

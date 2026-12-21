@@ -6,16 +6,20 @@ import { UNSET } from './config-scopes.ts';
 export const roles = ['investigate', 'review', 'implement'] as const;
 export type Role = typeof roles[number];
 const flags = { enabled: 'Delegate work', parallel: 'Parallel workers', patches: 'Allow candidate patches' };
+const policies = ['Every iteration', 'On concern', 'Automatic'] as const;
 const limits = {
 	maxAgents: ['Maximum workers', 3, 32],
 	maxDelegationsPerTask: ['Delegations per task', 0, 100],
-	maxAgentRuntimeSeconds: ['Worker timeout (seconds)', 300, 3600]
+	maxAgentRuntimeSeconds: ['Worker timeout (seconds)', 300, 3600],
+	maxWorkerIterations: ['Worker iterations', 5, 50]
 } as const;
 const minimum = (key: keyof typeof limits) => key === 'maxDelegationsPerTask' ? 0 : 1;
 const levels = ['inherit', 'off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 type Choice = { model: string; thinking: typeof levels[number] };
 export type WorkerModels = Record<Role, Choice>;
 export type DelegationSettings = Record<keyof typeof flags, boolean> & Record<keyof typeof limits, number> & {
+	cycling: boolean;
+	approval: typeof policies[number];
 	models: WorkerModels;
 };
 
@@ -28,6 +32,10 @@ function object(value: unknown): Record<string, unknown> {
 export function workerSettings(value: unknown = {}): DelegationSettings {
 	const raw = object(value);
 	const config = { models: {} } as DelegationSettings;
+	if (raw.cycling !== undefined && typeof raw.cycling !== 'boolean') throw Error('Invalid cycling');
+	config.cycling = raw.cycling !== false;
+	config.approval = policies.find(p => p === raw.approval) ?? policies[0];
+	if (raw.approval !== undefined && raw.approval !== config.approval) throw Error('Invalid approval');
 	for (const key of keys(flags)) {
 		if (raw[key] !== undefined && typeof raw[key] !== 'boolean') throw Error(`Invalid ${key}`);
 		config[key] = raw[key] === true;
@@ -113,6 +121,7 @@ export function isWorkerModelSetting(id: string) {
 }
 export function workerValues(settings: DelegationSettings) {
 	return Object.fromEntries([
+		[prefix + 'cycling', settings.cycling ? 'enabled' : 'disabled'], [prefix + 'approval', settings.approval],
 		...keys(flags).map(key => [prefix + key, settings[key] ? 'enabled' : 'disabled']),
 		...keys(limits).map(key => [prefix + key, String(settings[key])]),
 		...roles.flatMap(role => ['model', 'thinking'].map(field => [`${prefix}${role}.${field}`, settings.models[role][field as keyof Choice]]))
@@ -121,7 +130,8 @@ export function workerValues(settings: DelegationSettings) {
 
 export function applyWorkerValue(settings: DelegationSettings, id: string, value: string) {
 	const [key, field] = id.slice(prefix.length).split('.');
-	if (Object.hasOwn(flags, key!) && (value === 'enabled' || value === 'disabled')) return workerSettings({ ...settings, [key!]: value === 'enabled' });
+	if (id === prefix + 'approval') return workerSettings({ ...settings, approval: value });
+	if ((Object.hasOwn(flags, key!) || id === prefix + 'cycling') && (value === 'enabled' || value === 'disabled')) return workerSettings({ ...settings, [key!]: value === 'enabled' });
 	if (Object.hasOwn(limits, key!) && value.trim()) return workerSettings({ ...settings, [key!]: Number(value) });
 	const role = roles.find(r => r === key);
 	if (!role || (field !== 'model' && field !== 'thinking')) throw Error('Unknown worker setting or value');
@@ -167,6 +177,8 @@ export function workerItems(ctx: ExtensionContext, settings: DelegationSettings,
 					ctx.ui.notify(`Enter a whole number from ${min} to ${max}.`, 'error');
 				}, done) };
 		}),
+		{ id: prefix + 'cycling', label: 'Worker cycling', description: 'Checkpoint and resume in fresh contexts within the same timeout.', currentValue: settings.cycling ? 'enabled' : 'disabled', values: ['disabled', 'enabled'] },
+		{ id: prefix + 'approval', label: 'Parent approval', description: 'When to pause at a checkpoint for a parent decision.', currentValue: settings.approval, values: [...policies] },
 		...roles.flatMap((role): SettingItem[] => [
 			{ id: `${prefix}${role}.model`, label: `${role.charAt(0).toUpperCase()}${role.slice(1)} model`,
 				get description() { return this.currentValue === 'inherit' ? 'Use the current Pi model, or select a specific model for this role.' : `Current model: ${this.currentValue}`; },

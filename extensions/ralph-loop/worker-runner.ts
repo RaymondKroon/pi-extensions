@@ -11,7 +11,7 @@ import { workerContextError } from './worker-context.ts';
 
 export type Assignment = { role: Role; question: string; constraints: string; files: string[]; writes?: string[] };
 export type WorkerEdit = (path: string, oldText: string, newText: string) => void;
-export type Selection = ReturnType<typeof resolveWorkerModel>;
+export type Selection = ReturnType<typeof resolveWorkerModel> & { threshold?: number };
 export type WorkerUsage = { requests: number; calls: number; tokens: number | null; cost: number | null };
 export type WorkerResult = WorkerUsage & {
 	status: 'reported' | 'blocked' | 'failed' | 'cancelled' | 'stale';
@@ -205,7 +205,7 @@ export async function runWorker(
 			}
 		}, signal, (_, context) => {
 			deadline.check();
-			const contextError = workerContextError(context, model.contextWindow, replyTokens);
+			const contextError = workerContextError(context, model.contextWindow, replyTokens, selection.threshold);
 			if (contextError) {
 				failure = `${contextError}. Continue directly.`;
 				throw Error(failure);

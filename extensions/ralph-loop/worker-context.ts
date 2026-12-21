@@ -2,7 +2,7 @@ import type { Context, Message, Usage } from '@earendil-works/pi-ai';
 
 // The byte ceiling bounds local payload size; it is not the model's token budget.
 const MAX_CONTEXT_BYTES = 256_000;
-const MAX_INPUT_TOKENS = 64_000;
+
 
 // Provider vocabularies and chat templates vary. Estimate ASCII source at
 // three bytes/token, weighting multibyte text more heavily than ASCII.
@@ -33,13 +33,13 @@ function observedTokens(usage: Usage | undefined): number {
 		validCount(usage.cacheRead) + validCount(usage.cacheWrite));
 }
 
-export function workerContextError(context: Context, contextWindow: number, replyTokens: number): string | undefined {
+export function workerContextError(context: Context, contextWindow: number, replyTokens: number, threshold = 0.9, checkpointReserve = 0): string | undefined {
 	const bytes = Buffer.byteLength(JSON.stringify(context));
-	if (bytes > MAX_CONTEXT_BYTES) {
+	if (bytes + checkpointReserve * 4 > MAX_CONTEXT_BYTES) {
 		return `Worker payload limit reached (${bytes} bytes, Ralph limit ${MAX_CONTEXT_BYTES} bytes); narrow the assignment`;
 	}
-	const limit = Math.max(0, Math.min(MAX_INPUT_TOKENS, Math.floor(contextWindow * 0.9) - replyTokens));
-	if (!Number.isSafeInteger(contextWindow) || !Number.isSafeInteger(replyTokens) || replyTokens <= 0 || !limit) {
+	const limit = Math.max(0, Math.floor(contextWindow * threshold) - replyTokens - checkpointReserve);
+	if (!(threshold >= 0.1 && threshold <= 1) || !Number.isSafeInteger(contextWindow) || !Number.isSafeInteger(replyTokens) || replyTokens <= 0 || !limit) {
 		return 'Worker context budget unavailable: model window cannot reserve space for a reply';
 	}
 	// Use actual provider usage as a floor for the corresponding prefix and
