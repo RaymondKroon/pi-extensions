@@ -9,18 +9,45 @@ export async function prepareImplementation(base: Base, scope: Scope, reader: Wo
 	const agent = getAgentDir();
 	reapWorkers(agent, base.root);
 	const workspace = await createWorkspace(agent, base, scope, deadline);
-	const readPaths = new Set<string>();
-	// Always ask permission on the real source path, not a temporary path
-	// that would bypass user deny rules. Workers read the base, not edits.
+	const pages = new Map<string, Map<number, string>>();
+	let editBytes = 0;
+	// Reapply only worker-authored replacements to the authorized page. Never
+	// substitute raw workspace bytes for a filtered or redacted host response.
+	const changes = new Map<string, { before: string; after: string }[]>();
 	const read: WorkerRead = async (path, offset, signal) => {
-		if (!workspace.inputs.has(path) || workspace.inputs.get(path) === undefined) throw Error('Not a declared input');
-		const text = await reader(path, offset, signal);
-		readPaths.add(path);
-		return text;
+		deadline.check();
+		signal.throwIfAborted();
+		if (!Number.isSafeInteger(offset) || offset < 1 || !workspace.inputs.has(path)) throw Error('Not a declared input');
+		const edits = changes.get(path) ?? [];
+		if (workspace.inputs.get(path) === undefined) {
+			// No checkout file: only return text authored by this worker.
+			if (!edits.length) throw Error('Not created yet');
+			return edits.reduce((s, e) => s.replace(e.before, () => e.after), '').split('\n').slice(offset - 1, offset + 149).join('\n').slice(0, 8000);
+		}
+		let text = await reader(path, offset, signal);
+		signal.throwIfAborted();
+		deadline.check();
+		for (const { before, after } of edits) {
+			if (text.includes(before) && text.indexOf(before) === text.lastIndexOf(before)) text = text.replace(before, () => after);
+		}
+		const authorized = pages.get(path) ?? new Map<number, string>();
+		if (authorized.size >= 32) authorized.delete(authorized.keys().next().value!);
+		authorized.set(offset, text.slice(0, 8000));
+		pages.set(path, authorized);
+		return text.slice(0, 8000);
 	};
 	const edit: WorkerEdit = (path, oldText, newText) => {
-		if (workspace.inputs.get(path) !== undefined && !readPaths.has(path)) throw Error('Read existing files before editing');
+		const authorized = pages.get(path);
+		if (workspace.inputs.get(path) !== undefined && ![...authorized?.values() ?? []].some(page => page.includes(oldText))) {
+			throw Error('Read the complete target before editing');
+		}
+		editBytes += Buffer.byteLength(oldText) + Buffer.byteLength(newText);
+		if (editBytes > 256_000) throw Error('Private edit history limit reached');
 		workspace.edit(path, oldText, newText);
+		for (const [offset, page] of authorized ?? []) authorized!.set(offset, page.replace(oldText, () => newText).slice(0, 8000));
+		const edits = changes.get(path) ?? [];
+		edits.push({ before: oldText, after: newText });
+		changes.set(path, edits);
 	};
 	return { read, edit, close: workspace.close, candidate: workspace.candidate };
 }

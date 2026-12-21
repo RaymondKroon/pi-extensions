@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSy
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Candidates } from './worker-candidates.ts';
+import { Candidates, prepareImplementation } from './worker-candidates.ts';
 import { WorkerPool } from './delegation.ts';
 import { workerSettings } from './delegation-settings.ts';
 import { createWorkerTool } from './worker-tool.ts';
@@ -33,6 +33,22 @@ beforeEach(() => {
 	git('commit', '-qm', 'base');
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+test('private reads reauthorize the checkout page and overlay only permitted changes', async () => {
+	const signal = new AbortController().signal;
+	let allowed = true;
+	const workspace = await prepareImplementation(await checkout(cwd), { files: ['app.ts'], writes: ['app.ts'] },
+		async () => { if (!allowed) throw Error('revoked'); return 'filtered = 1;'; }, { signal, elapsedMs: () => 0, check() {} });
+	try {
+		await workspace.read('app.ts', 1, signal);
+		expect(() => workspace.edit('app.ts', 'export', 'hidden')).toThrow('target');
+		workspace.edit('app.ts', '1;', '2;');
+		expect(await workspace.read('app.ts', 1, signal)).toBe('filtered = 2;');
+		allowed = false;
+		await expect(workspace.read('app.ts', 1, signal)).rejects.toThrow('revoked');
+		expect(readFileSync(file(), 'utf8')).toBe(source);
+	} finally { workspace.close(); }
+});
 
 test('private sparse detached worktrees produce reviewable patches for existing and new files, never stage', async () => {
 	const before = git('worktree', 'list');

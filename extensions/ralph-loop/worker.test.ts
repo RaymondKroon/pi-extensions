@@ -26,6 +26,34 @@ function provider(replies: unknown[][], seen: Context[] = [], cost = 0.01, total
 	} } as unknown as Parameters<typeof runWorker>[0];
 }
 const signal = new AbortController().signal;
+
+test('checkpoint keeps the transcript but resumes with only the assignment, summary and steering', async () => {
+	const seen: Context[] = [];
+	const session = new WorkerSession(selection);
+	const checkpoint = { type: 'text', text: JSON.stringify({ progress: 'checked main', next: 'review', concern: true }) };
+	const result = await runWorker(provider([[readCall()], [checkpoint], [report]], seen, 0, [36000]), { ...selection, threshold: 0.5 },
+		assignment, async () => 'private raw page', budget(signal), () => {}, undefined, { session }, undefined,
+		{ settings: workerSettings(), approve: async () => ({ action: 'continue', steer: 'focus on entrypoint' }) });
+	expect(result.status).toBe('reported');
+	expect(seen).toHaveLength(3);
+	expect(getCurrentTools(seen[1]!.messages)).toHaveLength(0);
+	expect(getCurrentTools(seen[2]!.messages).map(t => t.name)).toEqual(['read']);
+	expect(JSON.stringify(seen[2])).toContain('checked main');
+	expect(JSON.stringify(seen[2])).toContain('focus on entrypoint');
+	expect(JSON.stringify(seen[2])).not.toContain('private raw page');
+	expect(session.inspect(true).join(' ')).toContain('private raw page');
+});
+
+test('automatic checkpoints stop with partial findings on stalls or the iteration ceiling', async () => {
+	for (const maxWorkerIterations of [1, 4]) {
+		const checkpoint = { type: 'text', text: JSON.stringify({ progress: 'same progress', next: 'review', concern: false }) };
+		const result = await runWorker(provider([[readCall()], [checkpoint], [readCall()], [checkpoint]], [], 0, [36000, 50, 36000]),
+			{ ...selection, threshold: 0.5 }, assignment, async () => 'page', budget(signal), () => {}, undefined, undefined, undefined,
+			{ settings: workerSettings({ maxWorkerIterations, approval: 'Automatic' }), approve: async () => { throw Error(); } });
+		expect(result.report).toContain(maxWorkerIterations === 1 ? 'iteration limit' : 'stalled');
+		expect(result.report).toContain('same progress');
+	}
+});
 const budget = (signal: AbortSignal) => ({ signal, check: () => signal.throwIfAborted(), elapsedMs: () => 0 });
 
 test('isolated worker exposes only read, returns a compact validated report and charges each request once', async () => {
