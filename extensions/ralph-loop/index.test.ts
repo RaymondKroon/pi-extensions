@@ -48,17 +48,19 @@ interface FakeUserMessage {
 }
 
 interface FakeCustomMessage {
-	message: { customType?: string; content?: string };
+	message: { customType?: string; content?: string; details?: string };
 	options?: unknown;
 }
 
-function createFakePi() {
+function createFakePi({ autoDeliver = true } = {}) {
 	const handlers = new Map<string, Array<(event: unknown, ctx: unknown) => unknown>>();
 	const eventHandlers = new Map<string, Array<(data: unknown) => unknown>>();
 	const tools = new Map<string, unknown>();
 	const shortcuts = new Map<string, { handler: (ctx: unknown) => unknown }>();
 	const commands = new Map<string, { handler: (args: string, ctx: unknown) => unknown }>();
 	const entries: Array<{ type: string; customType: string; data: unknown }> = [];
+	// Model-visible user turns include turn-triggering custom messages.
+	// customMessages retains the actual Pi envelopes.
 	const userMessages: FakeUserMessage[] = [];
 	const customMessages: FakeCustomMessage[] = [];
 	const setModelCalls: Array<{ provider: string; id: string }> = [];
@@ -88,8 +90,14 @@ function createFakePi() {
 		sendUserMessage: (text: string, options?: unknown) => {
 			userMessages.push({ text, options });
 		},
-		sendMessage: (message: { customType?: string; content?: string }, options?: unknown) => {
+		sendMessage: (message: FakeCustomMessage['message'], options?: { triggerTurn?: boolean }) => {
 			customMessages.push({ message, options });
+			if (options?.triggerTurn) {
+				userMessages.push({ text: message.content!, options });
+				if (autoDeliver) {
+					for (const handler of handlers.get('message_end') ?? []) handler({ message: { role: 'custom', ...message } }, undefined);
+				}
+			}
 		},
 		events: {
 			on: (name: string, handler: (data: unknown) => unknown) => {
@@ -1761,7 +1769,7 @@ describe('ralph-loop extension', () => {
 		expect(fake.userMessages.length).toBe(1);
 		expect(fake.userMessages[0].text).toContain('A reasoning loop was detected');
 		expect(fake.userMessages[0].text).toContain('Finish up now');
-		expect(fake.userMessages[0].options).toEqual({ deliverAs: 'steer' });
+		expect(fake.userMessages[0].options).toEqual({ triggerTurn: true, deliverAs: 'steer' });
 		// The persisted state carries the loop-escape cycle reason.
 		const stateEntry = [...fake.entries].reverse().find((entry) => entry.customType === 'ralph-loop-state');
 		expect((stateEntry?.data as { cycleReason?: string })?.cycleReason).toBe('loop-escape');
@@ -1879,7 +1887,7 @@ describe('ralph-loop extension', () => {
 		expect(fake.userMessages.length).toBe(3);
 		expect(fake.userMessages[2].text).toContain('A reasoning loop was detected');
 		expect(fake.userMessages[2].text).toContain('Finish up now');
-		expect(fake.userMessages[2].options).toEqual({ deliverAs: 'followUp' });
+		expect(fake.userMessages[2].options).toEqual({ triggerTurn: true, deliverAs: 'followUp' });
 
 		// The recording turn runs with a fresh run signal (like pi: each run
 		// has its own abort signal) and settles: the fresh iteration starts
@@ -1912,7 +1920,7 @@ describe('ralph-loop extension', () => {
 		// No settle will fire, so the recording prompt is sent right away.
 		expect(fake.userMessages.length).toBe(3);
 		expect(fake.userMessages[2].text).toContain('Finish up now');
-		expect(fake.userMessages[2].options).toEqual({ deliverAs: 'followUp' });
+		expect(fake.userMessages[2].options).toEqual({ triggerTurn: true, deliverAs: 'followUp' });
 
 		// The recording turn runs with a fresh run signal (like pi: each run
 		// has its own abort signal) and settles: the fresh iteration starts.
@@ -1953,7 +1961,7 @@ describe('ralph-loop extension', () => {
 		await reloaded.fire('session_start', reloadedCtx.ctx, { reason: 'startup' });
 		expect(reloaded.userMessages.length).toBe(1);
 		expect(reloaded.userMessages[0].text).toContain('Finish up now');
-		expect(reloaded.userMessages[0].options).toEqual({ deliverAs: 'followUp' });
+		expect(reloaded.userMessages[0].options).toEqual({ triggerTurn: true, deliverAs: 'followUp' });
 	});
 
 	test('loop-police stream abort nudges instead of pausing: the recovery turn runs, and the fallback queues the cycle if the model does not comply', async () => {
@@ -1982,7 +1990,7 @@ describe('ralph-loop extension', () => {
 		expect(statusLine(fakeCtx.widgets)).not.toContain('finishing');
 		expect(fake.userMessages.length).toBe(2);
 		expect(fake.userMessages[1].text).toContain('A reasoning loop was detected');
-		expect(fake.userMessages[1].options).toEqual({ deliverAs: 'followUp' });
+		expect(fake.userMessages[1].options).toEqual({ triggerTurn: true, deliverAs: 'followUp' });
 
 		// The recovery turn runs with a fresh run signal and the model ignores
 		// the nudge: the settle fallback queues the escape cycle.
@@ -2016,7 +2024,7 @@ describe('ralph-loop extension', () => {
 		// message was lost with the abort): a plain continue prompt, no nudge.
 		expect(fake.userMessages.length).toBe(2);
 		expect(fake.userMessages[1].text).toContain('cut by loop-police');
-		expect(fake.userMessages[1].options).toEqual({ deliverAs: 'followUp' });
+		expect(fake.userMessages[1].options).toEqual({ triggerTurn: true, deliverAs: 'followUp' });
 
 		// The recovery turn settles cleanly: the loop just continues.
 		fakeCtx.newRun();
@@ -2258,7 +2266,7 @@ D 3 2026-01-01T00:00:00Z
 		// shows "finishing" immediately, without waiting for the settle.
 		const last = fake.userMessages.at(-1)!;
 		expect(last.text).toContain('Finish up now');
-		expect(last.options).toEqual({ deliverAs: 'steer' });
+		expect(last.options).toEqual({ triggerTurn: true, deliverAs: 'steer' });
 		expect(statusLine(fakeCtx.widgets)).toContain('finishing');
 
 		// Further streaming updates do not queue a second cycle.
@@ -2397,7 +2405,7 @@ D 3 2026-01-01T00:00:00Z
 		const resolve = fake.tools.get('ralph_resolve_decision') as typeof ask;
 		await resolve.execute('t', { resolution: 'approach B' }, undefined, undefined, fakeCtx.ctx);
 		expect(fake.userMessages.at(-1)?.text).toContain('Finish up now');
-		expect(fake.userMessages.at(-1)?.options).toEqual({ deliverAs: 'steer' });
+		expect(fake.userMessages.at(-1)?.options).toEqual({ triggerTurn: true, deliverAs: 'steer' });
 
 		// The model records and stops; the fresh iteration starts from the cut.
 		await fake.fire('message_end', fakeCtx.ctx, { message: { role: 'assistant', stopReason: 'stop' } });
@@ -7293,7 +7301,7 @@ describe('ralph-loop extension (cycle compaction and completion summaries)', () 
 		// The cycle requested exactly one compaction…
 		expect(fakeCtx.compactCalls).toHaveLength(1);
 		// …and the fresh iteration has NOT started yet (nothing was sent).
-		expect(fake.customMessages).toHaveLength(0);
+		expect(fake.customMessages.map(m => m.message.customType)).toEqual(['ralph-loop-recording']);
 		expect(fake.userMessages).toHaveLength(2); // start prompt + recording prompt
 
 		// pi runs the compaction: the extension supplies the result (no LLM call),
@@ -7388,7 +7396,7 @@ describe('ralph-loop extension (cycle compaction and completion summaries)', () 
 		settleCompaction(fakeCtx, 'Compaction cancelled');
 		await flush();
 		// No fresh iteration was started…
-		expect(fake.customMessages).toHaveLength(0);
+		expect(fake.customMessages.map(m => m.message.customType)).toEqual(['ralph-loop-recording']);
 		expect(fake.userMessages).toHaveLength(2);
 		// …and the user was told why.
 		expect(fakeCtx.notifications.some((n) => n.message.includes('aborted'))).toBe(true);
@@ -7417,8 +7425,9 @@ describe('ralph-loop extension (cycle compaction and completion summaries)', () 
 		await flush();
 		// No completion summary message (nothing completed), but the boundary
 		// and the fresh iteration prompt were sent.
-		expect(fake.customMessages).toHaveLength(1);
-		expect(fake.customMessages[0]!.message.customType).toBe('ralph-loop-context-boundary');
+		expect(fake.customMessages.map(m => m.message.customType)).toEqual([
+			'ralph-loop-recording', 'ralph-loop-context-boundary', 'ralph-loop-instruction'
+		]);
 		expect(fake.userMessages).toHaveLength(3);
 	});
 
@@ -8622,7 +8631,7 @@ GB
 
 		const last = fake.userMessages.at(-1)!;
 		expect(last.text).toContain('Finish up now');
-		expect(last.options).toEqual({ deliverAs: 'steer' });
+		expect(last.options).toEqual({ triggerTurn: true, deliverAs: 'steer' });
 		expect(statusLine(fakeCtx.widgets)).toContain('finishing');
 
 		// Further streaming updates do not queue a second cycle.
@@ -8702,6 +8711,7 @@ GB
 
 		// The loop is armed and the finish-up (todo recording) turn is queued.
 		expect(statusLine(fakeCtx.widgets)).toContain('Ralph (auto): finishing');
+		expect(fake.userMessages).toHaveLength(1);
 		expect(fake.userMessages.at(-1)!.text).toContain('Finish up now');
 		expect(fake.userMessages.at(-1)!.text).toContain('action "add"');
 		expect(readBacklog().createdLists()).toEqual(['General']);
@@ -8752,7 +8762,7 @@ GB
 
 		const last = fake.userMessages.at(-1)!;
 		expect(last.text).toContain('Finish up now');
-		expect(last.options).toEqual({ deliverAs: 'steer' });
+		expect(last.options).toEqual({ triggerTurn: true, deliverAs: 'steer' });
 		expect(statusLine(fakeCtx.widgets)).toContain('finishing');
 
 		// Further streaming updates do not arm a second loop or queue a second cycle.
@@ -9301,7 +9311,7 @@ T 1 - "Roll out the flat configuration to every language"
 					expect(fake.userMessages).toHaveLength(2);
 					expect(fake.userMessages.at(-1)!.text).toContain('Continue the current Ralph iteration in the same context');
 					expect(fake.userMessages.at(-1)!.text).not.toContain('Finish up now');
-					expect(fake.userMessages.at(-1)!.options).toEqual({ deliverAs: 'followUp' });
+					expect(fake.userMessages.at(-1)!.options).toEqual({ triggerTurn: true, deliverAs: 'followUp' });
 					expect(statusLine(fakeCtx.widgets)).toContain('iteration 1/10');
 					expect((stateEntries(fake).at(-1)!.data as { cycleQueued: boolean }).cycleQueued).toBe(false);
 					expect(fakeCtx.compactCalls).toHaveLength(0);
@@ -10477,8 +10487,55 @@ describe('ralph-loop extension (finish-up watchdog)', () => {
 		fakeCtx.usagePercent.value = 55;
 		await fake.fire('message_update', fakeCtx.ctx);
 		expect(fake.userMessages.at(-1)?.text).toContain('Finish up now');
-		expect(fake.userMessages.at(-1)?.options).toEqual({ deliverAs: 'steer' });
+		expect(fake.userMessages.at(-1)?.options).toEqual({ triggerTurn: true, deliverAs: 'steer' });
 	};
+
+	test('only delivery opens each watchdog phase, not sibling tools, agent starts or quoted instructions', async () => {
+		const fake = createFakePi({ autoDeliver: false });
+		extension(fake.pi as never);
+		const ui = createFakeCtx(dir);
+		await steerFinishUp(fake, ui);
+		const recording = fake.customMessages.at(-1)!.message;
+		expect(recording.customType).toBe('ralph-loop-recording');
+		const deliver = (message: FakeCustomMessage['message']) =>
+			fake.fire('message_end', ui.ctx, { message: { role: 'custom', ...message } });
+		await fake.fire('agent_start', ui.ctx);
+		await fake.fire('message_end', ui.ctx, { message: { role: 'user', content: recording.content } });
+		await deliver({ ...recording, details: 'stale' });
+		await workCalls(fake, ui, 9);
+		expect(fake.customMessages).toHaveLength(1);
+		expect(ui.abortCalls.value).toBe(0);
+
+		await deliver(recording);
+		await workCalls(fake, ui, 5);
+		expect(fake.customMessages).toHaveLength(1);
+		await fake.fire('agent_start', ui.ctx);
+		await workCalls(fake, ui, 4); // the sixth call and three more siblings
+		expect(fake.customMessages).toHaveLength(2);
+		const reminder = fake.customMessages.at(-1)!.message;
+		expect(reminder.customType).toBe('ralph-loop-reminder');
+		expect(reminder.content).toContain('6 work tool calls');
+		expect(ui.abortCalls.value).toBe(0);
+		await deliver(reminder);
+		await workCalls(fake, ui, 1);
+		expect(ui.abortCalls.value).toBe(1);
+	});
+
+	test('a queued resume leaves human type-ahead alone and does not duplicate the pending recording', async () => {
+		const fake = createFakePi({ autoDeliver: false });
+		extension(fake.pi as never);
+		const ui = createFakeCtx(dir);
+		await steerFinishUp(fake, ui);
+		ui.idle.value = false;
+		await fake.commands.get('ralph')!.handler('pause', ui.ctx);
+		expect(lastState(fake).paused).toBe(true);
+		const input = await fake.fire('input', ui.ctx, {
+			text: 'Remember the integration tests', source: 'interactive', streamingBehavior: 'followUp'
+		});
+		expect(input).toBeUndefined();
+		expect(lastState(fake).paused).toBe(false);
+		expect(fake.customMessages).toHaveLength(1);
+	});
 
 	test('work calls within the allowance after the mid-turn steer do not remind', async () => {
 		const fake = createFakePi();
@@ -10512,8 +10569,8 @@ describe('ralph-loop extension (finish-up watchdog)', () => {
 		const reminder = fake.userMessages.at(-1)!;
 		expect(reminder.text).toContain('Reminder: the finish-up instruction is still pending');
 		expect(reminder.text).toContain('6 work tool calls');
-		expect(reminder.options).toEqual({ deliverAs: 'steer' });
-		expect(fakeCtx.notifications.at(-1)?.message).toContain('reminded it to stop and record the state');
+		expect(reminder.options).toEqual({ triggerTurn: true, deliverAs: 'steer' });
+		expect(fakeCtx.notifications.at(-1)?.message).toContain('queued a reminder to stop and record the state');
 
 		// No further work calls for now: a second reminder must not be sent
 		// (the next work call enforces — covered by the abort test).
@@ -10547,7 +10604,7 @@ describe('ralph-loop extension (finish-up watchdog)', () => {
 
 		const reDelivered = fake.userMessages.at(-1)!;
 		expect(reDelivered.text).toContain('Finish up now');
-		expect(reDelivered.options).toEqual({ deliverAs: 'followUp' });
+		expect(reDelivered.options).toEqual({ triggerTurn: true, deliverAs: 'followUp' });
 		// The recording turn is live: the context-limit cycle renders its
 		// state word as 'finishing' ('recording' is the task-completion and
 		// plan words).
@@ -10700,6 +10757,6 @@ describe('ralph-loop extension (finish-up watchdog)', () => {
 		const resolve = fake.tools.get('ralph_resolve_decision') as typeof ask;
 		await resolve.execute('t', { resolution: 'A' }, undefined, undefined, fakeCtx.ctx);
 		expect(fake.userMessages.at(-1)?.text).toContain('Finish up now');
-		expect(fake.userMessages.at(-1)?.options).toEqual({ deliverAs: 'steer' });
+		expect(fake.userMessages.at(-1)?.options).toEqual({ triggerTurn: true, deliverAs: 'steer' });
 	});
 });

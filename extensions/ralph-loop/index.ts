@@ -74,6 +74,9 @@ const GLOBAL_CONFIG_FILE_NAME = 'config.json';
 const DEFAULT_BRANCH_KEY = 'default';
 /** Marks the beginning of an independent Ralph iteration in the same session. */
 const CONTEXT_BOUNDARY_TYPE = 'ralph-loop-context-boundary';
+const INSTRUCTION_TYPE = 'ralph-loop-instruction';
+const RECORDING_TYPE = 'ralph-loop-recording';
+const REMINDER_TYPE = 'ralph-loop-reminder';
 /** Completion-summary message injected at the start of each fresh Ralph iteration. */
 const COMPLETION_SUMMARY_TYPE = 'ralph-loop-completion-summary';
 /** Marker in a ralph-provided compaction entry's details (distinguishes it from pi's LLM compactions). */
@@ -2352,7 +2355,7 @@ export default function (pi: ExtensionAPI) {
 	// Set when a cycle was queued with its recording prompt deferred (record:
 	// false — an over-budget settle while blocked/aborted/paused, where a
 	// followUp prompt would leak into a decision discussion or be suppressed
-	// by the abort). Cleared the moment the prompt is actually delivered
+	// by the abort). Cleared when the prompt is submitted for delivery
 	// (sendRecordingPrompt, or the resume input handler's transform).
 	let recordingDeferred = false;
 	// Stop reason of the last assistant message of the current run; distinguishes
@@ -2427,24 +2430,22 @@ export default function (pi: ExtensionAPI) {
 	// semantic_loop, output_loop, output_semantic_loop): the settle's recovery
 	// turn renders the right prompt from it. Cleared with loopPoliceAbort.
 	let loopPoliceEvent: string | undefined;
-	// Finish-up watchdog: work tool calls the model may still make after the
-	// finish-up recording prompt was delivered (undefined: no recording turn
-	// was delivered). The prompt stops the model by instruction only, and a
-	// goal-driven model can keep working past it (session 01a1bfcf: six
-	// minutes of diagnostics after the steer — the user had to abort and ask
-	// "did you see the finish up message?"). Work calls within the allowance
-	// are fine (commit, status checks, ralph_todo is a ralph tool and never
-	// counts); once it is exhausted the model gets one reminder steer, and
-	// one further work tool call after that aborts the run so the settle
-	// delivers the recording prompt as a fresh run — the same two-step
-	// semantics as the loop-escape enforcement (intercept, then force).
-	let finishUpWorkCallsLeft: number | undefined;
-	// Work tool calls made when the finish-up window opened (for the reminder's
-	// count). Set together with finishUpWorkCallsLeft.
-	let finishUpWorkCallsAtStart = 0;
-	// The finish-up reminder was already delivered for the current recording
-	// turn; the next work tool call enforces the stop.
-	let finishUpReminded = false;
+	// Pi drains steers after the entire tool batch and follow-ups only after
+	// work stops. Neither queueing nor agent_start proves the model has seen
+	// an instruction. Advance each phase on its own message_end instead.
+	type FinishUp =
+		| { phase: 'recording' | 'reminder'; id: string }
+		| { phase: 'resume' } // ordinary input transformed into the recording turn
+		| { phase: 'counting'; calls: number; limit: number }
+		| { phase: 'reminded' };
+	let finishUp: FinishUp | undefined;
+
+	// sendUserMessage goes into Pi's editable type-ahead buffer. Custom
+	// instructions still reach the model as user-role messages, but Escape
+	// and dequeue cannot restore them alongside the user's draft.
+	const sendInstruction = (content: string, deliverAs: 'steer' | 'followUp', customType = INSTRUCTION_TYPE, details?: string) => {
+		pi.sendMessage({ customType, content, display: true, details }, { triggerTurn: true, deliverAs });
+	};
 	// Set when the extension itself aborts the run to enforce the finish-up:
 	// the settle must not treat that abort as a user Escape (which would pause
 	// the loop) — it delivers the recording prompt as a fresh run instead.
@@ -2694,8 +2695,7 @@ export default function (pi: ExtensionAPI) {
 		recordingDeferred = false;
 		// The finish-up watchdog belongs to the loop that ran: its
 		// allowance must not arm a later loop's first recording turn.
-		finishUpWorkCallsLeft = undefined;
-		finishUpReminded = false;
+		finishUp = undefined;
 		finishUpAbort = false;
 		// A force stop can land while a cycle compaction is in flight; the
 		// pending ralph summary must not hijack a later, unrelated compaction
@@ -3820,7 +3820,7 @@ export default function (pi: ExtensionAPI) {
 						{ triggerTurn: false, deliverAs: 'followUp' }
 					);
 					const prompt = iterationPrompt(state, reason);
-					pi.sendUserMessage(note ? `${prompt}\n\n${resumeWithExtraInfoPrompt(note)}` : prompt, { deliverAs: 'followUp' });
+					sendInstruction(note ? `${prompt}\n\n${resumeWithExtraInfoPrompt(note)}` : prompt, 'followUp');
 				};
 				if (!config.compactionMode) {
 					finishCycle();
@@ -3828,7 +3828,8 @@ export default function (pi: ExtensionAPI) {
 				}
 				const anchor = ctx.sessionManager
 					.getBranch()
-					.findLast((entry) => entry.type === 'message' && entry.message.role === 'user');
+					.findLast((entry) => (entry.type === 'custom_message' && entry.customType === RECORDING_TYPE) ||
+						(entry.type === 'message' && entry.message.role === 'user'));
 				pendingRalphCompaction = {
 					summary:
 						completion ??
@@ -4287,14 +4288,9 @@ export default function (pi: ExtensionAPI) {
 		// When the budget is crossed mid-turn, steer the instruction into the
 		// running turn so the model stops at the next tool boundary instead of
 		// the turn running on until it settles on its own.
-		pi.sendUserMessage(prompt, { deliverAs: options?.midTurn ? 'steer' : 'followUp' });
 		recordingDeferred = false;
-		// The watchdog opens with the prompt: from here on the model may only
-		// make the configured work tool calls before being reminded, then
-		// forced.
-		finishUpWorkCallsLeft = config.finishUpWorkToolLimit;
-		finishUpWorkCallsAtStart = runWorkToolCallCount;
-		finishUpReminded = false;
+		finishUp = { phase: 'recording', id: crypto.randomUUID() };
+		sendInstruction(prompt, options?.midTurn ? 'steer' : 'followUp', RECORDING_TYPE, finishUp.id);
 	};
 
 	const queueCycle = (
@@ -4405,6 +4401,9 @@ export default function (pi: ExtensionAPI) {
 		await configWrite;
 	});
 	pi.on('session_start', async (event, ctx) => {
+		finishUp = undefined;
+		finishUpAbort = false;
+		recordingDeferred = false;
 		workerStatusCtx = ctx;
 		workerPane.close();
 		transcriptPanes.close();
@@ -4663,24 +4662,17 @@ export default function (pi: ExtensionAPI) {
 				const next = await setupAutoLoop(ctx);
 				if (next) queueCycle(ctx, 'context-limit');
 			}
-		}
-		// A model-requested cycle with reload: the recording turn ran in the
-		// pre-reload instance, which dispatched /ralph reload instead of starting
-		// the fresh iteration (durable marker: cycleQueued without
-		// cycleCheckpointing). Continue the cycle on the reloaded code: the
-		// compaction (when enabled) and the fresh iteration now run with the new
-		// extension code, and the context is cut before the first post-reload
-		// request, so the reload never re-sends the finished iteration's long
-		// context.
-		if (state?.enabled && !state.paused && !state.blocked && state.cycleQueued && !state.cycleCheckpointing) {
-			startFreshIteration(ctx);
-		}
-		// The progress-recording turn was interrupted before it ran (the
-		// session quit or crashed mid-cycle — e.g. right after a loop-escape
-		// enforcement abort): re-run it so the queued cycle completes instead
-		// of sitting dead with a checkpoint pending.
-		if (state?.enabled && !state.paused && !state.blocked && state.cycleQueued && state.cycleCheckpointing) {
-			sendRecordingPrompt(ctx);
+		} else if (state?.enabled && state.cycleQueued) {
+			// Recover only a cycle restored from disk. A newly armed auto
+			// cycle above already sent its recording prompt.
+			if (state.blocked || state.paused) {
+				recordingDeferred = !!state.cycleCheckpointing;
+			} else if (state.cycleCheckpointing) {
+				sendRecordingPrompt(ctx);
+			} else {
+				// Pre-reload recording finished; cut before the next request.
+				startFreshIteration(ctx);
+			}
 		}
 		updateStatus(ctx);
 		// `pi --ralph-goal <text|file>`: start the goal loop at session start
@@ -4757,10 +4749,19 @@ export default function (pi: ExtensionAPI) {
 	// between a tool result and the next LLM request).
 	let runSignal: AbortSignal | undefined;
 	pi.on('message_end', (event) => {
-		const message = (event as { message?: { role?: string; stopReason?: string } }).message;
+		const { message } = event;
 		if (message?.role === 'assistant') {
 			lastAssistantStopReason = message.stopReason;
 			runSawAssistantMessage = true;
+		} else if (
+			(finishUp?.phase === 'resume' && message?.role === 'user') ||
+			(finishUp?.phase === 'recording' && message?.role === 'custom' &&
+				message.customType === RECORDING_TYPE && message.details === finishUp.id)
+		) {
+			finishUp = { phase: 'counting', calls: 0, limit: config.finishUpWorkToolLimit };
+		} else if (finishUp?.phase === 'reminder' && message?.role === 'custom' &&
+			message.customType === REMINDER_TYPE && message.details === finishUp.id) {
+			finishUp = { phase: 'reminded' };
 		}
 	});
 
@@ -4821,11 +4822,7 @@ export default function (pi: ExtensionAPI) {
 		runWorkToolCallCount = 0;
 		runSawAssistantMessage = false;
 		runAbortedByUser = false;
-		finishUpReminded = false;
 		finishUpAbort = false;
-		// A recording prompt delivered before this run (followUp) opens its
-		// window against this run's fresh count.
-		finishUpWorkCallsAtStart = 0;
 		runSignal = (ctx as { signal?: AbortSignal }).signal;
 		turnStartedOverBudget = state ? (contextUsageFraction(ctx) ?? 0) >= state.contextThreshold : false;
 	});
@@ -4860,35 +4857,31 @@ export default function (pi: ExtensionAPI) {
 			// cooperation. An already-aborted run (user Escape or our own
 			// abort) is left alone: the settle handles it.
 			if (
-				finishUpWorkCallsLeft !== undefined &&
+				(finishUp?.phase === 'counting' || finishUp?.phase === 'reminded') &&
 				state?.enabled &&
 				!state.paused &&
 				state.cycleQueued &&
 				state.cycleCheckpointing &&
 				!runSignal?.aborted
 			) {
-				finishUpWorkCallsLeft--;
-				if (finishUpWorkCallsLeft > 0) {
-					// Still within the allowance.
-				} else if (!finishUpReminded) {
-					finishUpReminded = true;
-					pi.sendUserMessage(
-						`${automatedPrefix()}${renderPrompt('finish-up-reminder', {
-							manual: state.commitPolicy === 'manual',
-							count: runWorkToolCallCount - finishUpWorkCallsAtStart
-						})}`,
-						{ deliverAs: 'steer' }
-					);
-					ctx.ui.notify(
-						'Ralph: the model is still working after the finish-up instruction — reminded it to stop and record the state',
-						'info'
-					);
+				if (finishUp.phase === 'counting') {
+					const count = ++finishUp.calls;
+					if (count >= finishUp.limit) {
+						finishUp = { phase: 'reminder', id: crypto.randomUUID() };
+						sendInstruction(automatedPrefix() + renderPrompt('finish-up-reminder', {
+							manual: state.commitPolicy === 'manual', count
+						}), 'steer', REMINDER_TYPE, finishUp.id);
+						ctx.ui.notify(
+							'Ralph: the model is still working after the finish-up instruction — queued a reminder to stop and record the state',
+							'info'
+						);
+					}
 				} else {
 					// The reminder did not stop it: enforce. The abort
 					// suppresses pi's queued continuations (user-Escape
 					// semantics), so the recording prompt is not re-queued
 					// here — the settle delivers it.
-					finishUpWorkCallsLeft = undefined;
+					finishUp = undefined;
 					finishUpAbort = true;
 					ctx.abort();
 					ctx.ui.notify(
@@ -4963,7 +4956,7 @@ export default function (pi: ExtensionAPI) {
 				// turn and delivers the nudge there.
 				return;
 			}
-			pi.sendUserMessage(`${automatedPrefix()}${renderPrompt('cycle-on-loop', { event })}`, { deliverAs: 'steer' });
+			sendInstruction(`${automatedPrefix()}${renderPrompt('cycle-on-loop', { event })}`, 'steer');
 			return;
 		}
 		const ctx = lastCtx;
@@ -5018,7 +5011,7 @@ export default function (pi: ExtensionAPI) {
 
 	// Shared by /ralph resume and ordinary input to the paused loop. A pending
 	// cycle resumes its recording/cut rather than silently skipping that work.
-	const resumePausedLoop = (ctx: ExtensionContext, note?: string): string | undefined => {
+	const resumePausedLoop = (ctx: ExtensionContext, note?: string, streaming?: 'steer' | 'followUp'): string | undefined => {
 		if (!state?.enabled || !state.paused || state.blocked) return;
 		persistState({ ...state, paused: false, draftPaused: false, stallPaused: false,
 			progress: state.stallPaused && state.progress ? { ...state.progress, streak: 0 } : state.progress });
@@ -5034,12 +5027,14 @@ export default function (pi: ExtensionAPI) {
 				startFreshIteration(ctx, note);
 				return;
 			}
-			// The recording prompt was deferred by an over-budget settle while
-			// paused: it is delivered here, so the deferral is done.
+			if (streaming) {
+				// Don't prefix editable type-ahead with the recording prompt.
+				if (recordingDeferred || !finishUp) sendRecordingPrompt(ctx, { midTurn: streaming === 'steer' });
+				return;
+			}
+			// Idle resume starts a user turn. Wait for its delivery too.
 			recordingDeferred = false;
-			finishUpWorkCallsLeft = config.finishUpWorkToolLimit;
-			finishUpWorkCallsAtStart = runWorkToolCallCount;
-			finishUpReminded = false;
+			finishUp = { phase: 'resume' };
 			const prompt = recordingPromptFor(state, taskCount?.total ?? 0);
 			return note ? `${prompt}\n\n${renderPrompt('recording-extra-info', { extraInfo: note })}` : prompt;
 		}
@@ -5073,7 +5068,9 @@ export default function (pi: ExtensionAPI) {
 		// for the loop, not a side conversation. Extension commands (e.g.
 		// /ralph stop) never reach this handler.
 		if (state.paused) {
-			const text = resumePausedLoop(ctx, event.text);
+			const queuedRecording = event.streamingBehavior && state.cycleCheckpointing;
+			const text = resumePausedLoop(ctx, event.text, event.streamingBehavior);
+			if (queuedRecording) return; // Pi queues the original text and images.
 			return text === undefined ? { action: 'handled' } : { action: 'transform', text };
 		}
 		if (!state.cycleQueued && !state.stopRequested) humanInputSinceSettle = true;
@@ -5188,9 +5185,9 @@ export default function (pi: ExtensionAPI) {
 					// recording prompt was lost with the abort: re-deliver it.
 					sendRecordingPrompt(ctx);
 				} else if (event && LOOP_POLICE_REASONING_EVENTS.has(event)) {
-					pi.sendUserMessage(`${automatedPrefix()}${renderPrompt('cycle-on-loop', { event })}`, { deliverAs: 'followUp' });
+					sendInstruction(`${automatedPrefix()}${renderPrompt('cycle-on-loop', { event })}`, 'followUp');
 				} else {
-					pi.sendUserMessage(`${automatedPrefix()}${renderPrompt('loop-police-recovery', {})}`, { deliverAs: 'followUp' });
+					sendInstruction(`${automatedPrefix()}${renderPrompt('loop-police-recovery', {})}`, 'followUp');
 				}
 				return;
 			}
@@ -5292,8 +5289,10 @@ export default function (pi: ExtensionAPI) {
 			// delivered (session 01a26c0c: a phantom "6 work tool calls"
 			// reminder, then the enforcement abort of a legitimate
 			// `git status` eleven minutes into the next task).
-			finishUpWorkCallsLeft = undefined;
-			finishUpReminded = false;
+			// Dequeue without abort clears the agent's custom queue as well.
+			// A clean settle then owes a recording turn, not a context cut.
+			if (finishUp?.phase === 'recording') recordingDeferred = true;
+			finishUp = undefined;
 			finishUpAbort = false;
 			// The progress-recording turn (context checkpoint or completion record)
 			// is an intentionally separate, docs-only turn. Once it settles, start
@@ -5456,7 +5455,7 @@ export default function (pi: ExtensionAPI) {
 					nudgedIds: [...(state.nudgedIds ?? []), ...fresh],
 					continuationPending: true
 				});
-				pi.sendUserMessage(`${automatedPrefix()}${renderPrompt('continue-loop', {})}`, { deliverAs: 'followUp' });
+				sendInstruction(`${automatedPrefix()}${renderPrompt('continue-loop', {})}`, 'followUp');
 				return;
 			}
 			if (action) {
@@ -5482,7 +5481,7 @@ export default function (pi: ExtensionAPI) {
 				(openWorkTaskCount(current, countCategory(state)) > 0 ||
 					(state.mode === 'goal' && goalStatus(current) === 'open'))
 			) {
-				pi.sendUserMessage(`${automatedPrefix()}${renderPrompt('continue-after-input', {})}`, { deliverAs: 'followUp' });
+				sendInstruction(`${automatedPrefix()}${renderPrompt('continue-after-input', {})}`, 'followUp');
 				return;
 			}
 

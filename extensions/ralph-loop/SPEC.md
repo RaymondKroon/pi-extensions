@@ -289,8 +289,8 @@ in one deterministic step — when **compaction mode** is enabled (config
   (`details.source === 'ralph-loop'`, `fromHook: true`). Pi records the
   compaction entry, re-renders the TUI from the cut point, and makes **no LLM
   call** — there is no "compact action". The cut point (`firstKeptEntryId`)
-  is the recording prompt's entry (the last user message in the branch at
-  cycle time), so the retained tail is the small, informative recording
+  is the latest recording instruction or user message (including typed
+  resumes and older sessions), so the retained tail is the small, informative recording
   turn; the fallback is pi's prepared cut point. With compaction mode off,
   no compaction is attempted: the finished iteration stays visible in the TUI
   and the summary/boundary/prompt messages are sent directly.
@@ -466,6 +466,12 @@ task/goal/auto code paths to one loop with two orthogonal axes.
   mid-task `contextCheckpointPrompt` is kept only for task-less goal
   iterations (planning/re-evaluation checkpoint the goal via
   `ralph_goal checkpoint`) and Markdown backlogs.
+- **Queued instructions.** Use triggering custom messages for automated
+  steers and follow-ups. Pi sends their content to the model as user-role
+  text but never restores it into the editable input on Escape or dequeue.
+  Leave genuine queued user text and drafts alone. If dequeue removes an
+  undelivered recording instruction, a clean settle starts the recording
+  turn before cutting context. Escape still pauses until resume.
 - **Finish-up watchdog.** The finish-up recording prompt stops the model by
   instruction only, and a goal-driven model can keep working past it (session
   01a1bfcf: ~6 minutes of diagnostics after the mid-turn steer — the user had
@@ -473,13 +479,16 @@ task/goal/auto code paths to one loop with two orthogonal axes.
   non-ralph (work) tool calls after the recording prompt is delivered: within
   the configured `finishUpWorkToolLimit` (default 6, `/ralph config`) the
   model may commit and check state; the exhausted allowance steers one
-  reminder (`prompts/finish-up-reminder.md`); one further work tool call aborts
+  reminder (`prompts/finish-up-reminder.md`); one further work tool call
+  **after reminder delivery** aborts
   the run, and the settle delivers the recording prompt as a fresh run (the
   abort suppresses pi's queued continuations, so the prompt is not re-queued at
   abort time — the same two-step semantics as the loop-escape enforcement:
   intercept, then force). The watchdog is gated on the live state
   (`cycleQueued` + `cycleCheckpointing`), re-opens whenever a recording prompt
-  is (re-)sent, and stays silent on a run the user already aborted.
+  is delivered, and stays silent on a run the user already aborted. Both
+  phases wait for Pi's matching `message_end`: sibling calls already in
+  flight when a message is enqueued do not count against it.
 - **Auto-loop checkpoint handoff.** Auto loops started with the checkpoint
   handoff (`RalphState.checkpointHandoff`, set at loop start) record the
   in-progress task's progress in its checkpoint field instead of rewriting

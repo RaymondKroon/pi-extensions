@@ -4,6 +4,7 @@ import {
 	createCodemodeExtension,
 	DefaultResourceLoader,
 	initTheme,
+	InteractiveMode,
 	ModelRuntime,
 	SessionManager,
 	type AgentSession
@@ -1614,9 +1615,9 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			// prompt is already in the branch by now).
 			const recordingPrompt = branch.find(
 				(entry) =>
-					entry.type === 'message' &&
-					entry.message.role === 'user' &&
-					JSON.stringify(entry.message.content).includes('A Ralph TODO task was just completed')
+					entry.type === 'custom_message' &&
+					entry.customType === 'ralph-loop-recording' &&
+					JSON.stringify(entry.content).includes('A Ralph TODO task was just completed')
 			);
 			expect(recordingPrompt).toBeDefined();
 			expect(compaction!.firstKeptEntryId).toBe(recordingPrompt!.id);
@@ -1673,6 +1674,63 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			expect(freshRequest).not.toContain(BLOB_MARKER);
 		}
 	);
+
+	for (const dequeue of ['recording', 'reminder', 'neither']) {
+		test(`finish-up delivery and Pi editor restoration: dequeue ${dequeue}`, { timeout: 30000 }, async () => {
+			const path = join(projectDir, 'scratch.txt');
+			const read = (id: string) => toolCallResponder('read', { path }, id);
+			await writeFile(join(agentDir, 'settings.json'), JSON.stringify({ compaction: { enabled: false } }));
+			endpoint = startMockEndpoint([
+				writeToolCallResponder(path, 'work'),
+				writeToolCallResponder(path, 'cross budget', { prompt_tokens: 13000, completion_tokens: 800 }),
+				read('in-flight'), // already generated when the recording steer is queued
+				...(dequeue === 'recording' ? [textResponder('Work stopped.')] :
+					Array.from({ length: 6 }, (_, i) => read(`after-${i + 1}`))),
+				textResponder('Recorded.'),
+				textResponder('Fresh iteration.')
+			]);
+			const target = dequeue === 'recording' ? 'in-flight' : 'after-6';
+			const steer = '[Automated Ralph loop instruction, not from the human user]\n\nFinish up now — my quotation';
+			const followUp = 'My follow-up';
+			const sess = await createRalphSession(endpoint.port, {
+				contextThresholds: { __default__: 0.6 }, dndMode: false, maxIterations: 10
+			}, {}, api => {
+				(api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI).on('tool_call', async event => {
+					if (dequeue === 'neither' || event.toolCallId !== target) return;
+					await sess.prompt(steer, { streamingBehavior: 'steer' });
+					await sess.prompt(followUp, { streamingBehavior: 'followUp' });
+				});
+			});
+			sess.setSteeringMode('all');
+			let editor = 'Unsent draft';
+			let queued: string[] = [];
+			sess.subscribe(event => {
+				if (dequeue === 'neither' || event.type !== 'tool_execution_end' || event.toolCallId !== target) return;
+				queued = sess.agent.peekQueuedMessages().flatMap(m => m.role === 'custom' ? [m.customType] : []);
+				// Run Pi's real restore/clear path, substituting only the terminal surface.
+				const mode = Object.create(InteractiveMode.prototype, {
+					session: { value: sess }, compactionQueuedMessages: { value: [], writable: true },
+					editor: { value: { getText: () => editor, setText: (text: string) => { editor = text; } } },
+					updatePendingMessagesDisplay: { value: () => {} }
+				});
+				mode.restoreQueuedMessagesToEditor();
+			});
+			await sess.prompt('/ralph start');
+			await waitForRequestContaining('Resume from saved progress.', 15000);
+			const requests = endpoint.requests.map(requestText);
+			if (dequeue !== 'neither') {
+				expect(queued).toEqual([`ralph-loop-${dequeue}`]);
+				expect(editor).toBe(`${steer}\n\n${followUp}\n\nUnsent draft`);
+				expect(requests.join('')).not.toContain('my quotation');
+			}
+			// Dequeue clears custom messages too: settle must recover a missing
+			// recording before cutting context, but never enforce a lost reminder.
+			expect(requests.findIndex(r => r.includes('Finish up now'))).toBe(dequeue === 'recording' ? 4 : 3);
+			expect(requests.findIndex(r => r.includes('6 work tool calls'))).toBe(dequeue === 'neither' ? 9 : -1);
+			expect(requests.at(-2)!.match(/Finish up now/g)).toHaveLength(1);
+			expect(requests.at(-1)).not.toContain('Finish up now');
+		});
+	}
 
 	test('pause and resume are operator commands even while a response is streaming', { timeout: 15000 }, async () => {
 		endpoint = startMockEndpoint([], (body) => lastUserText(body).includes('this message resumes it')
