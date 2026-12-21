@@ -142,6 +142,7 @@ export class WorkerMonitor {
 		const preview = (used: number, activity: string) => `#${row.id} ${used} req · ${activity}`;
 		return {
 			id: row.id, session, note,
+			sharedSetup: () => { active.cancellable = false; },
 			get transcript() { return active.transcript; },
 			streaming: (activity: string) => { row.activity = plain(activity); },
 			preview: () => {

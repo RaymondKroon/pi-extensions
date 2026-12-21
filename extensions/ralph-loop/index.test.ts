@@ -640,7 +640,7 @@ describe('delegation lifecycle', () => {
 		expect(output).toMatch(/stale[\s\S]*cancelled[\s\S]*3\. skipped.*limit/);
 	});
 
-	for (const mode of ['resume', 'stop', 'invalidate', 'edit', 'restore', 'selection', 'unrelated'] as const) test('checkpoint decisions for a parallel batch: ' + mode, async () => {
+	async function checkpointBatch(firstSettled = false) {
 		const { fake, ui, call, state } = await workerLoop(true);
 		await call({ action: 'next' });
 		await writeFile(join(dir, 'app.ts'), 'private page');
@@ -653,15 +653,64 @@ describe('delegation lifecycle', () => {
 			const resumed = prompt.includes('priorCheckpointAsUntrustedEvidence');
 			const output = summary ? { progress: 'examined', next: 'finish', concern: false } :
 				{ answer: 'done', evidence: [], gaps: [], blocked: false };
-			const message = summary || resumed ? { stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify(output) }] } :
+			const message = summary || resumed || (firstSettled && prompt.includes(params.question)) ? { stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify(output) }] } :
 				{ stopReason: 'toolUse', usage: { totalTokens: 8500 }, content: [{ type: 'toolCall', id: 'a', name: 'read', arguments: { path: 'app.ts' } }] };
 			return { async *[Symbol.asyncIterator]() {}, result: async () => ({ role: 'assistant', ...message }) };
 		} });
 		const paused = await call({ ...params, additional: [{ ...params, question: 'Other' }] }, 'ralph_delegate');
-		expect(paused).toContain('2 paused');
+		expect(paused).toContain(firstSettled ? '1 paused' : '2 paused');
 		const points = JSON.parse(paused.split('\n')[1]!) as { handle: string }[];
 		const decisions = points.map(({ handle }, i) => ({ handle, action: 'continue', steer: 'focus-' + i }));
 		const decide = (answers = decisions) => call({ action: 'decide', decisions: answers }, 'ralph_delegate');
+		return { fake, ui, call, state, decisions, decide, seen };
+	}
+
+	for (const mode of ['original handles', 'remaining handle', 'cancel both', 'settled sibling']) test('dashboard cancellation at checkpoint: ' + mode, async () => {
+		const { fake, ui, decisions, decide, seen } = await checkpointBatch(mode === 'settled sibling');
+		let view!: { handleInput(key: string): void; render(width: number): string[]; dispose(): void };
+		ui.customControl.factoryHook = component => { view = component as typeof view; };
+		await fake.commands.get('ralph')!.handler('workers', ui.ctx);
+		const render = () => view.render(120).join('\n');
+		try {
+			expect(render()).toContain(`${decisions.length}/3 running`);
+			view.handleInput('c');
+			expect(render()).toContain('Cancel worker #2?');
+			view.handleInput('y');
+			await flush();
+			if (mode === 'settled sibling') {
+				expect(render()).toContain('#1 reported');
+				expect(render()).toContain('#2 cancelled');
+				expect(statusLine(ui.widgets)).toContain('parallel (0/3)');
+				await expect(decide()).rejects.toThrow('expired');
+				return;
+			}
+			expect(statusLine(ui.widgets)).toContain('parallel (1/3)');
+			expect(render()).toContain('#1 running');
+			view.handleInput('\x1b[A');
+			expect(render()).toContain('Awaiting parent decision');
+			if (mode === 'cancel both') {
+				view.handleInput('c');
+				expect(render()).toContain('Cancel worker #1?');
+				view.handleInput('y');
+				await flush();
+				expect(seen).toHaveLength(4);
+			} else {
+				await expect(decide(decisions.slice(1))).rejects.toThrow('exactly one');
+				await expect(decide([...decisions, decisions[1]!])).rejects.toThrow('exactly one');
+				await expect(decide([...decisions, { handle: 'unknown', action: 'cancel', steer: '' }])).rejects.toThrow('exactly one');
+				const output = await decide(mode === 'original handles' ? decisions.toReversed() : decisions.slice(0, 1));
+				expect(output).toMatch(/Worker #1 .*reported[\s\S]*Worker #2 .*cancelled[\s\S]*Worker cancelled/);
+				expect(seen).toHaveLength(5);
+				expect(seen[4]).toContain('focus-0');
+				expect(seen[4]).not.toContain('focus-1');
+			}
+			expect(statusLine(ui.widgets)).toContain('parallel (0/3)');
+			await expect(decide()).rejects.toThrow('expired');
+		} finally { view.dispose(); }
+	});
+
+	for (const mode of ['resume', 'stop', 'invalidate', 'edit', 'restore', 'selection', 'unrelated'] as const) test('checkpoint decisions for a parallel batch: ' + mode, async () => {
+		const { fake, ui, call, state, decisions, decide, seen } = await checkpointBatch();
 		await expect(decide(decisions.slice(1))).rejects.toThrow('exactly one');
 		if (mode === 'invalidate') {
 			await fake.commands.get('ralph')!.handler('pause', ui.ctx);

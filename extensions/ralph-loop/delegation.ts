@@ -10,6 +10,9 @@ export interface Deadline {
 }
 export type Slot = Deadline & { cancel: () => void; release: () => void };
 
+// Distinguish an individual cancellation from pool shutdown and expiry.
+export class SlotCancelled extends Error {}
+
 /** One admission point per extension instance. No queue and no implicit retries. */
 export class WorkerPool {
 	private running = new Set<AbortController>();
@@ -51,7 +54,8 @@ export class WorkerPool {
 		};
 		try {
 			persist({ ...counts, [key]: used + 1 });
-			return { signal: controller.signal, check, elapsedMs, cancel: abort, release };
+			const cancel = () => controller.abort(new SlotCancelled('Worker cancelled'));
+			return { signal: controller.signal, check, elapsedMs, cancel, release };
 		} catch (error) {
 			release();
 			throw error;

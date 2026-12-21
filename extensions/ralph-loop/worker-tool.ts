@@ -6,7 +6,7 @@ import { ApprovalBarrier, type Answer } from './worker-approvals.ts';
 import { Backlog } from './backlog.ts';
 import { canDelegate, snapshot, taskScope, type ParentState } from './worker-assignment.ts';
 import { batchPrefix } from './worker-batch.ts';
-import { WorkerPool, type LaunchCounts, type Slot } from './delegation.ts';
+import { SlotCancelled, WorkerPool, type LaunchCounts, type Slot } from './delegation.ts';
 import { resolveWorkerModel, type DelegationSettings } from './delegation-settings.ts';
 import { permissionEdit, permissionReader } from './worker-read.ts';
 import { Candidates, prepareImplementation } from './worker-candidates.ts';
@@ -335,7 +335,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 						for (const [i, job] of jobs) {
 							const now = snapshot(parent.state(), job.assignment.role, assignments[i]);
 							if (now.selected !== job.before.selected || now.fingerprint !== job.before.fingerprint) throw Error('Assignment changed');
-							if (!results[i]) {
+							if (barrier.isWaiting(i)) {
 								job.slot.check();
 								if (!continuing?.has(i)) continue;
 								const current = select(ctx, parent.settings(), job.assignment.role);
@@ -379,8 +379,12 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 							id = nextId; ctx = nextCtx; signal = nextSignal; onUpdate = update;
 							validate(continuing);
 							const anchor = continuing.values().next().value;
-							if (base && anchor !== undefined && JSON.stringify(await checkout(ctx.cwd, jobs.get(anchor)!.slot)) !== JSON.stringify(await base)) {
-								throw Error('Worker checkout changed');
+							if (base && anchor !== undefined) {
+								// As at launch, no individual cancellation during shared Git setup.
+								for (const job of jobs.values()) job.tracking.sharedSetup();
+								if (JSON.stringify(await checkout(ctx.cwd, jobs.get(anchor)!.slot)) !== JSON.stringify(await base)) {
+									throw Error('Worker checkout changed');
+								}
 							}
 							validate(continuing);
 							signal?.throwIfAborted();
@@ -394,8 +398,15 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 							nextSignal?.removeEventListener('abort', abort);
 						}
 					};
-					for (const job of jobs.values()) job.slot.signal.addEventListener('abort', () => {
-						if (pending?.resume === resume) abort();
+					for (const [i, job] of jobs) job.slot.signal.addEventListener('abort', () => {
+						if (pending?.resume !== resume) return;
+						if (!(job.slot.signal.reason instanceof SlotCancelled)) return abort();
+						if (barrier.withdraw(i) === 0) {
+							// No more decisions will collect this batch. Preserve settled
+							// reports in the dashboard, but never offer unreachable patches.
+							pending = undefined;
+							for (const sibling of jobs.values()) sibling.candidate = undefined;
+						}
 					}, { once: true });
 					const completion = finish().finally(() => {
 						if (pending?.resume === resume) pending = undefined;

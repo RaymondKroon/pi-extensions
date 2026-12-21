@@ -3,6 +3,7 @@ import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, watch, writeF
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAssistantMessageEventStream, getCurrentTools, type Context } from '@earendil-works/pi-ai';
+import { ApprovalBarrier } from './worker-approvals.ts';
 import { WorkerSession } from './worker-session.ts';
 import { WorkerPool, type LaunchCounts } from './delegation.ts';
 import { workerSettings } from './delegation-settings.ts';
@@ -26,6 +27,24 @@ function provider(replies: unknown[][], seen: Context[] = [], cost = 0.01, total
 	} } as unknown as Parameters<typeof runWorker>[0];
 }
 const signal = new AbortController().signal;
+
+test('a withdrawn handle is ignored only in the round that issued it', async () => {
+	const barrier = new ApprovalBarrier(2);
+	const point = { iteration: 1, progress: 'started', next: 'review', concern: false };
+	const first = barrier.pause(0, point);
+	void barrier.pause(1, point);
+	const original = barrier.points().map(({ handle }) => ({ handle, action: 'continue' as const }));
+	barrier.withdraw(1);
+	barrier.settle(1);
+	barrier.validate(original)();
+	expect(await first).toEqual(original[0]!);
+
+	const second = barrier.pause(0, { ...point, iteration: 2 });
+	const current = { handle: barrier.points()[0]!.handle, action: 'finish' as const };
+	for (const old of original) expect(() => barrier.validate([current, old])).toThrow('exactly one');
+	barrier.validate([current])();
+	expect(await second).toEqual(current);
+});
 
 test('checkpoint keeps the transcript but resumes with only the assignment, summary and steering', async () => {
 	const seen: Context[] = [];

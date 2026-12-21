@@ -8,11 +8,23 @@ type Waiter = { index: number; point: Checkpoint; handle: string; resolve: (deci
  * suspended before a fresh context. No worker may use a detached host call. */
 export class ApprovalBarrier {
 	private waiting = new Map<number, Waiter>();
+	private withdrawn = new Set<string>();
 	private ready?: () => void;
 	private remaining: number;
 	constructor(count: number) { this.remaining = count; }
 	private notify() {
 		if (this.remaining && this.waiting.size === this.remaining) this.ready?.();
+	}
+	isWaiting(index: number) { return this.waiting.has(index); }
+	// The dashboard can cancel after the parent has seen the handles. The
+	// abort signal unwinds that worker; only its handle survives until release.
+	withdraw(index: number) {
+		const waiter = this.waiting.get(index);
+		if (waiter) {
+			this.withdrawn.add(waiter.handle);
+			this.waiting.delete(index);
+		}
+		return this.waiting.size;
 	}
 	settle(index: number) {
 		this.waiting.delete(index);
@@ -36,12 +48,15 @@ export class ApprovalBarrier {
 	}
 	validate(answers: Answer[]) {
 		const unique = new Map(answers.map(answer => [answer.handle, answer]));
-		if (!this.waiting.size || answers.length !== this.waiting.size || [...this.waiting.values()].some(w => !unique.has(w.handle))) {
+		const duplicate = unique.size !== answers.length;
+		for (const handle of this.withdrawn) unique.delete(handle);
+		if (duplicate || !this.waiting.size || unique.size !== this.waiting.size || [...this.waiting.values()].some(w => !unique.has(w.handle))) {
 			throw Error('Supply exactly one decision per current checkpoint handle');
 		}
 		return () => {
 			for (const waiter of this.waiting.values()) waiter.resolve(unique.get(waiter.handle)!);
 			this.waiting.clear();
+			this.withdrawn.clear();
 		};
 	}
 }

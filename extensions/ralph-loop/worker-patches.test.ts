@@ -208,7 +208,7 @@ exec "${gitPath}" "$@"
 	}
 }, 3000);
 
-for (const phase of ['setup', 'candidate', 'delivery', 'success', 'resume', 'invalidate']) {
+for (const phase of ['setup', 'candidate', 'delivery', 'success', 'resume', 'invalidate', 'expire', 'cancel']) {
 	test(`worker runtime covers Git preparation through result delivery: ${phase}`, async () => {
 		const previous = process.env.PI_CODING_AGENT_DIR;
 		process.env.PI_CODING_AGENT_DIR = agent;
@@ -216,7 +216,7 @@ for (const phase of ['setup', 'candidate', 'delivery', 'success', 'resume', 'inv
 			const storage = join(agent, 'ralph', 'worktrees');
 			const todoPath = join(agent, 'tasks.ralph');
 			writeFileSync(todoPath, '# ralph v2\n\nT 1 - "Edit"\n');
-			const cycling = phase === 'resume' || phase === 'invalidate';
+			const cycling = ['resume', 'invalidate', 'expire', 'cancel'].includes(phase);
 			const settings = workerSettings({ enabled: true, patches: true, maxAgentRuntimeSeconds: 1 });
 			let ms = 0, requests = 0, charged = 0;
 			// Advance the clock during actual Git work, not via a timer.
@@ -266,17 +266,25 @@ for (const phase of ['setup', 'candidate', 'delivery', 'success', 'resume', 'inv
 				expect(readdirSync(storage)).toHaveLength(1);
 				const [{ handle }] = JSON.parse(output.content[0]!.text.split('\n')[1]!);
 				const resume = () => run('resume', { action: 'decide', decisions: [{ handle, action: 'continue' }] }, undefined, () => {}, ctx);
-				if (phase === 'invalidate') {
-					writeFileSync(todoPath, '# ralph v2\n\nT 1 - "Replaced"\n');
-					ext.revalidatePaused();
+				expect(ext.monitor.canCancel(1)).toBeTrue();
+				if (phase !== 'resume') {
+					if (phase === 'cancel') ext.monitor.cancel(1);
+					else {
+						if (phase === 'expire') ms = 1100;
+						else writeFileSync(todoPath, '# ralph v2\n\nT 1 - "Replaced"\n');
+						ext.revalidatePaused();
+					}
 					await expect(resume()).rejects.toThrow('expired');
 					await new Promise(resolve => setImmediate(resolve));
+					expect(requests).toBe(2);
 					expect(pool.active).toBe(0);
 					expect(readdirSync(storage)).toEqual([]);
 					expect(git('status', '--porcelain')).toBe('');
 					return;
 				}
-				output = await resume();
+				const resuming = resume();
+				expect(ext.monitor.canCancel(1)).toBeFalse(); // shared checkout
+				output = await resuming;
 			}
 			const result = output.details.results[0]!;
 			expect(charged).toBe(1);
