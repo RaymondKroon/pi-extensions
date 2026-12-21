@@ -640,7 +640,7 @@ describe('delegation lifecycle', () => {
 		expect(output).toMatch(/stale[\s\S]*cancelled[\s\S]*3\. skipped.*limit/);
 	});
 
-	for (const mode of ['resume', 'stop', 'invalidate'] as const) test('checkpoint decisions for a parallel batch: ' + mode, async () => {
+	for (const mode of ['resume', 'stop', 'invalidate', 'edit', 'restore', 'selection', 'unrelated'] as const) test('checkpoint decisions for a parallel batch: ' + mode, async () => {
 		const { fake, ui, call, state } = await workerLoop(true);
 		await call({ action: 'next' });
 		await writeFile(join(dir, 'app.ts'), 'private page');
@@ -670,6 +670,23 @@ describe('delegation lifecycle', () => {
 			await expect(decide()).rejects.toThrow();
 			return;
 		}
+		if (mode === 'edit' || mode === 'restore' || mode === 'selection') {
+			if (mode === 'restore') {
+				await call({ action: 'update', task: '1', title: 'Temporary' });
+				await call({ action: 'update', task: '1', title: 'Task one' });
+				await call({ action: 'next' });
+			} else if (mode === 'selection') {
+				await call({ action: 'move', task: '3', direction: 'up' }); // clears selection, task 1 unchanged
+			} else {
+				await call({ action: 'update', task: '1', body: 'Different constraints' });
+			}
+			await flush();
+			expect(statusLine(ui.widgets)).toContain('parallel (0/3)');
+			await expect(decide()).rejects.toThrow('expired');
+			expect(seen).toHaveLength(4);
+			return;
+		}
+		if (mode === 'unrelated') await call({ action: 'update', task: '2', body: 'Separate work' });
 		if (mode === 'stop') {
 			Object.assign(ui.ctx.model, { id: 'changed' });
 			const output = await decide([{ ...decisions[0]!, action: 'finish' }, { ...decisions[1]!, action: 'cancel' }]);

@@ -208,7 +208,7 @@ exec "${gitPath}" "$@"
 	}
 }, 3000);
 
-for (const phase of ['setup', 'candidate', 'delivery', 'success']) {
+for (const phase of ['setup', 'candidate', 'delivery', 'success', 'resume', 'invalidate']) {
 	test(`worker runtime covers Git preparation through result delivery: ${phase}`, async () => {
 		const previous = process.env.PI_CODING_AGENT_DIR;
 		process.env.PI_CODING_AGENT_DIR = agent;
@@ -216,6 +216,7 @@ for (const phase of ['setup', 'candidate', 'delivery', 'success']) {
 			const storage = join(agent, 'ralph', 'worktrees');
 			const todoPath = join(agent, 'tasks.ralph');
 			writeFileSync(todoPath, '# ralph v2\n\nT 1 - "Edit"\n');
+			const cycling = phase === 'resume' || phase === 'invalidate';
 			const settings = workerSettings({ enabled: true, patches: true, maxAgentRuntimeSeconds: 1 });
 			let ms = 0, requests = 0, charged = 0;
 			// Advance the clock during actual Git work, not via a timer.
@@ -249,22 +250,42 @@ for (const phase of ['setup', 'candidate', 'delivery', 'success']) {
 				modelRegistry: { hasConfiguredAuth: () => true, streamSimple: () => {
 					requests++;
 					return { async *[Symbol.asyncIterator]() {}, result: async () => requests === 1 ?
-						{ role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'write', name: 'edit',
+						{ role: 'assistant', stopReason: 'toolUse', usage: { totalTokens: cycling ? 26000 : 100 },
+							content: [{ type: 'toolCall', id: 'write', name: 'edit',
 							arguments: { path: 'output.ts', oldText: '', newText: 'result' } }] } :
+						cycling && requests === 2 ?
+						{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ progress: 'edited', next: 'report', concern: false }) }] } :
 						{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ answer: 'Proposal ready', evidence: [], gaps: [], blocked: false }) }] }
 					};
 				} }
 			};
-			const output = await run('job', { role: 'implement', question: 'Add output', files: ['app.ts'], writes: ['output.ts'] },
+			let output = await run('job', { role: 'implement', question: 'Add output', files: ['app.ts'], writes: ['output.ts'] },
 				undefined, () => { if (phase === 'delivery' && pool.active === 0) ms = 1200; }, ctx);
+			if (cycling) {
+				expect(output.content[0]!.text).toContain('1 paused');
+				expect(readdirSync(storage)).toHaveLength(1);
+				const [{ handle }] = JSON.parse(output.content[0]!.text.split('\n')[1]!);
+				const resume = () => run('resume', { action: 'decide', decisions: [{ handle, action: 'continue' }] }, undefined, () => {}, ctx);
+				if (phase === 'invalidate') {
+					writeFileSync(todoPath, '# ralph v2\n\nT 1 - "Replaced"\n');
+					ext.revalidatePaused();
+					await expect(resume()).rejects.toThrow('expired');
+					await new Promise(resolve => setImmediate(resolve));
+					expect(pool.active).toBe(0);
+					expect(readdirSync(storage)).toEqual([]);
+					expect(git('status', '--porcelain')).toBe('');
+					return;
+				}
+				output = await resume();
+			}
 			const result = output.details.results[0]!;
 			expect(charged).toBe(1);
-			expect(requests).toBe(phase === 'setup' ? 0 : 2);
+			expect(requests).toBe(phase === 'setup' ? 0 : cycling ? 3 : 2);
 			expect(result.elapsedMs).toBe(ms);
 			expect(pool.active).toBe(0);
 			expect(readdirSync(storage)).toEqual([]);
 			expect(git('status', '--porcelain')).toBe('');
-			if (phase === 'success') {
+			if (phase === 'success' || phase === 'resume') {
 				expect(result.status).toBe('reported');
 				expect(output.content[0]!.text).toContain('Candidate ');
 			} else {

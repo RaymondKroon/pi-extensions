@@ -72,7 +72,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 	let generation = 0;
 	type Output = { content: { type: 'text'; text: string }[]; details: { summary?: string; results?: (WorkerResult | undefined)[]; previews?: string[] } };
 	type Resume = (answers: Answer[], id: string, ctx: ExtensionToolContext, signal?: AbortSignal, update?: AgentToolUpdateCallback<unknown>) => Promise<Output>;
-	let pending: Resume | undefined;
+	let pending: { resume: Resume; revalidate: () => void } | undefined;
 	let registered = false;
 	function register() {
 		if (registered) return;
@@ -115,7 +115,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 				if (!canDelegate(state)) throw Error('Delegation requires an active work turn');
 				if (action === 'decide') {
 					if (!pending || !params.decisions) throw Error('Missing or expired worker checkpoint');
-					return pending(params.decisions, id, ctx, signal, onUpdate);
+					return pending.resume(params.decisions, id, ctx, signal, onUpdate);
 				}
 				if (pending) throw Error('Decide the paused batch before launching more workers');
 				if (action !== 'run') {
@@ -226,7 +226,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 					let abandoned = false;
 					const abort = () => {
 						abandoned = true;
-						if (pending === resume) pending = undefined;
+						if (pending?.resume === resume) pending = undefined;
 						for (const job of jobs.values()) job.slot.cancel();
 					};
 					const finish = async (): Promise<Output> => {
@@ -354,7 +354,11 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 							validate();
 							const points = barrier.points();
 							const summary = points.length + ' paused · decide every handle';
-							pending = resume;
+							pending = { resume, revalidate() {
+								// Invalidate at the mutation, even if a later edit restores the
+								// original assignment. Only unwind this barrier's workspaces.
+								try { validate(); } catch { abort(); }
+							} };
 							return { content: [{ type: 'text', text: summary + '\n' + JSON.stringify(points) }], details: { summary } };
 						} catch (error) {
 							abort();
@@ -391,10 +395,10 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 						}
 					};
 					for (const job of jobs.values()) job.slot.signal.addEventListener('abort', () => {
-						if (pending === resume) abort();
+						if (pending?.resume === resume) abort();
 					}, { once: true });
 					const completion = finish().finally(() => {
-						if (pending === resume) pending = undefined;
+						if (pending?.resume === resume) pending = undefined;
 						for (const [i, job] of jobs) {
 							job.slot.release();
 							job.tracking.finish(delivered ? results[i] : undefined);
@@ -447,6 +451,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 	return {
 		register, monitor, followUp,
 		active: () => pool.active,
+		revalidatePaused: () => pending?.revalidate(),
 		cancel: () => { generation++; pending = undefined; applying?.abort.abort(); pool.cancel(); candidates.clear(); },
 		ownsCall: (id?: string) => id !== undefined && (reading.has(id) || applying?.id === id)
 	};

@@ -2516,6 +2516,7 @@ export default function (pi: ExtensionAPI) {
 	const persistState = (next: RalphState) => {
 		if (!canDelegate(next) || next.iteration !== state?.iteration || next.todoPath !== state?.todoPath) workerTool.cancel();
 		state = next;
+		workerTool.revalidatePaused();
 		pi.appendEntry(STATE_TYPE, next);
 	};
 
@@ -2656,6 +2657,7 @@ export default function (pi: ExtensionAPI) {
 		} catch (error) {
 			throw new Error(`could not write ${todoPath}: ${error instanceof Error ? error.message : String(error)}`);
 		}
+		workerTool.revalidatePaused();
 		refreshCounts(backlog, category);
 		if (goalDraft && blocksGoalDraft(goalState) && todoPath === autoTodoPath(ctx)) setGoalDraft(ctx);
 		updateStatus(ctx);
@@ -3006,6 +3008,7 @@ export default function (pi: ExtensionAPI) {
 						force: params.force
 					});
 					if (!outcome.ok) throw new Error(outcome.message);
+					workerTool.revalidatePaused();
 					const counts = outcome.counts;
 					const categoryNote = ` in category "${outcome.category}"`;
 					const text = outcome.merged
@@ -3051,6 +3054,7 @@ export default function (pi: ExtensionAPI) {
 					}
 					try {
 						Backlog.empty().save(todoPath);
+						workerTool.revalidatePaused();
 					} catch (error) {
 						throw new Error(`could not write ${todoPath}: ${error instanceof Error ? error.message : String(error)}`);
 					}
@@ -3635,6 +3639,7 @@ export default function (pi: ExtensionAPI) {
 						throw new Error(`could not write ${todoPath}: ${error instanceof Error ? error.message : String(error)}`);
 					}
 					if (state?.enabled && state.todoPath === todoPath) {
+						workerTool.revalidatePaused();
 						if (params.action === 'checkpoint') {
 							persistState({ ...state, checkpointKey: evidenceKey('goal', params.note!.trim()),
 								pendingFindings: finding ? [...new Set([...(state.pendingFindings ?? []), finding])] : state.pendingFindings });
@@ -5964,6 +5969,7 @@ export default function (pi: ExtensionAPI) {
 			const createPath = state?.enabled ? state.todoPath : autoTodoPath(ctx);
 			try {
 				Backlog.empty().save(createPath);
+				workerTool.revalidatePaused();
 			} catch (error) {
 				ctx.ui.notify(
 					`Could not create a new backlog at ${createPath}: ${error instanceof Error ? error.message : String(error)}`,
@@ -6524,6 +6530,7 @@ export default function (pi: ExtensionAPI) {
 					setGoalArgs,
 					state?.enabled ? state.todoPath : autoTodoPath(ctx)
 				);
+				if (outcome.ok) workerTool.revalidatePaused();
 				if (outcome.ok && goalDraft) setGoalDraft(ctx);
 				ctx.ui.notify(outcome.message, outcome.level);
 				return;
@@ -6563,6 +6570,7 @@ export default function (pi: ExtensionAPI) {
 						ctx.ui.notify(outcome.message, outcome.level);
 						return;
 					}
+					workerTool.revalidatePaused();
 					const counts = outcome.counts;
 					const categoryNote = outcome.category ? ` in category "${outcome.category}"` : '';
 					ctx.ui.notify(
@@ -6586,6 +6594,7 @@ export default function (pi: ExtensionAPI) {
 					ctx.ui.notify(outcome.message, outcome.level);
 					return;
 				}
+				workerTool.revalidatePaused();
 				const counts = outcome.counts;
 				const categoryNote = outcome.category ? ` in category "${outcome.category}"` : '';
 				if (goalDraft && importArgs.goal) setGoalDraft(ctx);
