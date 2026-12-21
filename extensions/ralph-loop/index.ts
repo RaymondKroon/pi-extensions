@@ -43,7 +43,7 @@ import { loadChecks, parseChecks, repoRoot, reviewIssues, reviewSummary, saveChe
 import { renderPrompt } from './prompt-template.ts';
 import { createDraftPreview, createGoalReview, type ReviewChoice } from './goal-review.ts';
 import { contextMeter, createRalphHome, type RalphDashboard, type RalphHome } from './ralph-home.ts';
-import { CONFIG_PANEL_HEIGHT, CONFIG_PANEL_WIDTH, createRalphSettings } from './ralph-settings.ts';
+import { CONFIG_PANEL_HEIGHT, CONFIG_PANEL_WIDTH, createRalphSettings, contextModels } from './ralph-settings.ts';
 import { WorkerArchive } from './worker-archive.ts';
 import { workerView } from './worker-view.ts';
 import { WorkerPane } from './worker-zellij.ts';
@@ -5604,7 +5604,7 @@ export default function (pi: ExtensionAPI) {
 	const prepareConfig = async (ctx: ExtensionCommandContext) => {
 		const branch = refreshConfigBranch(ctx);
 		let scope: ConfigScope = 'directory';
-		const keyFor = (id: string) => id === 'contextThreshold' ? thresholdPrefix + modelConfigKey(ctx) : id;
+		const keyFor = (id: string) => id === 'contextThreshold' ? thresholdPrefix + DEFAULT_MODEL_CONFIG_KEY : id;
 		const editProfiles = () => {
 			const profiles = profileStack(ctx);
 			if (scope !== 'session') profiles.session = {};
@@ -5634,8 +5634,8 @@ export default function (pi: ExtensionAPI) {
 			},
 			{
 				id: 'contextThreshold',
-				label: 'Start fresh context at',
-				description: 'Record a durable TODO checkpoint and start a fresh Ralph context once this share of the context window is used. Saved separately for each model.',
+				label: 'Default context threshold',
+				description: 'Parent and worker context threshold for models without an explicit override.',
 				currentValue: contextThresholdLabel(contextThresholdFor(config, ctx)),
 				submenu: (currentValue, done) =>
 					numericSettingSubmenu(
@@ -5829,8 +5829,21 @@ export default function (pi: ExtensionAPI) {
 					return undefined;
 				}, done)
 			},
+			{
+				id: 'contextModels', label: 'Model overrides', currentValue: '',
+				description: 'Search all models, edit a percentage or clear it to remove the override in this scope.',
+				submenu: (_, done) => contextModels(
+					ctx.modelRegistry.getAvailable().map(m => `${m.provider}/${m.id}`).filter(safeModel).sort(), configured(),
+					model => detail(thresholdPrefix + model), thresholdEditor,
+					(model, value) => change(thresholdPrefix + model, value), () => done())
+			},
 			...modelRows()
 		];
+		const thresholdEditor = items.find(i => i.id === 'contextThreshold')!.submenu!;
+		const safeModel = (key: string) => key.includes('/') && !/[\p{Cc}\p{Cf}]/u.test(key);
+		const configured = () => [...new Set(Object.values(effectiveProfiles).flatMap(p => Object.keys(p)
+			.filter(k => k.startsWith(thresholdPrefix) && overrideValue(p, k) !== undefined)
+			.map(k => k.slice(thresholdPrefix.length)).filter(safeModel)))].sort();
 		const choices = new Map(items.map(item => [item.id, item.values]));
 		const refreshRows = () => {
 			effectiveProfiles = profileStack(ctx);
@@ -5839,6 +5852,7 @@ export default function (pi: ExtensionAPI) {
 			for (const item of items) {
 				if (item.id === 'scope') continue;
 				const key = keyFor(item.id);
+				if (item.id === 'contextModels') { item.currentValue = `${configured().length} configured`; continue; }
 				const workerRow = workerRows.find(row => row.id === item.id);
 				const values = workerRow ? workerRow.values : choices.get(item.id);
 				const saved = overrideValue(profiles[scope], key);
@@ -5855,8 +5869,7 @@ export default function (pi: ExtensionAPI) {
 			});
 		}
 		refreshRows();
-		return (theme: RalphViewTheme, onClose: () => void, requestRender: () => void, height: () => number) =>
-			createRalphSettings(items, theme, (id, value) => {
+		const change = (id: string, value: string) => {
 				try {
 					if (id === 'scope') {
 						scope = value as ConfigScope;
@@ -5888,7 +5901,9 @@ export default function (pi: ExtensionAPI) {
 				} finally {
 					refreshRows();
 				}
-			}, onClose, requestRender, height, detail);
+		};
+		return (theme: RalphViewTheme, onClose: () => void, requestRender: () => void, height: () => number) =>
+			createRalphSettings(items, theme, change, onClose, requestRender, height, detail);
 	};
 
 	const openConfig = async (ctx: ExtensionCommandContext) => {

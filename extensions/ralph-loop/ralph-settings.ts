@@ -1,9 +1,49 @@
 import { stripVTControlCharacters } from 'node:util';
 import { getSettingsListTheme } from '@earendil-works/pi-coding-agent';
-import { CURSOR_MARKER, Key, matchesKey, SettingsList, truncateToWidth, visibleWidth, type SettingItem } from '@earendil-works/pi-tui';
+import { Input, CURSOR_MARKER, Key, matchesKey, SettingsList, truncateToWidth, visibleWidth, type SettingItem } from '@earendil-works/pi-tui';
 import { scopeNames, type ConfigScope } from './config-scopes.ts';
 import { isWorkerModelSetting, isWorkerSetting } from './delegation-settings.ts';
 import type { RalphViewTheme } from './view-kit.ts';
+
+export function contextModels(available: string[], configured: string[],
+	detail: (model: string) => { saved: string; inUse: string }, editor: NonNullable<SettingItem['submenu']>,
+	save: (model: string, value: string) => void, close: () => void) {
+	const search = new Input();
+	let adding = false, index = 0;
+	let edit: ReturnType<typeof editor> | undefined;
+	const rows = () => adding ? available.filter(m => !configured.includes(m) && m.toLowerCase().includes(search.getValue().toLowerCase())) : ['', ...configured];
+	return {
+		invalidate() { edit?.invalidate(); search.invalidate(); },
+		render(width: number) {
+			const models = rows();
+			const model = models[index];
+			const info = model ? detail(model) : undefined;
+			const heading = info ? [model!, `Saved: ${info.saved} · In use: ${info.inUse}`] : [];
+			if (edit) return [...heading, ...edit.render(width)];
+			const start = Math.max(0, index - 5);
+			return [...(adding ? ['Search available models', ...search.render(width)] : ['Model overrides · Enter to edit']),
+				...models.slice(start, start + 7).map((m, i) => (start + i === index ? '→ ' : '  ') +
+					(m ? `${detail(m).inUse}  ${m}` : '+ Add model override')), ...heading];
+		},
+		handleInput(data: string) {
+			if (edit) return edit.handleInput?.(data);
+			const models = rows();
+			if (matchesKey(data, Key.escape)) { if (!adding) return close(); adding = false; index = 0; }
+			else if (matchesKey(data, Key.up)) index = Math.max(0, index - 1);
+			else if (matchesKey(data, Key.down)) index = Math.max(0, Math.min(models.length - 1, index + 1));
+			else if (matchesKey(data, Key.enter)) {
+				const model = models[index];
+				if (model === '') { adding = true; return; }
+				if (!model) return;
+				const { saved, inUse } = detail(model);
+				edit = editor(saved === 'Unset' ? inUse.split(' ')[0]! : saved, value => {
+					edit = undefined;
+					if (value !== undefined) { save(model, value); close(); }
+				});
+			} else if (adding) { search.handleInput(data); index = 0; }
+		}
+	};
+}
 
 export const CONFIG_PANEL_WIDTH = 90;
 export const CONFIG_PANEL_HEIGHT = 20;
@@ -14,7 +54,7 @@ const saved = (name: string, ...ids: string[]) => ({
 });
 const groups = [
 	saved('Loop', 'autoMode', 'dndMode', 'commitPolicy', 'maxIterations', 'maxStalledIterations'),
-	saved('Context', 'contextThreshold', 'compactionMode', 'checkpointCapChars', 'finishUpWorkToolLimit'),
+	saved('Context', 'contextThreshold', 'compactionMode', 'checkpointCapChars', 'finishUpWorkToolLimit', 'contextModels'),
 	saved('Cycling', 'cycleOnTasks', 'cycleOnGoal', 'cycleOnAuto'),
 	{ name: 'Workers', rows: (items: SettingItem[]) =>
 		items.filter(item => item.id === 'scope' || (isWorkerSetting(item.id) && !isWorkerModelSetting(item.id))) },
@@ -86,6 +126,7 @@ export function createRalphSettings(
 			let body: readonly string[];
 			try {
 				if (detail && !editing) for (const item of currentRows) {
+					if (item.id === 'contextModels') continue;
 					if (item.id === 'scope' && scope) item.currentValue = scopeNames[scope];
 					else {
 						const { saved, inUse } = detail(item.id);
@@ -98,7 +139,7 @@ export function createRalphSettings(
 			} finally {
 				currentRows.forEach((item, i) => { item.currentValue = originals[i]!; });
 			}
-			if (editing && detail && bodyHeight > 1) {
+			if (editing && editing !== 'contextModels' && detail && bodyHeight > 1) {
 				const { saved, inUse } = detail(editing);
 				const edited = scope ? `${scopeNames[scope]}: ${saved}` : saved;
 				const summary = `In use: ${inUse} · ${edited}`;
