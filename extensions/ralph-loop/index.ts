@@ -5642,7 +5642,8 @@ export default function (pi: ExtensionAPI) {
 		const profiles = profileStack(ctx);
 		config = resolvedLoop(profiles);
 		const nextWorkers = resolvedWorkers(profiles);
-		if ((workers.enabled && !nextWorkers.enabled) || (workers.patches && !nextWorkers.patches)) workerTool.cancel();
+		if ((workers.enabled && !nextWorkers.enabled) || (workers.patches && !nextWorkers.patches) ||
+			(workers.bash && !nextWorkers.bash)) workerTool.cancel();
 		workers = nextWorkers;
 		syncToolActivation();
 		if (state?.enabled) {

@@ -54,7 +54,7 @@ export async function prepareImplementation(base: Base, scope: Scope, reader: Wo
 		edits.push({ before: oldText, after: newText });
 		changes.set(path, edits);
 	};
-	return { read, edit, resetPermissions: () => pages.clear(), close: workspace.close, candidate: workspace.candidate };
+	return { cwd: workspace.isolated, read, edit, resetPermissions: () => pages.clear(), close: workspace.close, candidate: workspace.candidate };
 }
 
 type ReviewAction = 'inspect' | 'accept' | 'discard';

@@ -5,7 +5,8 @@ import { UNSET } from './config-scopes.ts';
 
 export const roles = ['investigate', 'review', 'implement'] as const;
 export type Role = typeof roles[number];
-const flags = { enabled: 'Delegate work', parallel: 'Parallel workers', patches: 'Allow candidate patches' };
+const leadingFlags = { enabled: 'Delegate work', parallel: 'Parallel workers', patches: 'Allow candidate patches' };
+const flags = { ...leadingFlags, bash: 'Allow worker bash' };
 const policies = ['Every iteration', 'On concern', 'Automatic'] as const;
 const limits = {
 	maxAgents: ['Maximum workers', 3, 32],
@@ -158,7 +159,7 @@ export function changeWorkerSetting(ctx: ExtensionContext, settings: DelegationS
 type NumberMenu = (label: string, current: string, validate: (v: string) => string | undefined, done: (value?: string) => void) => ReturnType<NonNullable<SettingItem['submenu']>>;
 export function workerItems(ctx: ExtensionContext, settings: DelegationSettings, numeric: NumberMenu, events: ModelEvents): SettingItem[] {
 	return [
-		...keys(flags).map(key => ({
+		...keys(leadingFlags).map(key => ({
 			id: prefix + key, label: flags[key], description: ({
 				enabled: 'Permit isolated model calls. Check the Models tab first. Disabling cancels workers.',
 				parallel: 'Off runs one worker at a time.',
@@ -192,6 +193,9 @@ export function workerItems(ctx: ExtensionContext, settings: DelegationSettings,
 				} },
 			{ id: `${prefix}${role}.thinking`, label: `${role.charAt(0).toUpperCase()}${role.slice(1)} thinking`, description: 'Use the parent’s thinking level or the selected model’s default. Changing models resets incompatible levels.',
 				currentValue: settings.models[role].thinking, values: thinkingChoices(ctx, settings.models[role].model, events) }
-		])
+		]),
+		{ id: prefix + 'bash', label: flags.bash,
+			description: 'Implementation only. Commands start in a private copy, NOT a sandbox. They can change real files.',
+			currentValue: settings.bash ? 'enabled' : 'disabled', values: ['disabled', 'enabled'] }
 	];
 }

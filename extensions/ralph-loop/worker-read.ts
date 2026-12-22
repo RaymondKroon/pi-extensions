@@ -13,7 +13,7 @@ type NestedContext = {
 };
 
 type Host = Pick<ExtensionAPI, 'getAllTools' | 'getActiveTools'>;
-type HostTool = 'read' | 'edit' | 'write';
+type HostTool = 'read' | 'edit' | 'write' | 'bash';
 
 export function toolIssue(pi: Host, ctx: ExtensionContext, name: HostTool) {
 	const nested = ctx as unknown as Partial<NestedContext>;
@@ -108,6 +108,36 @@ export async function permissionEdit(pi: ExtensionAPI, ctx: ExtensionContext, id
 		off?.();
 		watcher.close();
 	}
+}
+
+// Pi nested calls have no cwd option. Fail before the command if cd fails.
+// This is a starting directory, NOT isolation: only explicitly trusted workers
+// may run shell commands. Never background a job past the worker's lifetime.
+export async function permissionBash(pi: ExtensionAPI, ctx: ExtensionContext, id: string, cwd: string,
+	script: string, timeout: number, signal: AbortSignal, revalidate: () => void) {
+	signal.throwIfAborted();
+	revalidate();
+	const check = bindTool(pi, ctx, 'bash');
+	if (realpathSync(cwd) !== cwd || !script.trim() || script.includes('\0')) throw Error('Invalid worker command');
+	const command = "cd -- '" + cwd.replaceAll("'", "'\\''") + "' || exit 1\n" + script;
+	const off = pi.on('tool_call', event => {
+		if (event.parentToolCallId !== id || event.toolName !== 'bash') return;
+		if (event.input.command !== command || event.input.timeout !== timeout || ('background' in event.input && event.input.background)) {
+			return { block: true, reason: 'Unexpected worker command' };
+		}
+		check();
+		revalidate();
+		Object.freeze(event.input);
+	});
+	try {
+		const reply = await check().executeTool('bash', { command, timeout }, { signal });
+		signal.throwIfAborted();
+		check();
+		revalidate();
+		if (reply.isError || reply.result.content.some(c => c.type !== 'text')) throw Error('Worker command denied or failed');
+		const text = reply.result.content.map(c => c.text).join('\n');
+		return text.length > 8000 ? text.slice(0, 8000) + '\n[truncated]' : text;
+	} finally { off?.(); }
 }
 
 /** Only a new file inside a disposable private worktree can use write. */

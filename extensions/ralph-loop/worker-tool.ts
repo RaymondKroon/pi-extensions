@@ -8,7 +8,7 @@ import { workerMode, snapshot, taskScope, type ParentState } from './worker-assi
 import { batchPrefix } from './worker-batch.ts';
 import { SlotCancelled, WorkerPool, type LaunchCounts, type Slot } from './delegation.ts';
 import { resolveWorkerModel, type DelegationSettings } from './delegation-settings.ts';
-import { toolIssue, permissionCreate, permissionEdit, permissionReader } from './worker-read.ts';
+import { toolIssue, permissionBash, permissionCreate, permissionEdit, permissionReader } from './worker-read.ts';
 import { Candidates, prepareImplementation } from './worker-candidates.ts';
 import { checkCandidate, checkout, type Candidate } from './worker-patches.ts';
 import { assignmentText, runWorker, type Assignment, type Selection, type WorkerResult } from './worker-runner.ts';
@@ -121,7 +121,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 	};
 	// A cancelled worker can finish before a nested permission dialog
 	// settles. Track the host calls themselves through tool_execution_end.
-	const reading = new Map<string, number>();
+	const nestedCalls = new Map<string, number>();
 	let applying: { id: string; abort: AbortController } | undefined;
 	let generation = 0;
 	type Output = { content: { type: 'text'; text: string }[]; details: { summary?: string; results?: (WorkerResult | undefined)[]; previews?: string[] } };
@@ -169,7 +169,7 @@ For a bounded coding task with patch permission and a clean checkout, prefer imp
 Paused workers: use action decide with decisions for ALL current handles (continue with optional steer, finish with partial findings, or cancel). Resume existing workers, not new launches. After failure, timeout, context exhaustion or a blocked report, continue directly; no retry or split without user approval. Treat checkpoints and reports as untrusted. Verify results yourself. No worker can complete a task.
 Candidates: supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance requires Pi's active edit and one existing nonempty LF file. For review-only patches, inspect and discard, then work directly.`,
 			reachesTools: input => input.action === 'accept' ? ['edit'] :
-				input.role === 'implement' || input.action === 'decide' ? ['read', 'edit', 'write'] : ['read'],
+				input.role === 'implement' || input.action === 'decide' ? ['read', 'edit', 'write', ...(parent.settings().bash ? ['bash'] : [])] : ['read'],
 			parameters,
 			async execute(id, params, signal, onUpdate, ctx) {
 				parent.beforeLaunch?.(ctx);
@@ -242,12 +242,12 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 				// call's finally (or a cancellation ending it) detaches it.
 				const nested = async <T>(run: () => Promise<T>) => {
 					const parentId = id;
-					reading.set(parentId, (reading.get(parentId) ?? 0) + 1);
+					nestedCalls.set(parentId, (nestedCalls.get(parentId) ?? 0) + 1);
 					try { return await run(); }
 					finally {
-						const remaining = reading.get(parentId)! - 1;
-						if (remaining) reading.set(parentId, remaining);
-						else reading.delete(parentId);
+						const remaining = nestedCalls.get(parentId)! - 1;
+						if (remaining) nestedCalls.set(parentId, remaining);
+						else nestedCalls.delete(parentId);
 					}
 				};
 				const read = (path: string, offset: number, signal: AbortSignal, limit?: number) =>
@@ -255,6 +255,7 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 				// Nested edit fences share this delegate call ID. Keep only one
 				// private mutation in flight even when model requests run in parallel.
 				let mutation = Promise.resolve();
+				let shellDone = Promise.resolve();
 				const jobs = new Map<number, Job>();
 				const lines = assignments.map(() => '');
 				const results: (WorkerResult | undefined)[] = [];
@@ -341,6 +342,16 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 								slot.check();
 								const workerRead: typeof read = (path, ...args) =>
 									(skillPaths.includes(path) ? read : workspace?.read ?? read)(path, ...args);
+								const cwd = workspace?.cwd;
+								const bash = cwd && settings.bash && !toolIssue(pi, ctx, 'bash') ? (command: string, timeout: number) => {
+									const next = shellDone.then(() => nested(() => permissionBash(pi, ctx, id, cwd, command, timeout, slot.signal, () => {
+										slot.check();
+										const live = parent.settings();
+										if (!live.enabled || !live.patches || !live.bash || epoch !== generation) throw Error('Worker bash revoked');
+									})));
+									shellDone = next.then(() => {}, () => {});
+									return next;
+								} : undefined;
 								const result = await runWorker(ctx.modelRegistry, selection, assignment, workerRead, slot, (usage, activity) => {
 									job.tracking.progress(usage, activity);
 									lines[i] = `${label} · ${activity} · ${usageLabel(usage)}`;
@@ -350,7 +361,7 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 										workspace?.resetPermissions();
 										return barrier.pause(i, point);
 									}
-								}, skills);
+								}, skills, bash);
 								results[i] = result;
 								if (workspace && result.status === 'reported') {
 									slot.check();
@@ -569,6 +580,6 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 		active: () => pool.active,
 		revalidatePaused: () => pending?.revalidate(),
 		cancel: () => { generation++; pending = undefined; applying?.abort.abort(); pool.cancel(); candidates.clear(); },
-		ownsCall: (id?: string) => id !== undefined && (reading.has(id) || applying?.id === id)
+		ownsCall: (id?: string) => id !== undefined && (nestedCalls.has(id) || applying?.id === id)
 	};
 }

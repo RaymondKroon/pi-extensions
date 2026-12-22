@@ -1,14 +1,22 @@
 import { expect, test } from 'bun:test';
-import { resolveWorkerModel, workerSettings } from './delegation-settings.ts';
+import { applyWorkerValue, resolveWorkerModel, workerSettings, workerValues } from './delegation-settings.ts';
 
 test('workers default to disabled, serial and uncapped per task; invalid values fail closed', () => {
-	expect(workerSettings()).toMatchObject({ enabled: false, patches: false, parallel: false, maxAgents: 3,
+	expect(workerSettings()).toMatchObject({ enabled: false, patches: false, parallel: false, bash: false, maxAgents: 3,
 		maxDelegationsPerTask: 0, maxAgentRuntimeSeconds: 300 });
-	for (const v of [{ enabled: 'true' }, { parallel: 1 }, { patches: [] }, { maxAgents: 0 }, { maxAgents: 1.5 },
+	for (const v of [{ enabled: 'true' }, { parallel: 1 }, { patches: [] }, { bash: 'enabled' }, { maxAgents: 0 }, { maxAgents: 1.5 },
 		{ maxAgentRuntimeSeconds: Infinity }, { maxAgentRuntimeSeconds: 0 }, { maxDelegationsPerTask: null },
 		{ maxDelegationsPerTask: -1 }, { maxDelegationsPerTask: 101 }, { models: { implement: { model: 'bad' } } }]) {
 		expect(() => workerSettings(v)).toThrow();
 	}
+});
+
+test('worker bash is a separate, reversible opt-in', () => {
+	const base = workerSettings({ enabled: true, patches: true });
+	expect(workerValues(base)['worker.bash']).toBe('disabled');
+	const on = applyWorkerValue(base, 'worker.bash', 'enabled');
+	expect(on.bash).toBeTrue();
+	expect(applyWorkerValue(on, 'worker.bash', 'disabled')).toEqual(base);
 });
 
 test('explicit live model respects scope, explicit off and switching away from the session override', () => {

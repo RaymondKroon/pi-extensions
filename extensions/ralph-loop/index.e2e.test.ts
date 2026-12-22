@@ -397,7 +397,7 @@ async function waitForRequestContaining(text: string, timeoutMs = 30000): Promis
 // substitute for the user's keystrokes, including for SDK sessions.
 type WorkerDialog = { handleInput(key: string): void; render(width: number): string[] };
 async function workerSession(
-	options: { sessionManager?: SessionManager; onWorkers?: (view: WorkerDialog) => void; parallel?: boolean; patches?: boolean; maxAgents?: number; dialogs?: string[]; inspectOnly?: boolean; grantScope?: 'directory' | 'global' | 'session'; explicitModel?: 'inherit' | 'xhigh'; parentModel?: string; codemode?: 'on' | 'only' } = {},
+	options: { sessionManager?: SessionManager; onWorkers?: (view: WorkerDialog) => void; parallel?: boolean; patches?: boolean; bash?: boolean; maxAgents?: number; dialogs?: string[]; inspectOnly?: boolean; grantScope?: 'directory' | 'global' | 'session'; explicitModel?: 'inherit' | 'xhigh'; parentModel?: string; codemode?: 'on' | 'only' } = {},
 	config: Record<string, unknown> = {},
 	onPi?: Parameters<typeof createRalphSession>[3]
 ) {
@@ -440,6 +440,11 @@ async function workerSession(
 				if (options.parallel) view.handleInput('\r');
 				down();
 				if (options.patches) view.handleInput('\r');
+				if (options.bash) {
+					for (let i = 0; i < 7; i++) down();
+					view.handleInput('\r');
+					expect(stripVTControlCharacters(view.render(130).join(' '))).toMatch(/Allow worker bash\s+enabled/);
+				}
 				if (options.maxAgents) {
 					down();
 					view.handleInput('\r');
@@ -928,6 +933,50 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect((await readdir(join(agentDir, 'ralph'))).filter(name => name.startsWith('e2e-session'))).toEqual([]);
 		expect(sess.sessionManager.getEntries().some(e => e.type === 'custom' && e.customType === 'ralph-loop-state')).toBeFalse();
 	}, 12000);
+
+	for (const mode of ['enabled', 'disabled in Pi', 'read-only', 'denied']) test('worker bash: ' + mode, async () => {
+		const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
+		git('init', '-q');
+		await writeFile(join(projectDir, 'app.ts'), 'original\n');
+		git('add', 'app.ts');
+		git('-c', 'user.name=Tester', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base');
+		await writeFile(join(projectDir, '.git', 'info', 'exclude'), '.pi/\n');
+		const implemented = mode !== 'read-only';
+		const exposed = implemented && mode !== 'disabled in Pi';
+		const script = [
+			toolCallResponder('ralph_delegate', { ...(implemented ? { role: 'implement', writes: ['app.ts'] } : { role: 'review' }),
+				files: ['app.ts'], question: 'Check the private copy.' }, 'worker'),
+			...(exposed ? [toolCallResponder('bash', { command: 'pwd; test -f app.ts; echo PRIVATE_CWD', timeout: 5 }, 'shell')] : []),
+			...(mode === 'denied' ? [] : [textResponder(JSON.stringify({ answer: 'OK', evidence: [], gaps: [], blocked: false }))]),
+			textResponder('Done.')
+		];
+		endpoint = startMockEndpoint(script);
+		const calls: unknown[] = [];
+		const betterBash = (await import('../better-bash/index.ts')).default;
+		const sess = await workerSession({ patches: true, bash: true }, {}, api => {
+			const pi = api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI;
+			betterBash(pi);
+			pi.on('tool_call', event => {
+				if (event.toolName === 'bash') {
+					calls.push(event.parentToolCallId);
+					if (mode === 'denied') return { block: true, reason: 'PRIVATE_DENIAL' };
+				}
+			});
+		});
+		if (mode === 'disabled in Pi') sess.setActiveToolsByName(sess.getActiveToolNames().filter(n => n !== 'bash'));
+		await sess.prompt('Use a worker.');
+		await sess.waitForIdle();
+		expect(endpoint.requests).toHaveLength(script.length);
+		const names = endpoint.requests[1]!.body.tools?.map(t => (t.function as { name: string }).name);
+		expect(names?.includes('bash')).toBe(exposed);
+		expect(calls).toEqual(exposed ? ['worker'] : []);
+		if (mode === 'enabled') expect(requestText(endpoint.requests[2]!)).toContain('/worktrees/');
+		const parent = requestText(endpoint.requests.at(-1)!);
+		expect(parent).not.toContain('PRIVATE_CWD');
+		expect(parent).not.toContain('PRIVATE_DENIAL');
+		if (mode === 'denied') expect(parent).toContain('blocked');
+		expect(git('status', '--porcelain')).toBe('');
+	});
 
 	test('a worker inherits model-visible skills and loads only the exact manifest through the active reader', async () => {
 		const manifest = join(agentDir, 'skills', 'example', 'SKILL.md');
