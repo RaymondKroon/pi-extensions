@@ -447,7 +447,7 @@ async function workerSession(
 					const { role, tool } = options.toggle;
 					const find = (label: string) => {
 						for (let i = 0; i < 50; i++) {
-							if (stripVTControlCharacters(view.render(130).join('\n')).includes('→ ' + label)) return;
+							if (stripVTControlCharacters(view.render(130).join('\n')).replace(/→ +/g, '→ ').includes('→ ' + label)) return;
 							down();
 						}
 						throw Error('Missing picker row: ' + label);

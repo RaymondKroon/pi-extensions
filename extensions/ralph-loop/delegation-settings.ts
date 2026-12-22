@@ -1,3 +1,4 @@
+import { basename, dirname, parse } from 'node:path';
 import { clampThinkingLevel, getSupportedThinkingLevels, type ModelThinkingLevel, type OpenAICompletionsCompat } from '@earendil-works/pi-ai';
 import { getSelectListTheme, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Key, matchesKey, SelectList, type SettingItem } from '@earendil-works/pi-tui';
@@ -172,26 +173,74 @@ export function workerToolChoices(pi: Pick<ExtensionAPI, 'getActiveTools' | 'get
 	return pi.getAllTools().filter(t => !isRalphTool(t.name) && (
 		t.exposure === 'codemode' || t.exposure === 'deferred' ||
 		(active.has(t.name) && (t.name === 'codemode' || (t.exposure !== 'hidden' && t.exposure !== 'model-only')))
-	)).map(t => t.name).sort();
+	)).sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function toolMenu(available: string[], current: string, done: (value?: string) => void) {
+type ToolChoice = ReturnType<typeof workerToolChoices>[number];
+
+// Group by the registering extension, not by package or a tool-name prefix.
+// Keep MCP servers separate even when Pi registers them from one extension.
+function toolGroups(available: ToolChoice[]) {
+	const singles: string[] = [];
+	const groups = new Map<string, { label: string; names: string[] }>();
+	for (const { name, sourceInfo, namespace } of available) {
+		const path = sourceInfo?.path;
+		const server = namespace?.name.startsWith('mcp__') ? namespace.name : undefined;
+		if (!path || (!server && path.startsWith('builtin:'))) {
+			singles.push(name);
+			continue;
+		}
+		const key = JSON.stringify([path, server]);
+		const file = parse(path).name;
+		const label = server ?? (file === 'index' ? basename(dirname(path)) : file);
+		const group = groups.get(key) ?? { label: label.replace(/[\p{Cc}\p{Cf}]/gu, ''), names: [] };
+		group.names.push(name);
+		groups.set(key, group);
+	}
+	const multiple = [];
+	for (const group of groups.values()) {
+		if (group.names.length === 1) singles.push(group.names[0]!);
+		else multiple.push(group);
+	}
+	return { singles: singles.sort(), multiple: multiple.sort((a, b) => a.label.localeCompare(b.label)) };
+}
+
+export function toolMenu(available: ToolChoice[], current: string, done: (value?: string) => void) {
 	const selected = new Set<string>(JSON.parse(current));
-	const names = [...new Set([...available, ...selected])];
-	const rows = names.map(name => ({
-		value: name,
-		get label() { return `[${selected.has(name) ? 'x' : ' '}] ${name}${available.includes(name) ? '' : ' (inactive)'}`; }
-	}));
+	const { singles, multiple } = toolGroups(available);
+	const rows: { value: string; label: string; names: string[] }[] = [];
+	function row(title: string, names: string[], indent = '') {
+		rows.push({
+			value: String(rows.length), names,
+			get label() {
+				const count = names.filter(name => selected.has(name)).length;
+				const mark = count === names.length ? 'x' : count ? '-' : ' ';
+				return `${indent}[${mark}] ${title}${names.length > 1 ? ` (${count}/${names.length})` : ''}`;
+			}
+		});
+	}
+	for (const name of singles) row(name, [name]);
+	for (const { label, names } of multiple) {
+		row(label, names);
+		for (const name of names) row(name, [name], '  ');
+	}
+	const active = new Set(available.map(t => t.name));
+	for (const name of selected) if (!active.has(name)) row(name + ' (inactive)', [name]);
 	const list = new SelectList([...rows, { value: '', label: 'Unset (use next scope)' }], 8, getSelectListTheme());
 	list.onCancel = () => done();
 	list.onSelect = item => done(item.value ? JSON.stringify([...selected]) : UNSET);
 	return {
 		invalidate: () => list.invalidate(),
-		render: (width: number) => ['Space: toggle · Enter: save · Esc: cancel', ...list.render(width)],
+		render: (width: number) => ['Space: toggle tool/group · Enter: save · Esc: cancel', ...list.render(width)],
 		handleInput(data: string) {
-			const name = list.getSelectedItem()?.value;
-			if (matchesKey(data, Key.space) && name) {
-				if (!selected.delete(name)) selected.add(name);
+			const value = list.getSelectedItem()?.value;
+			if (matchesKey(data, Key.space) && value) {
+				const { names } = rows[Number(value)]!;
+				const clear = names.every(name => selected.has(name));
+				for (const name of names) {
+					if (clear) selected.delete(name);
+					else selected.add(name);
+				}
 			} else list.handleInput(data);
 		}
 	};

@@ -1,5 +1,7 @@
 import { expect, test } from 'bun:test';
-import { applyWorkerValue, resolveWorkerModel, workerSettings, workerToolChoices, workerValues } from './delegation-settings.ts';
+import { stripVTControlCharacters } from 'node:util';
+import { initTheme } from '@earendil-works/pi-coding-agent';
+import { toolMenu, applyWorkerValue, resolveWorkerModel, workerSettings, workerToolChoices, workerValues } from './delegation-settings.ts';
 
 test('workers default to disabled, serial and uncapped per task; invalid values fail closed', () => {
 	expect(workerSettings()).toMatchObject({ enabled: false, directEdits: false, parallel: false, maxAgents: 3,
@@ -25,7 +27,69 @@ test('picker includes active extensions and callable MCP tools, but not hidden, 
 	expect(workerToolChoices({
 		getAllTools: () => Object.entries(tools).map(([name, exposure]) => ({ name, exposure })) as never,
 		getActiveTools: () => ['read', 'extension', 'ralph_extra', 'hidden', 'interactive', 'ralph_goal', 'codemode']
-	})).toEqual(['codemode', 'extension', 'mcp__a', 'mcp__b', 'ralph_extra', 'read']);
+	}).map(t => t.name)).toEqual(['codemode', 'extension', 'mcp__a', 'mcp__b', 'ralph_extra', 'read']);
+});
+
+test('extension toggle saves visible tool names, not an open-ended permission', () => {
+	initTheme();
+	const available = (extra: string[] = []) => workerToolChoices({
+		getAllTools: () => ['fetch', 'batch_fetch', 'internal', 'ralph_goal', ...extra].map(name => ({
+			name, exposure: name === 'internal' ? 'hidden' : 'direct', sourceInfo: { path: '/extensions/web/index.ts' }
+		})) as never,
+		getActiveTools: () => ['fetch', 'batch_fetch', 'internal', 'ralph_goal', ...extra]
+	});
+	let saved: string | undefined;
+	const menu = toolMenu(available(), '["fetch","old"]', value => { saved = value; });
+	const render = () => stripVTControlCharacters(menu.render(90).join('\n'));
+	expect(render()).toContain('[-] web (1/2)');
+	expect(render()).toContain('[x] old (inactive)');
+	menu.handleInput(' ');
+	expect(render()).toContain('[x] web (2/2)');
+	menu.handleInput(' ');
+	expect(render()).toContain('[ ] web (0/2)');
+	menu.handleInput('\x1b[B');
+	menu.handleInput(' ');
+	expect(render()).toContain('[-] web (1/2)');
+	expect(render()).toContain('[x] batch_fetch');
+	menu.handleInput('\x1b[A');
+	menu.handleInput(' ');
+	menu.handleInput('\r');
+	expect(JSON.parse(saved!).sort()).toEqual(['batch_fetch', 'fetch', 'old']);
+	const reopened = toolMenu(available(['new_tool']), saved!, () => {});
+	const screen = stripVTControlCharacters(reopened.render(90).join('\n'));
+	expect(screen).toContain('[-] web (2/3)');
+	expect(screen).toContain('[ ] new_tool');
+});
+
+test('bulk selection isolates extension paths and MCP servers, with built-ins still individual', () => {
+	initTheme();
+	const tools = ['read', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'].map((name, i) => ({
+		name, exposure: 'direct', sourceInfo: { path: i === 0 ? 'builtin:read' :
+			i <= 2 ? '/a/project/index.ts' : i <= 4 ? '/b/project/index.ts' : 'builtin:mcp' },
+		namespace: i > 4 ? { name: i <= 6 ? 'mcp__docs' : 'mcp__admin' } : undefined
+	}));
+	const choices = workerToolChoices({ getAllTools: () => tools as never, getActiveTools: () => tools.map(t => t.name) });
+	let saved: string | undefined;
+	const menu = toolMenu(choices, '[]', value => { saved = value; });
+	expect(stripVTControlCharacters(menu.render(100)[1]!)).toContain('[ ] read');
+	const choose = (label: string) => {
+		for (let i = 0; i < 15; i++) {
+			const selected = stripVTControlCharacters(menu.render(100).join('\n')).split('\n').find(line => line.includes('→ '));
+			if (selected?.includes(label)) {
+				menu.handleInput(' ');
+				return;
+			}
+			menu.handleInput('\x1b[B');
+		}
+		throw Error('Missing group: ' + label);
+	};
+	choose('mcp__docs (0/2)');
+	choose('project (0/2)');
+	menu.handleInput('\r');
+	const names = JSON.parse(saved!).sort();
+	expect(names).toContain('five');
+	expect(names).toContain('six');
+	expect([['five', 'four', 'six', 'three'], ['five', 'one', 'six', 'two']]).toContainEqual(names);
 });
 
 test('explicit live model respects scope, explicit off and switching away from the session override', () => {
