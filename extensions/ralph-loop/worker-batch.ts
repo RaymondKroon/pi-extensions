@@ -1,5 +1,5 @@
 import type { Task } from './backlog.ts';
-import { workspacePath } from './worker-read.ts';
+import { resolve } from 'node:path';
 
 export interface Proposal {
 	task?: string;
@@ -30,7 +30,7 @@ export function prerequisiteIds(tasks: Task[], numbers: string[]) {
 
 /** Admit only the verified prefix. No task selection changes, graph inference,
  * automatic scheduling or promises of semantic independence. */
-export function batchPrefix(tasks: Task[] | undefined, selected: number | undefined, proposals: Proposal[]) {
+export function batchPrefix(tasks: Task[] | undefined, selected: number | undefined, proposals: Proposal[], cwd = process.cwd()) {
 	const open = tasks?.filter(t => !t.done && !t.title.startsWith('Findings: '));
 	const taken: { number: string; access: Access[]; resources: string[] }[] = [];
 	for (const [i, proposal] of proposals.entries()) {
@@ -47,8 +47,7 @@ export function batchPrefix(tasks: Task[] | undefined, selected: number | undefi
 			} else if (task !== undefined || dependsOn?.length) throw Error('Standalone workers cannot target backlog tasks');
 			const normalized = resources.map(r => r.trim().toLowerCase());
 			if (normalized.some(r => !/^[a-z0-9][a-z0-9:_.-]*$/.test(r))) throw Error('Name each exclusive resource precisely');
-			const access = [...files, ...writes].map(file => ({ path: workspacePath(file).toLowerCase(), write: writes.includes(file) }));
-			if (new Set(access.map(a => a.path)).size > 16) throw Error('More than 16 scoped files');
+			const access = [...files, ...writes].map(file => ({ path: resolve(cwd, file).toLowerCase(), write: writes.includes(file) }));
 			for (const sibling of taken) {
 				const shared = normalized.find(r => sibling.resources.includes(r));
 				if (shared) throw Error(`Exclusive resource ${shared} shared with #${sibling.number}`);

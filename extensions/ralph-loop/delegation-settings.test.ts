@@ -1,22 +1,31 @@
 import { expect, test } from 'bun:test';
-import { applyWorkerValue, resolveWorkerModel, workerSettings, workerValues } from './delegation-settings.ts';
+import { applyWorkerValue, resolveWorkerModel, workerSettings, workerToolChoices, workerValues } from './delegation-settings.ts';
 
 test('workers default to disabled, serial and uncapped per task; invalid values fail closed', () => {
-	expect(workerSettings()).toMatchObject({ enabled: false, patches: false, parallel: false, bash: false, maxAgents: 3,
+	expect(workerSettings()).toMatchObject({ enabled: false, directEdits: false, parallel: false, maxAgents: 3,
 		maxDelegationsPerTask: 0, maxAgentRuntimeSeconds: 300 });
-	for (const v of [{ enabled: 'true' }, { parallel: 1 }, { patches: [] }, { bash: 'enabled' }, { maxAgents: 0 }, { maxAgents: 1.5 },
+	for (const v of [{ enabled: 'true' }, { parallel: 1 }, { directEdits: [] }, { tools: { investigate: ['ralph_todo'] } }, { maxAgents: 0 }, { maxAgents: 1.5 },
 		{ maxAgentRuntimeSeconds: Infinity }, { maxAgentRuntimeSeconds: 0 }, { maxDelegationsPerTask: null },
 		{ maxDelegationsPerTask: -1 }, { maxDelegationsPerTask: 101 }, { models: { implement: { model: 'bad' } } }]) {
 		expect(() => workerSettings(v)).toThrow();
 	}
 });
 
-test('worker bash is a separate, reversible opt-in', () => {
-	const base = workerSettings({ enabled: true, patches: true });
-	expect(workerValues(base)['worker.bash']).toBe('disabled');
-	const on = applyWorkerValue(base, 'worker.bash', 'enabled');
-	expect(on.bash).toBeTrue();
-	expect(applyWorkerValue(on, 'worker.bash', 'disabled')).toEqual(base);
+test('role tool overrides round trip independently, including an empty loadout', () => {
+	const base = workerSettings();
+	expect(base.tools).toEqual({ investigate: ['read'], review: ['read'], implement: ['read', 'edit', 'write', 'codemode'] });
+	const custom = applyWorkerValue(base, 'worker.review.tools', '["bash","mcp__demo","bash"]');
+	expect(workerValues(custom)['worker.review.tools']).toBe('["bash","mcp__demo"]');
+	expect(applyWorkerValue(custom, 'worker.investigate.tools', '[]').tools).toEqual({ ...custom.tools, investigate: [] });
+});
+
+test('picker includes active extensions and callable MCP tools, but not hidden, model-only or Ralph controls', () => {
+	const tools = { read: 'direct', bash: 'direct', extension: 'direct', ralph_extra: 'direct', mcp__a: 'codemode', mcp__b: 'deferred',
+		hidden: 'hidden', interactive: 'model-only', ralph_goal: 'direct', codemode: 'model-only' };
+	expect(workerToolChoices({
+		getAllTools: () => Object.entries(tools).map(([name, exposure]) => ({ name, exposure })) as never,
+		getActiveTools: () => ['read', 'extension', 'ralph_extra', 'hidden', 'interactive', 'ralph_goal', 'codemode']
+	})).toEqual(['codemode', 'extension', 'mcp__a', 'mcp__b', 'ralph_extra', 'read']);
 });
 
 test('explicit live model respects scope, explicit off and switching away from the session override', () => {

@@ -1,12 +1,13 @@
 import { clampThinkingLevel, getSupportedThinkingLevels, type ModelThinkingLevel, type OpenAICompletionsCompat } from '@earendil-works/pi-ai';
 import { getSelectListTheme, type ExtensionAPI, type ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { SelectList, type SettingItem } from '@earendil-works/pi-tui';
+import { Key, matchesKey, SelectList, type SettingItem } from '@earendil-works/pi-tui';
 import { UNSET } from './config-scopes.ts';
+import { isRalphTool } from './ralph-tools.ts';
 
 export const roles = ['investigate', 'review', 'implement'] as const;
 export type Role = typeof roles[number];
-const leadingFlags = { enabled: 'Delegate work', parallel: 'Parallel workers', patches: 'Allow candidate patches' };
-const flags = { ...leadingFlags, bash: 'Allow worker bash' };
+const flags = { enabled: 'Delegate work', parallel: 'Parallel workers', directEdits: 'Enable implementation' };
+const defaultTools = { investigate: ['read'], review: ['read'], implement: ['read', 'edit', 'write', 'codemode'] };
 const policies = ['Every iteration', 'On concern', 'Automatic'] as const;
 const limits = {
 	maxAgents: ['Maximum workers', 3, 32],
@@ -22,6 +23,7 @@ export type DelegationSettings = Record<keyof typeof flags, boolean> & Record<ke
 	cycling: boolean;
 	approval: typeof policies[number];
 	models: WorkerModels;
+	tools: Record<Role, string[]>;
 };
 
 const keys = <T extends object>(o: T) => Object.keys(o) as (keyof T)[];
@@ -32,7 +34,7 @@ function object(value: unknown): Record<string, unknown> {
 
 export function workerSettings(value: unknown = {}): DelegationSettings {
 	const raw = object(value);
-	const config = { models: {} } as DelegationSettings;
+	const config = { models: {}, tools: {} } as DelegationSettings;
 	if (raw.cycling !== undefined && typeof raw.cycling !== 'boolean') throw Error('Invalid cycling');
 	config.cycling = raw.cycling !== false;
 	config.approval = policies.find(p => p === raw.approval) ?? policies[0];
@@ -45,6 +47,12 @@ export function workerSettings(value: unknown = {}): DelegationSettings {
 		const n = raw[key] === undefined ? limits[key][1] : raw[key];
 		if (typeof n !== 'number' || !Number.isInteger(n) || n < minimum(key) || n > limits[key][2]) throw Error(`Invalid ${key}`);
 		config[key] = n;
+	}
+	const tools = object(raw.tools === undefined ? {} : raw.tools);
+	for (const role of roles) {
+		const names = tools[role] === undefined ? defaultTools[role] : tools[role];
+		if (!Array.isArray(names) || names.some(n => typeof n !== 'string' || !n || /[\p{Cc}\p{Cf}]/u.test(n) || isRalphTool(n))) throw Error('Invalid worker tools');
+		config.tools[role] = [...new Set(names)];
 	}
 	const models = object(raw.models === undefined ? {} : raw.models);
 	for (const role of roles) {
@@ -125,6 +133,7 @@ export function workerValues(settings: DelegationSettings) {
 		[prefix + 'cycling', settings.cycling ? 'enabled' : 'disabled'], [prefix + 'approval', settings.approval],
 		...keys(flags).map(key => [prefix + key, settings[key] ? 'enabled' : 'disabled']),
 		...keys(limits).map(key => [prefix + key, String(settings[key])]),
+		...roles.map(role => [`${prefix}${role}.tools`, JSON.stringify(settings.tools[role])]),
 		...roles.flatMap(role => ['model', 'thinking'].map(field => [`${prefix}${role}.${field}`, settings.models[role][field as keyof Choice]]))
 	]) as Record<string, string>;
 }
@@ -135,6 +144,7 @@ export function applyWorkerValue(settings: DelegationSettings, id: string, value
 	if ((Object.hasOwn(flags, key!) || id === prefix + 'cycling') && (value === 'enabled' || value === 'disabled')) return workerSettings({ ...settings, [key!]: value === 'enabled' });
 	if (Object.hasOwn(limits, key!) && value.trim()) return workerSettings({ ...settings, [key!]: Number(value) });
 	const role = roles.find(r => r === key);
+	if (role && field === 'tools') return workerSettings({ ...settings, tools: { ...settings.tools, [role]: JSON.parse(value) } });
 	if (!role || (field !== 'model' && field !== 'thinking')) throw Error('Unknown worker setting or value');
 	return workerSettings({ ...settings, models: { ...settings.models, [role]: { ...settings.models[role], [field]: value } } });
 }
@@ -157,13 +167,43 @@ export function changeWorkerSetting(ctx: ExtensionContext, settings: DelegationS
 }
 
 type NumberMenu = (label: string, current: string, validate: (v: string) => string | undefined, done: (value?: string) => void) => ReturnType<NonNullable<SettingItem['submenu']>>;
-export function workerItems(ctx: ExtensionContext, settings: DelegationSettings, numeric: NumberMenu, events: ModelEvents): SettingItem[] {
+export function workerToolChoices(pi: Pick<ExtensionAPI, 'getActiveTools' | 'getAllTools'>) {
+	const active = new Set(pi.getActiveTools());
+	return pi.getAllTools().filter(t => !isRalphTool(t.name) && (
+		t.exposure === 'codemode' || t.exposure === 'deferred' ||
+		(active.has(t.name) && (t.name === 'codemode' || (t.exposure !== 'hidden' && t.exposure !== 'model-only')))
+	)).map(t => t.name).sort();
+}
+
+function toolMenu(available: string[], current: string, done: (value?: string) => void) {
+	const selected = new Set<string>(JSON.parse(current));
+	const names = [...new Set([...available, ...selected])];
+	const rows = names.map(name => ({
+		value: name,
+		get label() { return `[${selected.has(name) ? 'x' : ' '}] ${name}${available.includes(name) ? '' : ' (inactive)'}`; }
+	}));
+	const list = new SelectList([...rows, { value: '', label: 'Unset (use next scope)' }], 8, getSelectListTheme());
+	list.onCancel = () => done();
+	list.onSelect = item => done(item.value ? JSON.stringify([...selected]) : UNSET);
+	return {
+		invalidate: () => list.invalidate(),
+		render: (width: number) => ['Space: toggle · Enter: save · Esc: cancel', ...list.render(width)],
+		handleInput(data: string) {
+			const name = list.getSelectedItem()?.value;
+			if (matchesKey(data, Key.space) && name) {
+				if (!selected.delete(name)) selected.add(name);
+			} else list.handleInput(data);
+		}
+	};
+}
+
+export function workerItems(ctx: ExtensionContext, settings: DelegationSettings, numeric: NumberMenu, events: ModelEvents, pi: ExtensionAPI): SettingItem[] {
 	return [
-		...keys(leadingFlags).map(key => ({
+		...keys(flags).map(key => ({
 			id: prefix + key, label: flags[key], description: ({
-				enabled: 'Permit isolated model calls. Check the Models tab first. Disabling cancels workers.',
+				enabled: 'Start Pi sessions with the tools chosen below. Check the Models tab first. Disabling cancels workers.',
 				parallel: 'Off runs one worker at a time.',
-				patches: 'Allow workers to propose patches in private Git worktrees. Requires delegation.'
+				directEdits: 'Enable the implement role. Changes are immediate in the shared checkout, with no rollback.'
 			})[key], currentValue: settings[key] ? 'enabled' : 'disabled', values: ['disabled', 'enabled']
 		})),
 		...keys(limits).map((key): SettingItem => {
@@ -194,8 +234,11 @@ export function workerItems(ctx: ExtensionContext, settings: DelegationSettings,
 			{ id: `${prefix}${role}.thinking`, label: `${role.charAt(0).toUpperCase()}${role.slice(1)} thinking`, description: 'Use the parent’s thinking level or the selected model’s default. Changing models resets incompatible levels.',
 				currentValue: settings.models[role].thinking, values: thinkingChoices(ctx, settings.models[role].model, events) }
 		]),
-		{ id: prefix + 'bash', label: flags.bash,
-			description: 'Implementation only. Commands start in a private copy, NOT a sandbox. They can change real files.',
-			currentValue: settings.bash ? 'enabled' : 'disabled', values: ['disabled', 'enabled'] }
+		...roles.map((role): SettingItem => ({
+			id: `${prefix}${role}.tools`, label: role[0]!.toUpperCase() + role.slice(1) + ' tools',
+			description: 'Choose Pi tools for this role. Selected tools act directly with your permissions.',
+			currentValue: JSON.stringify(settings.tools[role]),
+			submenu: (current, done) => toolMenu(workerToolChoices(pi), current, done)
+		}))
 	];
 }

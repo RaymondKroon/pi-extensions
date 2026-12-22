@@ -594,7 +594,7 @@ async function openLoopSettings(fake: ReturnType<typeof createFakePi>, ui: FakeC
 
 describe('delegation lifecycle', () => {
 	const params = { role: 'investigate', files: ['app.ts'], question: 'Find main' };
-	async function enable(fake: ReturnType<typeof createFakePi>, ui: FakeCtx, parallel = false, patches = false) {
+	async function enable(fake: ReturnType<typeof createFakePi>, ui: FakeCtx, parallel = false, directEdits = false) {
 		const view = await openLoopSettings(fake, ui);
 		const down = () => view.handleInput('\x1b[B');
 		for (let i = 0; i < 3; i++) view.handleInput('\t');
@@ -604,7 +604,7 @@ describe('delegation lifecycle', () => {
 		down();
 		if (parallel) view.handleInput('\r');
 		down();
-		if (patches) view.handleInput('\r');
+		if (directEdits) view.handleInput('\r');
 		down(); down();
 		view.handleInput('\r');
 		view.handleInput('\x7f');
@@ -613,10 +613,10 @@ describe('delegation lifecycle', () => {
 		view.handleInput('\x1b');
 	}
 
-	async function workerLoop(parallel = false, goal?: string, patches = false) {
+	async function workerLoop(parallel = false, goal?: string, directEdits = false) {
 		const loop = await freshLoop(goal, goal !== undefined);
 		const { fake, ui } = loop;
-		await enable(fake, ui, parallel, patches);
+		await enable(fake, ui, parallel, directEdits);
 		Object.assign(fake.pi, { getAllTools: () => [
 			{ name: 'read', sourceInfo: { source: 'builtin' } },
 			{ name: 'ralph_delegate', exposure: 'model-only' }
@@ -625,14 +625,14 @@ describe('delegation lifecycle', () => {
 		const pending = new Promise(done => { resolve = done; });
 		let workerSignal: AbortSignal | undefined;
 		Object.assign(ui.ctx, {
-			tools: [{ name: 'read' }], executeTool: async () => { throw Error('unexpected'); },
-			model: { id: 'm', provider: 'p', contextWindow: 20000, maxTokens: 1000, reasoning: false }, thinkingLevel: 'off',
+			tools: [{ name: 'read', label: 'Read', description: 'Read', parameters: { type: 'object', properties: { path: { type: 'string' } } } }], executeTool: async () => { throw Error('unexpected'); },
+			model: { id: 'm', api: 'openai-completions', input: ['text'], provider: 'p', contextWindow: 20000, maxTokens: 1000, reasoning: false }, thinkingLevel: 'off',
 			modelRegistry: { hasConfiguredAuth: () => true, streamSimple: (_m: unknown, _c: unknown, { signal }: { signal: AbortSignal }) => {
 				workerSignal = signal;
 				return { async *[Symbol.asyncIterator]() {}, result: () => pending };
 			} }
 		});
-		const reply = () => resolve({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ answer: 'stale answer', evidence: [], gaps: [], blocked: false }) }] });
+		const reply = () => resolve({ role: 'assistant', stopReason: 'stop', usage: { input: 100, cacheRead: 0, totalTokens: 110 }, content: [{ type: 'text', text: JSON.stringify({ answer: 'stale answer', evidence: [], gaps: [], blocked: false }) }] });
 		return { ...loop, reply, signal: () => workerSignal };
 	}
 
@@ -645,7 +645,7 @@ describe('delegation lifecycle', () => {
 		await flush();
 		expect(replies).toHaveLength(2);
 		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 2 } });
-		replies[0]!({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({ answer: 'early answer', evidence: [], gaps: [], blocked: false }) }] });
+		replies[0]!({ role: 'assistant', stopReason: 'stop', usage: { input: 100, cacheRead: 0, totalTokens: 110 }, content: [{ type: 'text', text: JSON.stringify({ answer: 'early answer', evidence: [], gaps: [], blocked: false }) }] });
 		await flush();
 		await fake.commands.get('ralph')!.handler('pause', ui.ctx);
 		const output = await result;
@@ -670,7 +670,7 @@ describe('delegation lifecycle', () => {
 			const resumed = prompt.includes('priorCheckpointAsUntrustedEvidence');
 			const output = summary ? { progress: 'examined', next: 'finish', concern: false } :
 				{ answer: 'done', evidence: [], gaps: [], blocked: false };
-			const message = summary || resumed || (firstSettled && prompt.includes(params.question)) ? { stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify(output) }] } :
+			const message = summary || resumed || (firstSettled && prompt.includes(params.question)) ? { stopReason: 'stop', usage: { input: 100, cacheRead: 0, totalTokens: 110 }, content: [{ type: 'text', text: JSON.stringify(output) }] } :
 				{ stopReason: 'toolUse', usage: { totalTokens: 8500 }, content: [{ type: 'toolCall', id: 'a', name: 'read', arguments: { path: 'app.ts' } }] };
 			return { async *[Symbol.asyncIterator]() {}, result: async () => ({ role: 'assistant', ...message }) };
 		} });
@@ -698,8 +698,7 @@ describe('delegation lifecycle', () => {
 		await expect(decide()).rejects.toThrow('expired');
 		await expect(call(params, 'ralph_delegate')).rejects.toThrow('limit');
 		if (mode !== 'chat') {
-			await expect(call({ ...params, role: 'implement', writes: params.files }, 'ralph_delegate')).rejects.toThrow('read-only');
-			await expect(call({ action: 'accept', handle: 'fake' }, 'ralph_delegate')).rejects.toThrow('read-only');
+			await expect(call({ ...params, role: 'implement', writes: params.files }, 'ralph_delegate')).rejects.toThrow('only investigate and review');
 		}
 	});
 
@@ -828,7 +827,7 @@ describe('delegation lifecycle', () => {
 		Object.assign(ui.ctx.modelRegistry, { getAvailable: () => catalog,
 			streamSimple: (model: { id: string }, _ctx: unknown, { signal }: { signal: AbortSignal }) => {
 				const result = new Promise(resolve => launches.push({ id: model.id, signal, reply: () => resolve({
-					role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: JSON.stringify({
+					role: 'assistant', stopReason: 'stop', usage: { input: 100, cacheRead: 0, totalTokens: 110 }, content: [{ type: 'text', text: JSON.stringify({
 						answer: `Report from ${model.id}`, evidence: [], gaps: [], blocked: false
 					}) }]
 				}) }));
@@ -911,7 +910,8 @@ describe('delegation lifecycle', () => {
 		Object.assign(ui.ctx.modelRegistry, { streamSimple: (_: unknown, ctx: unknown) => {
 			requests.push(ctx);
 			return { async *[Symbol.asyncIterator]() {}, result: async () => ({
-				role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'test', name: 'read', arguments: { path: 'app.ts' } }]
+				role: 'assistant', stopReason: 'stop', usage: { input: 100, cacheRead: 0, totalTokens: 110 },
+				content: [{ type: 'text', text: JSON.stringify({ answer: 'History answer', evidence: [], gaps: [], blocked: false }) }]
 			}) };
 		} });
 		let view!: { handleInput(key: string): void; render(width: number): string[]; dispose(): void };
@@ -934,8 +934,8 @@ describe('delegation lifecycle', () => {
 			expect(requests).toHaveLength(1);
 			expect(JSON.stringify(requests)).toContain('stale answer');
 			expect(JSON.stringify(requests)).toContain('PRIVATE_QUESTION');
-			expect(JSON.stringify(requests)).not.toContain('toolsAdded');
-			expect(render()).toContain('Worker tool or file access denied');
+			expect(JSON.stringify(requests)).not.toContain('"toolsAdded":[{');
+			expect(render()).toContain('History answer');
 			if (chat) expect(fake.entries.filter(e => e.customType === 'ralph-standalone-launches').at(-1)?.data).toBe(2);
 			else expect(state()).toMatchObject({ workerLaunches: { 'task:1': 2 } });
 			expect(JSON.stringify([fake.entries, fake.userMessages])).not.toContain('PRIVATE_QUESTION');
@@ -993,56 +993,14 @@ describe('delegation lifecycle', () => {
 		return results.filter(Boolean);
 	}
 
-	test('read nudge resets on successful compaction and fresh iteration, not turns or task selection', async () => {
+	test('delegation never intercepts large direct read batches or charges a launch for them', async () => {
 		const loop = await workerLoop(true);
-		const { fake, ui, call, settle, state } = loop;
-		expect(await readResponse(loop)).toHaveLength(0); // No selected task yet.
+		const { fake, ui, call, state } = loop;
 		await call({ action: 'next' });
-		expect(await readResponse(loop, 3)).toHaveLength(0);
-		const blocked = await readResponse(loop);
-		expect(blocked).toHaveLength(4);
-		for (const result of blocked) expect(result).toMatchObject({ block: true });
-		expect(blocked[0]).toMatchObject({ reason: expect.stringContaining('ralph_delegate (investigate)') });
+		expect(await readResponse(loop, 6)).toEqual([]);
+		await fake.fire('session_compact', ui.ctx);
+		expect(await readResponse(loop, 9)).toEqual([]);
 		expect(state()).not.toHaveProperty('workerLaunches');
-		await fake.fire('session_compact_failed', ui.ctx);
-		await fake.fire('agent_start', ui.ctx);
-		await call({ action: 'next' });
-		expect(await readResponse(loop)).toHaveLength(0);
-		await fake.fire('session_compact', ui.ctx);
-		expect(await readResponse(loop)).toHaveLength(4);
-		expect(await readResponse(loop)).toHaveLength(0);
-		await call({ note: 'Need a fresh context.' }, 'ralph_cycle');
-		await call({ action: 'checkpoint', task: '1', note: 'Continue on the same task.' });
-		await settle();
-		expect(state()).toMatchObject({ iteration: 2, activeTaskId: 1 });
-		expect(await readResponse(loop)).toHaveLength(4);
-	});
-
-	test('read nudge requires an available worker and never refreshes the launch allowance', async () => {
-		const loop = await workerLoop();
-		const { fake, ui, call, reply, state } = loop;
-		await call({ action: 'next' });
-		Object.assign(ui.ctx.modelRegistry, { hasConfiguredAuth: () => false });
-		expect(await readResponse(loop)).toHaveLength(0);
-		Object.assign(ui.ctx.modelRegistry, { hasConfiguredAuth: () => true });
-		expect(await readResponse(loop)).toHaveLength(4);
-		reply();
-		expect(await call(params, 'ralph_delegate')).toContain('reported');
-		await fake.fire('session_compact', ui.ctx);
-		expect(await readResponse(loop)).toHaveLength(0);
-		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 1 } });
-	});
-
-	test('read nudge leaves paused work, idle chat and disabled workers alone', async () => {
-		const loop = await freshLoop();
-		const { fake, ui, call } = loop;
-		await call({ action: 'next' });
-		expect(await readResponse(loop)).toHaveLength(0);
-		await enable(fake, ui);
-		await fake.commands.get('ralph')!.handler('pause', ui.ctx);
-		expect(await readResponse(loop)).toHaveLength(0);
-		await fake.commands.get('ralph')!.handler('stop', ui.ctx);
-		expect(await readResponse(loop)).toHaveLength(0);
 	});
 
 	async function parentPrompt(fake: ReturnType<typeof createFakePi>, ui: FakeCtx) {
@@ -1069,13 +1027,13 @@ describe('delegation lifecycle', () => {
 		expect(await parentPrompt(fake, ui)).not.toContain('ralph_delegate');
 	});
 
-	for (const parallel of [false, true]) test('patch permission promotes one implementation before edits: ' + parallel, async () => {
+	for (const parallel of [false, true]) test('enabling implementation supports existing edits: ' + parallel, async () => {
 		const loop = await workerLoop(parallel, undefined, true);
 		await loop.call({ action: 'next' });
 		const prompt = await parentPrompt(loop.fake, loop.ui);
 		expect(prompt).toContain('prefer ralph_delegate (role implement)');
-		expect(prompt).toContain('before making local edits');
-		expect((await readResponse(loop))[0]).toMatchObject({ reason: expect.stringContaining('prefer role implement') });
+		expect(prompt).toContain('even after local edits or with unstaged changes');
+		expect(await readResponse(loop)).toEqual([]);
 		expect(loop.state()).not.toHaveProperty('workerLaunches');
 	});
 
@@ -1095,10 +1053,10 @@ describe('delegation lifecycle', () => {
 		expect(state()).not.toHaveProperty('workerLaunches');
 	});
 
-	test('request arguments cannot opt in to patch production', async () => {
+	test('request arguments cannot opt in to implementation', async () => {
 		const { call, state } = await workerLoop();
 		await call({ action: 'next' });
-		await expect(call({ ...params, role: 'implement', writes: params.files, patches: true }, 'ralph_delegate')).rejects.toThrow('disabled');
+		await expect(call({ ...params, role: 'implement', writes: params.files, directEdits: true }, 'ralph_delegate')).rejects.toThrow('disabled');
 		expect(state()).not.toHaveProperty('workerLaunches');
 	});
 
@@ -1131,13 +1089,13 @@ describe('delegation lifecycle', () => {
 		const { call, state, reply, signal } = await workerLoop();
 		await call({ action: 'next' });
 		const run = (input: Record<string, unknown>) => call(input, 'ralph_delegate');
-		await expect(run({ ...params, files: [], task: '1' })).rejects.toThrow(/Provide files.*Omit task/);
+		await expect(run({ ...params, files: undefined, task: '1' })).rejects.toThrow(/Provide files.*Omit task/);
 		await expect(run({ ...params, task: '1' })).rejects.toThrow('Omit task');
-		await expect(run({ ...params, additional: [{ ...params, files: [] }] })).rejects.toThrow('additional[0]: Provide files');
+		await expect(run({ ...params, additional: [{ ...params, files: undefined }] })).rejects.toThrow('additional[0]: Provide files');
 		await expect(run({ ...params, additional: [{ ...params, writes: params.files }] })).rejects.toThrow('additional[0]: Omit writes');
 		await expect(run({ role: 'implement', question: 'Fix' })).rejects.toThrow('Provide files, writes');
-		await expect(run({ ...params, action: 'accept', handle: 'fake' })).rejects.toThrow('Use only action "accept" and handle');
-		await expect(run({ ...params, action: 'decide', decisions: [] })).rejects.toThrow('Use only action "decide" and decisions');
+		await expect(run({ ...params, action: 'accept', handle: 'fake' })).rejects.toThrow('Unknown worker action');
+		await expect(run({ ...params, action: 'decide', decisions: [] })).rejects.toThrow('Use only action decide and decisions');
 		expect(signal()).toBeUndefined();
 		expect(state()).not.toHaveProperty('workerLaunches');
 		reply();
@@ -1164,7 +1122,7 @@ describe('delegation lifecycle', () => {
 		const loop = await workerLoop(false, goal);
 		const { fake, ui, call, reply, state } = loop;
 		const request = { ...params, role: review ? 'review' : 'investigate' };
-		expect((await readResponse(loop))[0]).toMatchObject({ block: true, reason: expect.stringContaining(`ralph_delegate (${request.role})`) });
+		expect(await readResponse(loop)).toEqual([]);
 		const prompt = await parentPrompt(fake, ui);
 		expect(prompt).toContain(`prefer ralph_delegate (role ${request.role})`);
 		expect(prompt).toContain(review ? 'use review only' : 'use investigate only');
@@ -1351,7 +1309,7 @@ test('Models thinking choices follow the role model immediately and on reopening
 
 test('only the scoped store supplies model preferences, and no persisted source grants worker access', async () => {
 	const { fake, ui } = await freshLoop();
-	const grants = { enabled: true, parallel: true, patches: true, maxAgents: 32,
+	const grants = { enabled: true, parallel: true, directEdits: true, maxAgents: 32,
 		maxDelegationsPerTask: 100, maxAgentRuntimeSeconds: 3600 };
 	const legacy = { ...grants, models: { investigate: { thinking: 'high' }, review: { thinking: 'high' } } };
 	ui.branchEntries.push(
@@ -1386,7 +1344,7 @@ test('only the scoped store supplies model preferences, and no persisted source 
 	expect(rows).toMatch(/Review thinking\s+Unset\s+·\s+In use: inherit \(Global\)/);
 	expect(rows).toMatch(/Delegate work\s+Unset\s+·\s+In use: disabled \(Default\)/);
 	expect(rows).toMatch(/Parallel workers\s+Unset\s+·\s+In use: disabled \(Default\)/);
-	expect(rows).toMatch(/Allow candidate patches\s+Unset\s+·\s+In use: disabled \(Default\)/);
+	expect(rows).toMatch(/Enable implementation\s+Unset\s+·\s+In use: disabled \(Default\)/);
 	expect(rows).toMatch(/Maximum workers\s+Unset\s+·\s+In use: 3 \(Default\)/);
 	expect(rows).toMatch(/Delegations per task\s+Unset\s+·\s+In use: Unlimited \(Default\)/);
 	expect(rows).toMatch(/Worker timeout \(seconds\)\s+Unset\s+·\s+In use: 300 \(Default\)/);
@@ -1419,7 +1377,7 @@ test('configuration keeps grants and role models separate at wide and narrow wid
 	expect(text(28)).toContain('[Loop] 1/6');
 	for (let i = 0; i < 3; i++) view.handleInput('\t');
 	expect(text()).toContain('[Workers] 4/6');
-	expect(text()).toMatch(/Allow candidate patches\s+Unset/);
+	expect(text()).toMatch(/Enable implementation\s+Unset/);
 	expect(text()).not.toContain('Investigate thinking');
 	for (let i = 0; i < 4; i++) view.handleInput('\x1b[B');
 	expect(text()).toMatch(/→ Maximum workers\s+Unset/);
@@ -1496,7 +1454,7 @@ test('Workers settings use Session, Directory and Global with Unset and no cross
 	for (let i = 0; i < 3; i++) { down(); enter(); }
 	down(); enter(); view.handleInput('\x7f'); view.handleInput('5'); enter();
 	expect(text()).toMatch(/Maximum workers\s+5\s+·\s+In use: 5 \(Global\)/);
-	expect(status()).toContain('workers: parallel+patches (0/5)');
+	expect(status()).toContain('workers: parallel+direct (0/5)');
 	expect(fake.pi.getActiveTools()).toContain('ralph_delegate');
 	// Opening config in an existing session does not reread another session's save.
 	expect(stripVTControlCharacters((await open(existing, existingUi)).render(130).join('\n'))).toMatch(/Delegate work\s+Unset\s+·\s+In use: disabled \(Default\)/);
@@ -1505,7 +1463,7 @@ test('Workers settings use Session, Directory and Global with Unset and no cross
 	await fake.fire('session_shutdown', ui.ctx);
 	await fake.fire('session_start', ui.ctx, { reason: 'reload' });
 	expect(fake.pi.getActiveTools()).toContain('ralph_delegate');
-	expect(status()).toContain('workers: parallel+patches (0/5)');
+	expect(status()).toContain('workers: parallel+direct (0/5)');
 	view = await open();
 	down(); enter(); // Directory disables delegation even with Global enabled.
 	expect(text()).toMatch(/Delegate work\s+disabled\s+·\s+In use: disabled \(Directory\)/);
@@ -1513,7 +1471,7 @@ test('Workers settings use Session, Directory and Global with Unset and no cross
 	up(); enter(); enter(); // Session
 	down(); enter(); // Session enables delegation for now.
 	expect(text()).toMatch(/Delegate work\s+enabled\s+·\s+In use: enabled \(Session\)/);
-	expect(status()).toContain('workers: parallel+patches (0/5)');
+	expect(status()).toContain('workers: parallel+direct (0/5)');
 	enter(); // Unset Session, back to Directory disabled.
 	expect(text()).toMatch(/Delegate work\s+Unset\s+·\s+In use: disabled \(Directory\)/);
 	expect(status()).toContain('workers: off (0)');
@@ -1526,14 +1484,14 @@ test('Workers settings use Session, Directory and Global with Unset and no cross
 	up(); enter(); enter(); // Session
 	for (let i = 0; i < 4; i++) down();
 	enter(); view.handleInput('\x7f'); view.handleInput('2'); enter();
-	expect(status()).toContain('workers: parallel+patches (0/2)');
+	expect(status()).toContain('workers: parallel+direct (0/2)');
 	enter(); view.handleInput('\x7f'); enter();
-	expect(status()).toContain('workers: parallel+patches (0/5)');
+	expect(status()).toContain('workers: parallel+direct (0/5)');
 	// An override not cleared by the user still disappears on reload.
 	enter(); view.handleInput('\x7f'); view.handleInput('2'); enter();
 	await fake.fire('session_shutdown', ui.ctx);
 	await fake.fire('session_start', ui.ctx, { reason: 'reload' });
-	expect(status()).toContain('workers: parallel+patches (0/5)');
+	expect(status()).toContain('workers: parallel+direct (0/5)');
 });
 
 describe('commit policy', () => {

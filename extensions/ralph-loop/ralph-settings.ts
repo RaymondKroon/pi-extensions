@@ -91,7 +91,7 @@ export function createRalphSettings(
 	const labels = { directory: 'Directory (Git branch)', global: 'Global', session: 'Session' } satisfies Record<ConfigScope, string>;
 	const saveLabel = (scope: ConfigScope) => `Save to: ${labels[scope]}`;
 	const lists = rows.map(items =>
-		new SettingsList(items, Math.max(2, height() - 10), getSettingsListTheme(), onChange, onClose));
+		new SettingsList(items, Math.max(2, Math.min(CONFIG_PANEL_HEIGHT, height()) - 11), getSettingsListTheme(), onChange, onClose));
 	return {
 		capturesViewportInput: true,
 		render(width: number) {

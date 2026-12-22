@@ -87,9 +87,14 @@ export class WorkerArchive {
 			for (const entry of [manager.getHeader(), ...manager.getEntries()]) writeFileSync(fd, JSON.stringify(entry) + '\n');
 		} catch { close(); this.warning(); return; }
 		let saved = true;
+		let written = manager.getEntries().length;
 		const append = () => {
 			if (fd === undefined) return;
-			try { writeFileSync(fd, JSON.stringify(visible(manager.getLeafEntry()!)) + '\n'); }
+			try {
+				// Pi can append several entries between public session events.
+				const entries = manager.getEntries();
+				for (; written < entries.length; written++) writeFileSync(fd, JSON.stringify(visible(entries[written]!)) + '\n');
+			}
 			catch { saved = false; close(); this.warning(); }
 		};
 		return {

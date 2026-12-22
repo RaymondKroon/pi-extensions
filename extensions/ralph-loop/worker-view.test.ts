@@ -47,23 +47,6 @@ test('dashboard bounds history, sanitizes labels, fits narrow widths and keeps p
 	} finally { view.dispose(); }
 });
 
-test('blocked worker previews distinguish read failures without copying private diagnostics', () => {
-	const monitor = new WorkerMonitor();
-	const slot = new WorkerPool().reserve(settings(), 'test', {}, () => {});
-	const tracking = monitor.start('#8', assignment, selection, slot);
-	try {
-		for (const [report, label] of [
-			['Worker file access denied: path outside its assignment.', 'Unassigned file'],
-			['Invalid worker read arguments.', 'Invalid read arguments'],
-			['Worker tool or file access denied', 'Access denied']
-		] as const) {
-			const preview = tracking.outcome({ ...result, status: 'blocked', report: report + ' Last checkpoint: PRIVATE' });
-			expect(preview).toContain(label);
-			expect(preview).not.toContain('PRIVATE');
-		}
-	} finally { slot.release(); }
-});
-
 test('the last read survives rapid requests; the dashboard shows bounded activity and the validated stop reason', () => {
 	const monitor = new WorkerMonitor();
 	const slot = new WorkerPool().reserve(settings(), 'test', {}, () => {});
@@ -105,9 +88,10 @@ test('active first, instant preview, live text, switching and steering stay pinn
 	const view = workerView(monitor, settings, { fg: (_, s) => s, bold: s => s }, () => 22, () => {}, () => {});
 	const screen = () => view.render(42).join('\n');
 	try {
-		for (const job of jobs) {
+		const sent: unknown[][] = jobs.map(() => []);
+		for (const [i, job] of jobs.entries()) {
 			job.progress(usage, 'Waiting for model');
-			job.session.requestStarted();
+			job.session.requestStarted(m => sent[i]!.push(m.content));
 		}
 		jobs[2]!.settle();
 		jobs[2]!.finish(result);
@@ -129,8 +113,7 @@ test('active first, instant preview, live text, switching and steering stay pinn
 		expect(screen()).toContain('focus one');
 		view.handleInput('\r');
 		expect(screen()).toContain('Steer queued');
-		expect(jobs[0]!.session.takeSteering()[0]?.content).toBe('focus one');
-		expect(jobs[1]!.session.takeSteering()).toEqual([]);
+		expect(sent).toEqual([['focus one'], [], []]);
 		view.handleInput('\x1b[D');
 		view.handleInput('s');
 		view.handleInput('late steer');
@@ -138,7 +121,7 @@ test('active first, instant preview, live text, switching and steering stay pinn
 		jobs[1]!.finish(result);
 		view.handleInput('\r');
 		expect(screen()).toContain('Not sent · #2 unavailable');
-		expect(jobs[1]!.session.takeSteering()).toEqual([]);
+		expect(sent[1]).toEqual([]);
 	} finally { view.dispose(); for (const slot of slots) slot.release(); }
 });
 

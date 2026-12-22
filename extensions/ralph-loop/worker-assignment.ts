@@ -35,12 +35,12 @@ export function taskScope(state: ParentState) {
 	return state.mode === 'auto' ? undefined : state.category;
 }
 
-export function snapshot(state: ParentState | undefined, role: Assignment['role'], proposal?: { task?: string; dependsOn?: string[] }, prior: number[] = []) {
+export function snapshot(state: ParentState | undefined, role: Assignment['role'], proposal?: { task?: string; dependsOn?: string[] }) {
 	const modeNow = workerMode(state);
 	if (modeNow === 'handoff') throw Error('Wait for the Ralph handoff to finish');
 	if (!state || modeNow !== 'work') {
-		if (proposal?.task !== undefined || proposal?.dependsOn?.length || prior.length) throw Error('Standalone workers cannot target backlog tasks');
-		if (modeNow === 'waiting' && role === 'implement') throw Error('Ralph is waiting; only read-only workers are available');
+		if (proposal?.task !== undefined || proposal?.dependsOn?.length) throw Error('Standalone workers cannot target backlog tasks');
+		if (modeNow === 'waiting' && role === 'implement') throw Error('Ralph is waiting; only investigate and review roles are available');
 		return {
 			key: 'standalone', label: modeNow === 'chat' ? 'chat' : 'paused review',
 			constraints: 'Standalone assignment. Do not change Ralph state or act on backlog tasks.',
@@ -58,12 +58,6 @@ export function snapshot(state: ParentState | undefined, role: Assignment['role'
 	const task = proposal?.task && selected ? backlog.findTaskByNumber(proposal.task, scope) : selected;
 	if (task?.done || task?.title.startsWith('Findings: ')) throw Error('Expected an open work item');
 	const dependencies = prerequisiteIds(tasks, proposal?.dependsOn ?? []);
-	for (const id of prior) {
-		const log = backlog.listLogEntriesForTask(id).at(-1);
-		if (!tasks.find(t => t.id === id)?.done || log?.kind !== 'done' || !log.note.trim()) {
-			throw Error('Verify and complete the preceding task with a note before integration');
-		}
-	}
 	let key: string, label: string;
 	if (task) {
 		key = `task:${task.id}`;

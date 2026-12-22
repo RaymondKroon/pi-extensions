@@ -1,18 +1,18 @@
 ---
 description: System guidance for active Ralph work with delegation enabled.
 example_input: |
-  { "phase": "execution", "parallel": true, "implementation": false, "patches": true }
+  { "phase": "execution", "parallel": true, "implementation": false, "directEdits": true }
 ---
 Keep small lookups local. Before a broad survey, use checkpoint evidence and targeted search to locate exact files. For a new, separable research-only question, prefer ralph_delegate (role {{#if (eq phase "re-evaluation")}}review{{else}}investigate{{/if}}) before reading those files yourself. Give relevant symbols or ranges and ask for path:symbol evidence and gaps. Verify results yourself with focused reads and tests, not a second survey.
 {{#if (eq phase "re-evaluation")}}
 During fresh goal re-evaluation use review only.
 {{else}}
 {{#if (eq phase "planning")}}While the goal has no tasks, use investigate only. {{/if}}For task work, select with ralph_todo next first unless already selected.
-{{#if patches}}
-For a selected coding task on a clean checkout, prefer ralph_delegate (role implement) for a bounded change before making local edits, even for a single task with serial workers.
+{{#if directEdits}}
+For a selected coding task, prefer ralph_delegate (role implement) for a bounded change even after local edits or with unstaged changes. Changes are immediate; preserve existing work. Check the shared checkout even on failure.
 {{/if}}
 {{#if parallel}}
-When planning, group genuinely independent tasks contiguously. Before editing each nontrivial task, look for useful parallel work. {{#if implementation}}Prefer eligible parallel implementation from a clean checkout before making local changes. {{/if}}Consider independent investigation or review even when implementation must be serial.
+When planning, group genuinely independent tasks contiguously. Before editing each nontrivial task, look for useful parallel work. {{#if implementation}}Prefer eligible parallel implementation on disjoint files. {{/if}}Consider independent investigation or review even when implementation must be serial.
 {{/if}}
 {{/if}}
 {{#if parallel}}

@@ -1,64 +1,45 @@
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import type { Message, UserMessage } from '@earendil-works/pi-ai';
 import type { WorkerArchive } from './worker-archive.ts';
-import type { Selection } from './worker-runner.ts';
 import { workerTerminalText } from './worker-transcripts.ts';
 
-// One linear Pi branch per admission. Never open a parent session file or
-// bootstrap a second extension host (and its tools, hooks and permissions).
+// The dashboard keeps the Pi branch after its AgentSession is disposed.
 export class WorkerSession {
-	readonly manager: SessionManager;
-	private accepting = false;
+	private send?: (message: UserMessage) => void;
 	private queued?: UserMessage;
-	private sending?: UserMessage;
 	private partial = '';
 	private missed = false;
 	recording?: ReturnType<WorkerArchive['start']>;
 
-	constructor(selection: Selection | SessionManager, cwd?: string, parentSession?: string) {
-		if (selection instanceof SessionManager) {
-			this.manager = selection;
-			return;
-		}
-		this.manager = SessionManager.inMemory(cwd, { parentSession });
-		this.manager.appendModelChange(selection.model.provider, selection.model.id);
-		this.manager.appendThinkingLevelChange(selection.thinking);
-	}
+	constructor(readonly manager = SessionManager.inMemory()) {}
 
-	get canSteer() { return this.accepting && !this.pending; }
-	get pending() { return !!(this.queued || this.sending); }
+	get canSteer() { return !!this.send && !this.pending; }
+	get pending() { return !!this.queued; }
 
 	steer(text: string) {
 		if (!this.canSteer || text.length > 2000) return false;
 		const content = workerTerminalText(text).trim();
 		if (!content || content.length > 2000) return false;
 		this.queued = { role: 'user', content, timestamp: Date.now() };
+		this.send!(this.queued);
 		return true;
 	}
 
-	// Only agent-core polls this, at a turn boundary. Nothing here can start
-	// another loop, interrupt a permission check or change executable tools.
-	takeSteering() {
-		if (!this.queued) return [];
-		this.sending = this.queued;
+	requestStarted(send: (message: UserMessage) => void) {
+		this.send = send;
+		const sent = this.queued?.content;
 		this.queued = undefined;
-		return [this.sending];
-	}
-
-	requestStarted() {
-		this.accepting = true;
-		const sent = this.sending?.content;
-		this.sending = undefined;
 		return sent;
 	}
 
 	close() {
-		this.accepting = false;
+		this.send = undefined;
 		this.missed = this.pending;
-		this.queued = this.sending = undefined;
+		this.queued = undefined;
 		this.partial = '';
 	}
 
+	messageEnded() { this.partial = ''; }
 	stream(delta: string) { this.partial += delta; }
 	append(message: Message) {
 		this.manager.appendMessage(message);
@@ -78,10 +59,9 @@ export class WorkerSession {
 			const m = entry.message;
 			if (m.role === 'user') {
 				// The dashboard already renders the assignment and file scope.
-				if (typeof m.content === 'string') {
-					if (!assignment) lines.push(`You › ${m.content}`);
-					else if (showTools) lines.push('Task input › ' + m.content);
-				}
+				const text = typeof m.content === 'string' ? m.content : m.content.map(c => c.type === 'text' ? c.text : '').join('');
+				if (!assignment) lines.push(`You › ${text}`);
+				else if (showTools) lines.push('Task input › ' + text);
 				assignment = false;
 			} else if (m.role === 'assistant' && m.stopReason !== 'error' && m.stopReason !== 'aborted') {
 				// Don't duplicate the final JSON beside the validated outcome.

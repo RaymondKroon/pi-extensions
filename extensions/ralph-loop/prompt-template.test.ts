@@ -99,7 +99,7 @@ describe('prompt-template', () => {
 
 	test('parallel implementation guidance requires eligible task work, not goal review', () => {
 		for (const phase of ['planning', 'execution', 're-evaluation']) {
-			const prompt = renderPrompt('worker-guidance', { phase, parallel: true, patches: true, implementation: true });
+			const prompt = renderPrompt('worker-guidance', { phase, parallel: true, directEdits: true, implementation: true });
 			expect(prompt.includes('role implement')).toBe(phase !== 're-evaluation');
 			expect(prompt.includes('Prefer eligible parallel implementation')).toBe(phase !== 're-evaluation');
 			expect(prompt.includes('While the goal has no tasks, use investigate only')).toBe(phase === 'planning');

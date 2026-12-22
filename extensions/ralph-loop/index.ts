@@ -49,7 +49,8 @@ import { WorkerArchive } from './worker-archive.ts';
 import { workerView } from './worker-view.ts';
 import { WorkerPane } from './worker-zellij.ts';
 import { WorkerTranscriptPanes } from './worker-transcripts.ts';
-import { createWorkerTool, DELEGATE } from './worker-tool.ts';
+import { createWorkerTool } from './worker-tool.ts';
+import { CYCLE_TOOL_NAME, DELEGATE, RALPH_TOOL_NAMES } from './ralph-tools.ts';
 import { workerMode } from './worker-assignment.ts';
 import type { LaunchCounts } from './delegation.ts';
 import { applyWorkerValue, changeWorkerSetting, isWorkerModelSetting, isWorkerSetting, workerItems, workerSettings, workerValues, type WorkerModels } from './delegation-settings.ts';
@@ -228,11 +229,6 @@ function probeSessionHealth(health: SessionHealth, rollover: RolloverConfig): { 
 	if (health.messages >= rollover.maxMessages) reasons.push(`${health.messages} messages (limit ${rollover.maxMessages})`);
 	return { reason: reasons.length > 0 ? reasons.join('; ') : undefined };
 }
-/** The cycle tool name. It is part of the auto tool set (pre-activated in auto mode) so the model can request a cycle — and arm the auto loop — even while no loop is active yet. */
-const CYCLE_TOOL_NAME = 'ralph_cycle';
-/** Only ralph_goal is needed before a loop starts, for user-confirmed proposals. */
-const RALPH_TOOL_NAMES = ['ralph_todo', 'ralph_goal', 'ralph_request_decision', 'ralph_resolve_decision', CYCLE_TOOL_NAME];
-
 
 /** On-demand action reference; the compact tool descriptions point here instead of always-in-context text. */
 const REFERENCE_DOC = join(import.meta.dirname, 'docs', 'ralph-backlog.md');
@@ -403,8 +399,6 @@ interface RalphState {
 	/** Absent for legacy loops that rewrite task bodies. */
 	checkpointHandoff?: boolean;
 	workerLaunches?: LaunchCounts;
-	/** One advisory stop per context, not per task, turn or worker launch. */
-	readBatchNudged?: boolean;
 	activeTaskId?: number;
 	activeTaskTitle?: string;
 	worktreeNote?: string;
@@ -520,7 +514,6 @@ function isRalphState(value: unknown): value is RalphState {
 			isCheckpointCapChars(state.progress.scored) && typeof state.progress.reason === 'string' &&
 			Array.isArray(state.progress.seen) && state.progress.seen.every(key => typeof key === 'string'))) &&
 		(state.pendingFindings === undefined || (Array.isArray(state.pendingFindings) && state.pendingFindings.every(key => typeof key === 'string'))) &&
-		(state.readBatchNudged === undefined || typeof state.readBatchNudged === 'boolean') &&
 		(state.nudgedIds === undefined || (Array.isArray(state.nudgedIds) && state.nudgedIds.every(Number.isInteger))) &&
 		(state.checkpointCapChars === undefined || isCheckpointCapChars(state.checkpointCapChars)) &&
 		typeof state.contextThreshold === 'number' &&
@@ -2626,7 +2619,7 @@ export default function (pi: ExtensionAPI) {
 		const contSuffix = state?.continuedFrom ? ` · ↩ ${state.continuedFrom.sessionId.slice(0, 8)}` : '';
 		const usage = contextUsageFraction(ctx);
 		const context = formatContextUsage(usage, state?.enabled ? state.contextThreshold : contextThresholdFor(config, ctx));
-		const workerMode = !workers.enabled ? 'off' : `${workers.parallel ? 'parallel' : 'serial'}${workers.patches ? '+patches' : ''}`;
+		const workerMode = !workers.enabled ? 'off' : `${workers.parallel ? 'parallel' : 'serial'}${workers.directEdits ? '+direct' : ''}`;
 		const workerCount = `${workerTool.active()}${workers.enabled ? `/${workers.parallel ? workers.maxAgents : 1}` : ''}`;
 		const status = !state?.enabled
 			? `${label}: ${idleState}${modifierSuffix}${contSuffix}${cycleSuffix}`
@@ -3719,7 +3712,6 @@ export default function (pi: ExtensionAPI) {
 			iteration: state.iteration + 1,
 			pendingFindings: undefined,
 			nudgedIds: undefined,
-			readBatchNudged: undefined,
 			continuationPending: false,
 			handoffRetried: false,
 			checkpointKey: undefined,
@@ -4411,7 +4403,6 @@ export default function (pi: ExtensionAPI) {
 	pi.on('session_start', async (event, ctx) => {
 		finishUp = undefined;
 		finishUpAbort = false;
-		readBatch = undefined;
 		recordingDeferred = false;
 		workerStatusCtx = ctx;
 		workerSkills = [];
@@ -4758,40 +4749,9 @@ export default function (pi: ExtensionAPI) {
 	// covering aborts that land in gaps where no message event fires (e.g.
 	// between a tool result and the next LLM request).
 	let runSignal: AbortSignal | undefined;
-	// Pi finalizes the assistant message before preflighting any sibling calls.
-	// Keep only this response's direct read IDs; nested tools never participate.
-	let readBatch: Set<string> | undefined;
-	pi.on('session_compact', () => {
-		readBatch = undefined;
-		if (state?.enabled && state.readBatchNudged) persistState({ ...state, readBatchNudged: undefined });
-	});
-	pi.on('tool_call', (event, ctx) => {
-		if (event.parentToolCallId !== undefined || event.toolName !== 'read' || !readBatch?.has(event.toolCallId)) return;
-		if (!state || !workers.enabled || workerMode(state) !== 'work') return;
-		const role = baselineGoalPhase(state) === 're-evaluation' ? 'review' : 'investigate';
-		// Decide once for the whole batch. A failed preflight leaves the nudge
-		// available for a later response, and never blocks only the tail.
-		if (state.readBatchNudged) return { block: true, reason: 'Skipped with the same read batch.' };
-		if (!workerTool.canResearch(ctx, role)) {
-			readBatch = undefined;
-			return;
-		}
-		persistState({ ...state, readBatchNudged: true });
-		const coding = workers.patches && state.activeTaskId !== undefined && role !== 'review'
-			? ' For a bounded coding change on a clean checkout, prefer role implement before local edits.' : '';
-		return {
-			block: true,
-			reason: `Ralph skipped this read batch once. Consider ralph_delegate (${role}) for a new, focused question.${coding} If direct reads are needed, request them again.`
-		};
-	});
 	pi.on('message_end', (event) => {
 		const { message } = event;
 		if (message?.role === 'assistant') {
-			readBatch = undefined;
-			if (workers.enabled && state && !state.readBatchNudged && workerMode(state) === 'work' && message.stopReason === 'toolUse') {
-				const ids = message.content.flatMap(c => c.type === 'toolCall' && c.name === 'read' ? [c.id] : []);
-				if (ids.length >= 4) readBatch = new Set(ids);
-			}
 			lastAssistantStopReason = message.stopReason;
 			runSawAssistantMessage = true;
 		} else if (
@@ -4823,9 +4783,9 @@ export default function (pi: ExtensionAPI) {
 		const workerGuidance = workers.enabled && workerMode(state) === 'work'
 			? renderPrompt('worker-guidance', {
 				phase: baselineGoalPhase(state),
-				patches: workers.patches,
+				directEdits: workers.directEdits,
 				parallel: workers.parallel && workers.maxAgents > 1,
-				implementation: workers.patches && state.cycleOn !== 'task' && state.commitPolicy !== 'task'
+				implementation: workers.directEdits && state.cycleOn !== 'task' && state.commitPolicy !== 'task'
 			}) + '\n'
 			: '';
 		const decisionGuidance = dndOverride !== undefined
@@ -5642,8 +5602,8 @@ export default function (pi: ExtensionAPI) {
 		const profiles = profileStack(ctx);
 		config = resolvedLoop(profiles);
 		const nextWorkers = resolvedWorkers(profiles);
-		if ((workers.enabled && !nextWorkers.enabled) || (workers.patches && !nextWorkers.patches) ||
-			(workers.bash && !nextWorkers.bash)) workerTool.cancel();
+		if ((workers.enabled && !nextWorkers.enabled) || (workers.directEdits && !nextWorkers.directEdits) ||
+			JSON.stringify(workers.tools) !== JSON.stringify(nextWorkers.tools)) workerTool.cancel();
 		workers = nextWorkers;
 		syncToolActivation();
 		if (state?.enabled) {
@@ -5681,14 +5641,17 @@ export default function (pi: ExtensionAPI) {
 			if (scope === 'global') profiles.directory = {};
 			return profiles;
 		};
-		const modelRows = () => workerItems(ctx, resolvedWorkers(editProfiles()), numericSettingSubmenu, pi.events);
+		const modelRows = () => workerItems(ctx, resolvedWorkers(editProfiles()), numericSettingSubmenu, pi.events, pi);
 		let effectiveProfiles = profileStack(ctx);
 		const detail = (id: string) => {
 			const profiles = effectiveProfiles;
 			const key = keyFor(id);
 			const effective = resolvedValue(profiles, key);
 			const saved = overrideValue(profiles[scope], key);
-			const display = (value: string) => key === 'worker.maxDelegationsPerTask' && value === '0' ? 'Unlimited' : value;
+			const display = (value: string) => {
+				if (key.endsWith('.tools') && validValue(key, value)) return JSON.parse(value).join(', ') || 'none';
+				return key === 'worker.maxDelegationsPerTask' && value === '0' ? 'Unlimited' : value;
+			};
 			return {
 				saved: display(saved ?? 'Unset'),
 				inUse: effective ? `${display(effective.value)} (${scopeNames[effective.scope]})` : 'None'

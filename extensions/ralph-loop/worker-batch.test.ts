@@ -29,7 +29,7 @@ test('standalone proposals retain conflict checks without pretending to have bac
 
 test('disallow both read/write directions, overlapping paths, aliases and shared resources', () => {
 	for (const changes of [{ files: ['2.ts'] }, { writes: ['2.ts'] }, { writes: ['SHARED.ts'] }, { files: ['2.ts/a'] },
-		{ writes: ['a/../x'] }, { resources: ['DB'] }, { dependsOn: undefined }, { independent: ' ' }, { resources: ['*'] }, { writes: [] }]) {
+		{ writes: ['a/../2.ts'] }, { resources: ['DB'] }, { dependsOn: undefined }, { independent: ' ' }, { resources: ['*'] }, { writes: [] }]) {
 		const prefix = batchPrefix(tasks, 12, [propose('2', { resources: ['db'] }), propose('3', changes)]);
 		expect(prefix.count).toBe(1);
 		expect(prefix.reason.length).toBeGreaterThan(0);

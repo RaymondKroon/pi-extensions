@@ -1,3 +1,4 @@
+import { SessionManager } from '@earendil-works/pi-coding-agent';
 import type { WorkerArchive } from './worker-archive.ts';
 import { WorkerSession } from './worker-session.ts';
 import type { Slot } from './delegation.ts';
@@ -18,16 +19,11 @@ function workerIssue(result: WorkerResult) {
 	if (status === 'reported') return undefined;
 	if (status === 'stale') return 'Assignment changed';
 	if (status === 'cancelled') return report === 'Worker timed out' ? 'Timed out' : 'Cancelled';
-	if (status === 'blocked') {
-		if (report.startsWith('Worker file access denied: path outside')) return 'Unassigned file';
-		if (report.startsWith('Invalid worker read arguments')) return 'Invalid read arguments';
-		return report.startsWith('Worker tool or file access denied') ? 'Access denied' : 'Blocked · check gaps';
-	}
+	if (status === 'blocked') return 'Blocked · check gaps';
 	if (report.startsWith('Worker context budget')) return 'No room for reply';
 	if (report.startsWith('Worker context')) return 'Context limit · narrow scope';
 	if (report.startsWith('Worker payload')) return 'Payload limit · narrow scope';
 	if (report.startsWith('Worker setup')) return 'Setup failed';
-	if (report.startsWith('Candidate unavailable')) return 'Candidate unavailable';
 	if (report.startsWith('Invalid worker')) return 'Invalid response';
 	return 'Request failed';
 }
@@ -109,20 +105,21 @@ export class WorkerMonitor {
 	}
 
 	start(task: string, assignment: Assignment, selection: Selection, slot: Slot, cwd?: string) {
-		const session = new WorkerSession(selection, cwd, this.archive?.parent);
+		const session = new WorkerSession(SessionManager.inMemory(cwd, { parentSession: this.archive?.parent }));
 		const row: WorkerRow = {
 			id: ++this.sequence, sessionId: session.manager.getSessionId(), task, role: assignment.role, question: plain(assignment.question),
 			model: plain(`${selection.name} (${selection.thinking})`), status: 'running',
 			activity: 'Preparing', elapsedMs: 0, usage: 'No requests yet',
-			scope: !assignment.files.length ? plain(assignment.constraints) : plain(`Files: ${assignment.files.join(', ')}` + (assignment.writes ? ` · Writes: ${assignment.writes.join(', ')}` : '')),
+			scope: plain([
+				assignment.files.length && 'Files: ' + assignment.files.join(', '),
+				assignment.writes && 'Writes: ' + assignment.writes.join(', ')
+			].filter(Boolean).join(' · ') || assignment.constraints),
 			history: [], omitted: 0
 		};
 		session.recording = this.archive?.start(session.manager, row);
 		if (session.recording) this.saved.add(row.id);
 		this.sessions.set(row.id, session);
 		this.entries.unshift(row);
-		// Git setup may share the first worker's checkout deadline. Only allow
-		// individual cancellation once this worker has its own execution path.
 		const active: ActiveWorker = {
 			slot, cancellable: false,
 			attach: () => {
@@ -146,7 +143,6 @@ export class WorkerMonitor {
 		const preview = (used: number, activity: string) => `#${row.id} ${used} req · ${activity}`;
 		return {
 			id: row.id, session, note,
-			sharedSetup: () => { active.cancellable = false; },
 			get transcript() { return active.transcript; },
 			streaming: (activity: string) => { row.activity = plain(activity); },
 			preview: () => {
