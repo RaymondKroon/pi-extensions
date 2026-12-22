@@ -429,6 +429,8 @@ Include every pending handle exactly once. If the dashboard cancels a paused wor
 
 Use Pi with model-only tool exposure, nested permission checks (tested with 1.10.0) and its built-in `read` active. Call `ralph_delegate` directly, even in codemode-only sessions. Scripts and other tools cannot call it. Use `additional` for parallel work, not a wrapper. Older Pi versions or replacement readers can run the normal loop but cannot delegate safely. If unavailable, over the limit or unsure of independence, work directly. Never change permissions, stash, reset or commit user work to enable delegation.
 
+**Large read batches:** During active work with a worker available, Ralph blocks the first batch of four or more direct `read` calls in one model response and suggests focused investigation or review. No worker starts automatically. The model can ask for the reads again without delegating. This nudge resets on a fresh Ralph iteration or successful Pi compaction, not on each task or turn. Other tools, nested worker reads, smaller batches and ordinary chat are unaffected.
+
 ### Investigate or review
 
 Worker `read` takes an exact assigned `path`, optional 1-based `offset` and optional positive integer `limit` (maximum 150 lines per page, even when requesting more). Follow the returned continuation rather than guessing offsets. Asking for an unassigned file or supplying invalid arguments stops the worker; report missing evidence as a gap instead.

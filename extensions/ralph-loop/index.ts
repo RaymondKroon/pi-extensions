@@ -402,6 +402,8 @@ interface RalphState {
 	/** Absent for legacy loops that rewrite task bodies. */
 	checkpointHandoff?: boolean;
 	workerLaunches?: LaunchCounts;
+	/** One advisory stop per context, not per task, turn or worker launch. */
+	readBatchNudged?: boolean;
 	activeTaskId?: number;
 	activeTaskTitle?: string;
 	worktreeNote?: string;
@@ -517,6 +519,7 @@ function isRalphState(value: unknown): value is RalphState {
 			isCheckpointCapChars(state.progress.scored) && typeof state.progress.reason === 'string' &&
 			Array.isArray(state.progress.seen) && state.progress.seen.every(key => typeof key === 'string'))) &&
 		(state.pendingFindings === undefined || (Array.isArray(state.pendingFindings) && state.pendingFindings.every(key => typeof key === 'string'))) &&
+		(state.readBatchNudged === undefined || typeof state.readBatchNudged === 'boolean') &&
 		(state.nudgedIds === undefined || (Array.isArray(state.nudgedIds) && state.nudgedIds.every(Number.isInteger))) &&
 		(state.checkpointCapChars === undefined || isCheckpointCapChars(state.checkpointCapChars)) &&
 		typeof state.contextThreshold === 'number' &&
@@ -3713,6 +3716,7 @@ export default function (pi: ExtensionAPI) {
 			iteration: state.iteration + 1,
 			pendingFindings: undefined,
 			nudgedIds: undefined,
+			readBatchNudged: undefined,
 			continuationPending: false,
 			handoffRetried: false,
 			checkpointKey: undefined,
@@ -4404,6 +4408,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on('session_start', async (event, ctx) => {
 		finishUp = undefined;
 		finishUpAbort = false;
+		readBatch = undefined;
 		recordingDeferred = false;
 		workerStatusCtx = ctx;
 		workerPane.close();
@@ -4749,9 +4754,38 @@ export default function (pi: ExtensionAPI) {
 	// covering aborts that land in gaps where no message event fires (e.g.
 	// between a tool result and the next LLM request).
 	let runSignal: AbortSignal | undefined;
+	// Pi finalizes the assistant message before preflighting any sibling calls.
+	// Keep only this response's direct read IDs; nested tools never participate.
+	let readBatch: Set<string> | undefined;
+	pi.on('session_compact', () => {
+		readBatch = undefined;
+		if (state?.enabled && state.readBatchNudged) persistState({ ...state, readBatchNudged: undefined });
+	});
+	pi.on('tool_call', (event, ctx) => {
+		if (event.parentToolCallId !== undefined || event.toolName !== 'read' || !readBatch?.has(event.toolCallId)) return;
+		if (!state || !workers.enabled || workerMode(state) !== 'work') return;
+		const role = baselineGoalPhase(state) === 're-evaluation' ? 'review' : 'investigate';
+		// Decide once for the whole batch. A failed preflight leaves the nudge
+		// available for a later response, and never blocks only the tail.
+		if (state.readBatchNudged) return { block: true, reason: 'Skipped with the same read batch.' };
+		if (!workerTool.canResearch(ctx, role)) {
+			readBatch = undefined;
+			return;
+		}
+		persistState({ ...state, readBatchNudged: true });
+		return {
+			block: true,
+			reason: `Ralph skipped this read batch once. Consider ralph_delegate (${role}) for a new, focused question. If direct reads are needed, request them again.`
+		};
+	});
 	pi.on('message_end', (event) => {
 		const { message } = event;
 		if (message?.role === 'assistant') {
+			readBatch = undefined;
+			if (workers.enabled && state && !state.readBatchNudged && workerMode(state) === 'work' && message.stopReason === 'toolUse') {
+				const ids = message.content.flatMap(c => c.type === 'toolCall' && c.name === 'read' ? [c.id] : []);
+				if (ids.length >= 4) readBatch = new Set(ids);
+			}
 			lastAssistantStopReason = message.stopReason;
 			runSawAssistantMessage = true;
 		} else if (

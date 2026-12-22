@@ -542,6 +542,37 @@ for (const fixture of [
 });
 
 describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
+	test('Ralph stops the entire first nine-read response once, then lets the model read directly', async () => {
+		const files = Array.from({ length: 9 }, (_, i) => `source-${i}.txt`);
+		for (const file of files) await writeFile(join(projectDir, file), 'DIRECT_CONTENT_' + file);
+		const batch = (id: string): ScriptedResponder => () => [
+			...files.map((path, index) => dataLine({
+				id: 'chatcmpl-mock', object: 'chat.completion.chunk',
+				choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [
+					{ index, id: `${id}_${index}`, type: 'function', function: { name: 'read', arguments: JSON.stringify({ path }) } }
+				] } }]
+			})),
+			dataLine({ id: 'chatcmpl-mock', object: 'chat.completion.chunk',
+				choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+				usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } }),
+			'data: [DONE]\n\n'
+		];
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
+			batch('first'), batch('second'), textResponder('Checked.')
+		]);
+		const sess = await workerSession();
+		await sess.prompt('/ralph start');
+		await waitFor(() => endpoint!.requests.length >= 4, 'second read batch', 5000);
+		const first = requestText(endpoint.requests[2]!);
+		expect(first.match(/Ralph skipped this read batch once/g)).toHaveLength(1);
+		expect(first.match(/Skipped with the same read batch/g)).toHaveLength(8);
+		expect(first).not.toContain('DIRECT_CONTENT_');
+		const second = requestText(endpoint.requests[3]!);
+		for (const file of files) expect(second).toContain('DIRECT_CONTENT_' + file);
+		await sess.prompt('/ralph stop');
+	});
+
 	test('Escape during a patch request tears down the worktree without a late restart', async () => {
 		const file = join(projectDir, 'app.ts');
 		await writeFile(file, 'original\n');

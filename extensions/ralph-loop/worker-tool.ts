@@ -126,6 +126,27 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 	type Output = { content: { type: 'text'; text: string }[]; details: { summary?: string; results?: (WorkerResult | undefined)[]; previews?: string[] } };
 	type Resume = (answers: Answer[], id: string, ctx: ExtensionToolContext, signal?: AbortSignal, update?: AgentToolUpdateCallback<unknown>) => Promise<Output>;
 	let pending: { resume: Resume; revalidate: () => void } | undefined;
+	// Advisory only: event hooks lack executeTool. Check host metadata and
+	// current admission rules; a real launch still runs every permission check.
+	function canResearch(ctx: ExtensionContext, role: 'investigate' | 'review') {
+		const state = parent.state();
+		const settings = parent.settings();
+		if (!settings.enabled || pending || workerMode(state) !== 'work') return false;
+		try {
+			const active = pi.getActiveTools();
+			if (!active.includes(DELEGATE) || !active.includes('read')) return false;
+			const tools = pi.getAllTools();
+			if (tools.find(t => t.name === DELEGATE)?.exposure !== 'model-only' ||
+				tools.find(t => t.name === 'read')?.sourceInfo?.source !== 'builtin') return false;
+			const before = snapshot(state, role);
+			pool.checkCapacity(settings, before.key, before.counts ?? {});
+			select(ctx, settings, role);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
 	let registered = false;
 	function register() {
 		if (registered) return;
@@ -515,7 +536,7 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 		return tracking.id;
 	}
 	return {
-		register, monitor, followUp,
+		register, monitor, followUp, canResearch,
 		active: () => pool.active,
 		revalidatePaused: () => pending?.revalidate(),
 		cancel: () => { generation++; pending = undefined; applying?.abort.abort(); pool.cancel(); candidates.clear(); },

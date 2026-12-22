@@ -23,15 +23,21 @@ export class WorkerPool {
 		for (const controller of this.running) controller.abort();
 	}
 
-	/** The check, reservation and durable charge all happen before the first await. */
-	reserve(settings: DelegationSettings, key: string, counts: LaunchCounts, persist: (next: LaunchCounts) => void, parent?: AbortSignal): Slot {
-		parent?.throwIfAborted();
+	/** Check capacity and budget without reserving or charging a launch. */
+	checkCapacity(settings: DelegationSettings, key: string, counts: LaunchCounts) {
 		if (!settings.enabled) throw Error('Delegation disabled');
 		if (this.active >= (settings.parallel ? settings.maxAgents : 1)) throw Error('Worker capacity reached');
 		const used = counts[key] ?? 0;
 		if (!Number.isSafeInteger(used) || used < 0 || used === Number.MAX_SAFE_INTEGER) throw Error('Invalid worker launch count; continue directly');
 		const cap = settings.maxDelegationsPerTask;
 		if (cap !== 0 && used >= cap) throw Error(`Delegation limit reached (${used} starts, Delegations per task: ${cap}); continue directly`);
+		return used;
+	}
+
+	/** The check, reservation and durable charge all happen before the first await. */
+	reserve(settings: DelegationSettings, key: string, counts: LaunchCounts, persist: (next: LaunchCounts) => void, parent?: AbortSignal): Slot {
+		parent?.throwIfAborted();
+		const used = this.checkCapacity(settings, key, counts);
 		const controller = new AbortController();
 		this.running.add(controller);
 		const abort = () => controller.abort();

@@ -615,7 +615,10 @@ describe('delegation lifecycle', () => {
 		const loop = await freshLoop(goal, goal !== undefined);
 		const { fake, ui } = loop;
 		await enable(fake, ui, parallel);
-		Object.assign(fake.pi, { getAllTools: () => [{ name: 'read', sourceInfo: { source: 'builtin' } }] });
+		Object.assign(fake.pi, { getAllTools: () => [
+			{ name: 'read', sourceInfo: { source: 'builtin' } },
+			{ name: 'ralph_delegate', exposure: 'model-only' }
+		] });
 		let resolve!: (value: unknown) => void;
 		const pending = new Promise(done => { resolve = done; });
 		let workerSignal: AbortSignal | undefined;
@@ -972,6 +975,71 @@ describe('delegation lifecycle', () => {
 		} finally { view.dispose(); }
 	});
 
+	async function readResponse({ fake, ui }: Awaited<ReturnType<typeof freshLoop>>, count = 4) {
+		const content = Array.from({ length: count }, (_, i) => ({ type: 'toolCall', id: 'read-' + i, name: 'read' }));
+		await fake.fire('message_end', ui.ctx, { message: { role: 'assistant', stopReason: 'toolUse',
+			content: [...content, { type: 'toolCall', id: 'other', name: 'bash' }] } });
+		const preflight = (toolName: string, toolCallId: string, parentToolCallId?: string) =>
+			fake.fire('tool_call', ui.ctx, { toolName, toolCallId, parentToolCallId });
+		expect(await preflight('read', 'read-0', 'worker')).toBeUndefined();
+		expect(await preflight('bash', 'other')).toBeUndefined();
+		const results = [];
+		for (const { id } of content) results.push(await preflight('read', id));
+		return results.filter(Boolean);
+	}
+
+	test('read nudge resets on successful compaction and fresh iteration, not turns or task selection', async () => {
+		const loop = await workerLoop(true);
+		const { fake, ui, call, settle, state } = loop;
+		expect(await readResponse(loop)).toHaveLength(0); // No selected task yet.
+		await call({ action: 'next' });
+		expect(await readResponse(loop, 3)).toHaveLength(0);
+		const blocked = await readResponse(loop);
+		expect(blocked).toHaveLength(4);
+		for (const result of blocked) expect(result).toMatchObject({ block: true });
+		expect(blocked[0]).toMatchObject({ reason: expect.stringContaining('ralph_delegate (investigate)') });
+		expect(state()).not.toHaveProperty('workerLaunches');
+		await fake.fire('session_compact_failed', ui.ctx);
+		await fake.fire('agent_start', ui.ctx);
+		await call({ action: 'next' });
+		expect(await readResponse(loop)).toHaveLength(0);
+		await fake.fire('session_compact', ui.ctx);
+		expect(await readResponse(loop)).toHaveLength(4);
+		expect(await readResponse(loop)).toHaveLength(0);
+		await call({ note: 'Need a fresh context.' }, 'ralph_cycle');
+		await call({ action: 'checkpoint', task: '1', note: 'Continue on the same task.' });
+		await settle();
+		expect(state()).toMatchObject({ iteration: 2, activeTaskId: 1 });
+		expect(await readResponse(loop)).toHaveLength(4);
+	});
+
+	test('read nudge requires an available worker and never refreshes the launch allowance', async () => {
+		const loop = await workerLoop();
+		const { fake, ui, call, reply, state } = loop;
+		await call({ action: 'next' });
+		Object.assign(ui.ctx.modelRegistry, { hasConfiguredAuth: () => false });
+		expect(await readResponse(loop)).toHaveLength(0);
+		Object.assign(ui.ctx.modelRegistry, { hasConfiguredAuth: () => true });
+		expect(await readResponse(loop)).toHaveLength(4);
+		reply();
+		expect(await call(params, 'ralph_delegate')).toContain('reported');
+		await fake.fire('session_compact', ui.ctx);
+		expect(await readResponse(loop)).toHaveLength(0);
+		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 1 } });
+	});
+
+	test('read nudge leaves paused work, idle chat and disabled workers alone', async () => {
+		const loop = await freshLoop();
+		const { fake, ui, call } = loop;
+		await call({ action: 'next' });
+		expect(await readResponse(loop)).toHaveLength(0);
+		await enable(fake, ui);
+		await fake.commands.get('ralph')!.handler('pause', ui.ctx);
+		expect(await readResponse(loop)).toHaveLength(0);
+		await fake.commands.get('ralph')!.handler('stop', ui.ctx);
+		expect(await readResponse(loop)).toHaveLength(0);
+	});
+
 	async function parentPrompt(fake: ReturnType<typeof createFakePi>, ui: FakeCtx) {
 		const prompt = await fake.fire('before_agent_start', ui.ctx, { systemPrompt: 'BASE' }) as { systemPrompt: string };
 		return prompt.systemPrompt;
@@ -1077,8 +1145,10 @@ describe('delegation lifecycle', () => {
 
 	for (const review of [false, true]) test(`taskless goal work is phase-gated, bounded and cannot claim the goal (review: ${review})`, async () => {
 		const goal = '# ralph v2\n\nG "Build a menu" open\n' + (review ? '\nT 1 - "Render menu"\nD 1\n' : '');
-		const { fake, ui, call, reply, state } = await workerLoop(false, goal);
+		const loop = await workerLoop(false, goal);
+		const { fake, ui, call, reply, state } = loop;
 		const request = { ...params, role: review ? 'review' : 'investigate' };
+		expect((await readResponse(loop))[0]).toMatchObject({ block: true, reason: expect.stringContaining(`ralph_delegate (${request.role})`) });
 		const prompt = await parentPrompt(fake, ui);
 		expect(prompt).toContain(`prefer ralph_delegate (role ${request.role})`);
 		expect(prompt).toContain(review ? 'use review only' : 'use investigate only');
