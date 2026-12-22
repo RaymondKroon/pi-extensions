@@ -47,6 +47,23 @@ test('dashboard bounds history, sanitizes labels, fits narrow widths and keeps p
 	} finally { view.dispose(); }
 });
 
+test('blocked worker previews distinguish read failures without copying private diagnostics', () => {
+	const monitor = new WorkerMonitor();
+	const slot = new WorkerPool().reserve(settings(), 'test', {}, () => {});
+	const tracking = monitor.start('#8', assignment, selection, slot);
+	try {
+		for (const [report, label] of [
+			['Worker file access denied: path outside its assignment.', 'Unassigned file'],
+			['Invalid worker read arguments.', 'Invalid read arguments'],
+			['Worker tool or file access denied', 'Access denied']
+		] as const) {
+			const preview = tracking.outcome({ ...result, status: 'blocked', report: report + ' Last checkpoint: PRIVATE' });
+			expect(preview).toContain(label);
+			expect(preview).not.toContain('PRIVATE');
+		}
+	} finally { slot.release(); }
+});
+
 test('the last read survives rapid requests; the dashboard shows bounded activity and the validated stop reason', () => {
 	const monitor = new WorkerMonitor();
 	const slot = new WorkerPool().reserve(settings(), 'test', {}, () => {});

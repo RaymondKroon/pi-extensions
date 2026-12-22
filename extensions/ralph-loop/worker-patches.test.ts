@@ -50,6 +50,20 @@ test('private reads reauthorize the checkout page and overlay only permitted cha
 	} finally { workspace.close(); }
 });
 
+test('private reads respect requested page sizes for both existing and newly authored files', async () => {
+	const signal = new AbortController().signal;
+	const limits: unknown[] = [];
+	const workspace = await prepareImplementation(await checkout(cwd), { files: ['app.ts', 'new.ts'], writes: ['new.ts'] },
+		async (_, _offset, _signal, limit) => { limits.push(limit); return 'filtered'; }, { signal, elapsedMs: () => 0, check() {} });
+	try {
+		await workspace.read('app.ts', 1, signal, 3);
+		await workspace.read('app.ts', 1, signal, 300);
+		workspace.edit('new.ts', '', 'first\nsecond\nthird\n');
+		expect(await workspace.read('new.ts', 2, signal, 1)).toBe('second');
+		expect(limits).toEqual([3, 150]);
+	} finally { workspace.close(); }
+});
+
 test('private sparse detached worktrees produce reviewable patches for existing and new files, never stage', async () => {
 	const before = git('worktree', 'list');
 	const worker = await open(['app.ts', 'new/module.ts']);

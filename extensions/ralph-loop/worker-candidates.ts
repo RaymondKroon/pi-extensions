@@ -1,7 +1,7 @@
 import { getAgentDir } from '@earendil-works/pi-coding-agent';
 import { checkApplied, checkAtEdit, checkCandidate, createWorkspace, reapWorkers, type Base, type Candidate, type Change, type Scope } from './worker-patches.ts';
 import type { Deadline } from './delegation.ts';
-import type { WorkerRead } from './worker-read.ts';
+import { workerReadLimit, type WorkerRead } from './worker-read.ts';
 import type { WorkerEdit } from './worker-runner.ts';
 
 export async function prepareImplementation(base: Base, scope: Scope, reader: WorkerRead, deadline: Deadline) {
@@ -14,17 +14,18 @@ export async function prepareImplementation(base: Base, scope: Scope, reader: Wo
 	// Reapply only worker-authored replacements to the authorized page. Never
 	// substitute raw workspace bytes for a filtered or redacted host response.
 	const changes = new Map<string, { before: string; after: string }[]>();
-	const read: WorkerRead = async (path, offset, signal) => {
+	const read: WorkerRead = async (path, offset, signal, requested) => {
 		deadline.check();
 		signal.throwIfAborted();
 		if (!Number.isSafeInteger(offset) || offset < 1 || !workspace.inputs.has(path)) throw Error('Not a declared input');
+		const limit = workerReadLimit(requested);
 		const edits = changes.get(path) ?? [];
 		if (workspace.inputs.get(path) === undefined) {
 			// No checkout file: only return text authored by this worker.
 			if (!edits.length) throw Error('Not created yet');
-			return edits.reduce((s, e) => s.replace(e.before, () => e.after), '').split('\n').slice(offset - 1, offset + 149).join('\n').slice(0, 8000);
+			return edits.reduce((s, e) => s.replace(e.before, () => e.after), '').split('\n').slice(offset - 1, offset - 1 + limit).join('\n').slice(0, 8000);
 		}
-		let text = await reader(path, offset, signal);
+		let text = await reader(path, offset, signal, limit);
 		signal.throwIfAborted();
 		deadline.check();
 		for (const { before, after } of edits) {

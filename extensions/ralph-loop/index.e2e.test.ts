@@ -1347,6 +1347,32 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect(screens[6]).not.toMatch(/s steer|c cancel/);
 		expect(endpoint.requests).toHaveLength(count);
 	});
+	test('worker read forwards a short limit and pins oversized pages at 150 lines', async () => {
+		await writeFile(join(projectDir, 'app.ts'), Array.from({ length: 155 }, (_, i) => `row-${i + 1}!`).join('\n'));
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_delegate', { role: 'investigate', files: ['app.ts'], question: 'Read two pages.' }, 'delegate'),
+			toolCallResponder('read', { path: 'app.ts', offset: 2, limit: 1 }, 'short'),
+			toolCallResponder('read', { path: 'app.ts', offset: 3, limit: 300 }, 'long'),
+			textResponder(JSON.stringify({ answer: 'Both pages read', evidence: [], gaps: [], blocked: false })),
+			textResponder('Parent finished.')
+		]);
+		const limits: unknown[] = [];
+		const sess = await workerSession({}, {}, api => {
+			(api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI).on('tool_call', event => {
+				if (event.toolName === 'read' && event.parentToolCallId === 'delegate') limits.push(event.input.limit);
+			});
+		});
+		await sess.prompt('Delegate a read.');
+		expect(limits).toEqual([1, 150]);
+		const requests = endpoint.requests.map(requestText);
+		expect(requests[2]).toContain('row-2!');
+		expect(requests[2]).not.toContain('row-3!');
+		expect(requests[3]).toContain('row-152!');
+		expect(requests[3]).not.toContain('row-153!');
+		expect(requests[4]).toContain('Both pages read');
+		expect(requests[4]).not.toContain('row-2!');
+	});
+
 	test('nested read fence: sequential reads stay pinned after the first read settles', async () => {
 		await writeFile(join(projectDir, 'app.ts'), 'INSIDE_MARKER');
 		await writeFile(join(agentDir, 'extra.txt'), 'OUTSIDE_MARKER');

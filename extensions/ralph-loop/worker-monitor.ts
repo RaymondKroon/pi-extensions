@@ -18,7 +18,11 @@ function workerIssue(result: WorkerResult) {
 	if (status === 'reported') return undefined;
 	if (status === 'stale') return 'Assignment changed';
 	if (status === 'cancelled') return report === 'Worker timed out' ? 'Timed out' : 'Cancelled';
-	if (status === 'blocked') return report === 'Worker tool or file access denied' ? 'Access denied' : 'Blocked · check gaps';
+	if (status === 'blocked') {
+		if (report.startsWith('Worker file access denied: path outside')) return 'Unassigned file';
+		if (report.startsWith('Invalid worker read arguments')) return 'Invalid read arguments';
+		return report.startsWith('Worker tool or file access denied') ? 'Access denied' : 'Blocked · check gaps';
+	}
 	if (report.startsWith('Worker context budget')) return 'No room for reply';
 	if (report.startsWith('Worker context')) return 'Context limit · narrow scope';
 	if (report.startsWith('Worker payload')) return 'Payload limit · narrow scope';

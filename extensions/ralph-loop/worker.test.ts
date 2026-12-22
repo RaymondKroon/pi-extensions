@@ -191,6 +191,32 @@ test('a read-heavy implementation fits a large token budget, preserves evidence 
 	}
 });
 
+test('worker read accepts Pi pagination, caps large limits and distinguishes ranges', async () => {
+	const limits = [140, 160, 300, 220];
+	const calls = limits.map((limit, i) => ({ ...readCall(), id: `read-${i}`, arguments: { path: 'app.ts', offset: 120, limit } }));
+	const seen: Context[] = [];
+	const ranges: unknown[] = [];
+	const result = await runWorker(provider([calls, [report]], seen), selection, assignment,
+		async (_, offset, _signal, limit) => { ranges.push([offset, limit]); return 'same short page'; }, budget(signal), () => {});
+	expect(result).toMatchObject({ status: 'reported', requests: 2, calls: 4 });
+	expect(ranges).toEqual([[120, 140], [120, 150], [120, 150], [120, 150]]);
+	const replies = seen[1]!.messages.filter(m => m.role === 'toolResult');
+	expect(JSON.stringify(replies[1])).toContain('same short page');
+	expect(JSON.stringify(replies[2])).toContain('Identical to earlier read');
+});
+
+test('bad read arguments and unassigned files stop the batch with distinct sanitized explanations', async () => {
+	for (const args of [{ limit: 0 }, { limit: -1 }, { limit: 'PRIVATE' }, { unknown: 'PRIVATE' }, { path: 'PRIVATE' }]) {
+		const call = { ...readCall(), arguments: { path: 'app.ts', ...args } };
+		const result = await runWorker(provider([[call, readCall()]]), selection, assignment,
+			async () => { throw Error('unexpected'); }, budget(signal), () => {});
+		expect(result).toMatchObject({ status: 'blocked', calls: 0, requests: 1 });
+		expect(result.report).toContain('path' in args ? 'outside its assignment' : 'Invalid worker read arguments');
+		expect(result.report).not.toContain('PRIVATE');
+	}
+	expect(() => assignmentText({ ...assignment, files: ['app.ts', 'pkg/.mise.toml'] })).toThrow('files[1]');
+});
+
 test('only exact repeat reads of the same page use a reference; every read is still executed', async () => {
 	const calls = [1, 1, 2, 1].map((offset, i) => ({ ...readCall(), id: `read-${i}`, arguments: { path: 'app.ts', offset } }));
 	const seen: Context[] = [];

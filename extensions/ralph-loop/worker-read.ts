@@ -113,7 +113,13 @@ function localTextFile(root: string, path: string) {
 	return { absolute, stamp: stampOf(absolute) };
 }
 
-export type WorkerRead = (path: string, offset: number, signal: AbortSignal) => Promise<string>;
+export const WORKER_PAGE_LINES = 150;
+export function workerReadLimit(limit = WORKER_PAGE_LINES) {
+	if (!Number.isSafeInteger(limit) || limit < 1) throw Error('Invalid read limit');
+	return Math.min(limit, WORKER_PAGE_LINES);
+}
+
+export type WorkerRead = (path: string, offset: number, signal: AbortSignal, limit?: number) => Promise<string>;
 
 /** The only nested call the host's built-in read can receive. Fail closed if its
  * origin, arguments, or availability changes. Discard errors and nontext results. */
@@ -125,15 +131,14 @@ export function permissionReader(pi: Pick<ExtensionAPI, 'getAllTools' | 'on'>, c
 	// mutation. Only one nested read runs at a time, so the in-flight event
 	// is the only candidate: match its reviewed arguments, pin every input
 	// property, and re-verify on each host access. Abort only that call.
-	const LIMIT = 150;
-	const pending: { absolute: string; offset: number; stamp: string; gate: AbortController }[] = [];
+	const pending: { absolute: string; offset: number; limit: number; stamp: string; gate: AbortController }[] = [];
 	let off: (() => void) | undefined;
 	let closed = false;
 	off = pi.on('tool_call', event => {
 		if (closed || event.parentToolCallId !== id || event.toolName !== 'read') return;
 		const { path, offset, limit } = event.input;
 		const entry = pending.find(e => e.absolute === path && e.offset === offset);
-		if (!entry || limit !== LIMIT) return { block: true, reason: 'Unreviewed read' };
+		if (!entry || limit !== entry.limit) return { block: true, reason: 'Unreviewed read' };
 		try {
 			const guard = () => {
 				try {
@@ -141,15 +146,16 @@ export function permissionReader(pi: Pick<ExtensionAPI, 'getAllTools' | 'on'>, c
 					if (stampOf(entry.absolute) !== entry.stamp) throw Error('Denied');
 				} catch { entry.gate.abort(); }
 			};
-			for (const [prop, value] of [['path', entry.absolute], ['offset', entry.offset], ['limit', LIMIT]] as const) {
+			for (const [prop, value] of [['path', entry.absolute], ['offset', entry.offset], ['limit', entry.limit]] as const) {
 				Object.defineProperty(event.input, prop, { enumerable: true, get: () => { guard(); return value; } });
 			}
 			Object.freeze(event.input);
 		} catch { return { block: true, reason: 'Unreviewed read' }; }
 	});
 	let queue: Promise<unknown> = Promise.resolve();
-	const read = async (path: string, offset: number, signal: AbortSignal): Promise<string> => {
+	const read: WorkerRead = async (path, offset, signal, requested) => {
 		signal.throwIfAborted();
+		const limit = workerReadLimit(requested);
 		const nested = builtin(pi, ctx, 'read');
 		const file = localTextFile(root, workspacePath(path));
 		if (!Number.isSafeInteger(offset) || offset < 1) throw Error('Invalid read offset');
@@ -159,9 +165,9 @@ export function permissionReader(pi: Pick<ExtensionAPI, 'getAllTools' | 'on'>, c
 			// Serialize nested reads: while one is in flight its event is the
 			// only candidate, so the fence never matches a foreign call.
 			await before;
-			pending.push({ absolute: file.absolute, offset, stamp: file.stamp, gate });
+			pending.push({ absolute: file.absolute, offset, limit, stamp: file.stamp, gate });
 			try {
-				const reply = await nested.executeTool('read', { path: file.absolute, offset, limit: LIMIT }, { signal: AbortSignal.any([signal, gate.signal]) });
+				const reply = await nested.executeTool('read', { path: file.absolute, offset, limit }, { signal: AbortSignal.any([signal, gate.signal]) });
 				signal.throwIfAborted();
 				if (reply.isError || gate.signal.aborted || stampOf(file.absolute) !== file.stamp || reply.result.content.some(c => c.type !== 'text')) {
 					throw Error('Worker read denied or file changed');
