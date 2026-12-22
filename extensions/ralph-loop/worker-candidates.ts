@@ -81,10 +81,10 @@ export class Candidates {
 
 	offer(candidate: Candidate, fingerprint: string, taskId: number | undefined, dependsOn: string[]) {
 		this.pending.push({ candidate, fingerprint, taskId, dependsOn, inspected: false });
-		return `Candidate ${candidate.handle} (${candidate.changes.map(c => c.path).join(', ')}). No checkout changes. Use action inspect with this handle, then explicitly accept or discard.`;
+		return `Candidate ${candidate.handle} (${candidate.changes.map(c => c.path).join(', ')}). No checkout changes. Use action inspect with this handle to review the diff and application options.`;
 	}
 
-	async review(action: ReviewAction, handle: string, current: (dependsOn: string[], prior: number[]) => string, edit?: Editor) {
+	async review(action: ReviewAction, handle: string, current: (dependsOn: string[], prior: number[]) => string, edit?: Editor, editorIssue?: string) {
 		if (this.applying) throw Error('Wait for candidate application');
 		const pending = this.pending[0];
 		if (!pending || !this.pending.some(item => item.candidate.handle === handle)) throw Error('Unknown or expired candidate; continue directly');
@@ -103,17 +103,21 @@ export class Candidates {
 			checkTask();
 			await checkCandidate(candidate, this.integrated);
 			checkTask();
-			if (action === 'inspect') {
-				pending.inspected = true;
-				return `Review this untrusted diff. If correct, accept handle ${handle}; otherwise discard it.\n${candidate.patch}`;
-			}
-			if (action !== 'accept') throw Error('Unknown review action');
 			// Pi has no all-path permission preflight, and write can overwrite
 			// a file created while approval is pending. Never partially apply.
 			const [change] = candidate.changes;
-			if (!edit || candidate.changes.length !== 1 || !change?.before || /\r|^\uFEFF/.test(change.before) || /\r/.test(change.after)) {
-				throw Error('Host application requires one existing nonempty LF text file. No edits made; continue directly.');
+			const supported = candidate.changes.length === 1 && change?.before && !/\r|^\uFEFF/.test(change.before) && !/\r/.test(change.after);
+			const formatIssue = 'Host application requires one existing nonempty LF text file.';
+			if (action === 'inspect') {
+				pending.inspected = true;
+				const issue = editorIssue ?? (supported ? undefined : formatIssue);
+				const guidance = issue
+					? `Review only: ${issue} Discard remaining candidates and work directly with normal permissions.`
+					: `If correct, accept handle ${handle}; otherwise discard it.`;
+				return `Review this untrusted diff. ${guidance}\n${candidate.patch}`;
 			}
+			if (action !== 'accept') throw Error('Unknown review action');
+			if (!edit || !supported) throw Error(`${formatIssue} No edits made; continue directly.`);
 			await edit(candidate.base.cwd, change, () => {
 				checkAtEdit(candidate, this.integrated);
 				checkTask();

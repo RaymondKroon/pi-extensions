@@ -594,7 +594,7 @@ async function openLoopSettings(fake: ReturnType<typeof createFakePi>, ui: FakeC
 
 describe('delegation lifecycle', () => {
 	const params = { role: 'investigate', files: ['app.ts'], question: 'Find main' };
-	async function enable(fake: ReturnType<typeof createFakePi>, ui: FakeCtx, parallel = false) {
+	async function enable(fake: ReturnType<typeof createFakePi>, ui: FakeCtx, parallel = false, patches = false) {
 		const view = await openLoopSettings(fake, ui);
 		const down = () => view.handleInput('\x1b[B');
 		for (let i = 0; i < 3; i++) view.handleInput('\t');
@@ -603,7 +603,9 @@ describe('delegation lifecycle', () => {
 		view.handleInput('\r');
 		down();
 		if (parallel) view.handleInput('\r');
-		down(); down(); down();
+		down();
+		if (patches) view.handleInput('\r');
+		down(); down();
 		view.handleInput('\r');
 		view.handleInput('\x7f');
 		view.handleInput(parallel ? '2' : '1');
@@ -611,10 +613,10 @@ describe('delegation lifecycle', () => {
 		view.handleInput('\x1b');
 	}
 
-	async function workerLoop(parallel = false, goal?: string) {
+	async function workerLoop(parallel = false, goal?: string, patches = false) {
 		const loop = await freshLoop(goal, goal !== undefined);
 		const { fake, ui } = loop;
-		await enable(fake, ui, parallel);
+		await enable(fake, ui, parallel, patches);
 		Object.assign(fake.pi, { getAllTools: () => [
 			{ name: 'read', sourceInfo: { source: 'builtin' } },
 			{ name: 'ralph_delegate', exposure: 'model-only' }
@@ -1058,9 +1060,20 @@ describe('delegation lifecycle', () => {
 		expect(prompt.includes('one worker at a time; omit additional')).toBe(!parallel);
 		expect(prompt.includes('Before editing each nontrivial task')).toBe(parallel);
 		expect(prompt).not.toContain('Prefer eligible parallel implementation');
+		expect(prompt).not.toContain('role implement');
 		expect(state()).not.toHaveProperty('workerLaunches');
 		await fake.commands.get('ralph')!.handler('pause', ui.ctx);
 		expect(await parentPrompt(fake, ui)).not.toContain('ralph_delegate');
+	});
+
+	for (const parallel of [false, true]) test('patch permission promotes one implementation before edits: ' + parallel, async () => {
+		const loop = await workerLoop(parallel, undefined, true);
+		await loop.call({ action: 'next' });
+		const prompt = await parentPrompt(loop.fake, loop.ui);
+		expect(prompt).toContain('prefer ralph_delegate (role implement)');
+		expect(prompt).toContain('before making local edits');
+		expect((await readResponse(loop))[0]).toMatchObject({ reason: expect.stringContaining('prefer role implement') });
+		expect(loop.state()).not.toHaveProperty('workerLaunches');
 	});
 
 	test('disabled sessions do not register or prompt for workers', async () => {

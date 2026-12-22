@@ -727,6 +727,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 				await waitFor(() => endpoint!.requests.length >= script.length, 'accept result', 3500);
 				const parent = requestText(endpoint.requests[script.length - 1]!);
 				expect(parent).toContain('Review this untrusted diff');
+				expect(parent.includes('Review only:')).toBe(['read only', 'new file', 'multiple files'].includes(scenario));
 				expect(parent).toMatch(/Host edit denied|requires Pi nested|Host application requires/);
 				expect(parent).not.toContain('PRIVATE_DENIAL');
 				if (scenario === 'failure after write') {

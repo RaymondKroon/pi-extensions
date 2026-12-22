@@ -4773,9 +4773,11 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		persistState({ ...state, readBatchNudged: true });
+		const coding = workers.patches && state.activeTaskId !== undefined && role !== 'review'
+			? ' For a bounded coding change on a clean checkout, prefer role implement before local edits.' : '';
 		return {
 			block: true,
-			reason: `Ralph skipped this read batch once. Consider ralph_delegate (${role}) for a new, focused question. If direct reads are needed, request them again.`
+			reason: `Ralph skipped this read batch once. Consider ralph_delegate (${role}) for a new, focused question.${coding} If direct reads are needed, request them again.`
 		};
 	});
 	pi.on('message_end', (event) => {
@@ -4816,6 +4818,7 @@ export default function (pi: ExtensionAPI) {
 		const workerGuidance = workers.enabled && workerMode(state) === 'work'
 			? renderPrompt('worker-guidance', {
 				phase: baselineGoalPhase(state),
+				patches: workers.patches,
 				parallel: workers.parallel && workers.maxAgents > 1,
 				implementation: workers.patches && state.cycleOn !== 'task' && state.commitPolicy !== 'task'
 			}) + '\n'

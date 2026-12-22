@@ -12,13 +12,21 @@ type NestedContext = {
 	}>;
 };
 
-function builtin(pi: Pick<ExtensionAPI, 'getAllTools'>, ctx: ExtensionContext, name: 'read' | 'edit') {
+export function builtinIssue(pi: Pick<ExtensionAPI, 'getAllTools'>, ctx: ExtensionContext, name: 'read' | 'edit') {
 	const nested = ctx as unknown as Partial<NestedContext>;
 	const tool = pi.getAllTools().find(t => t.name === name);
-	if (tool?.sourceInfo?.source !== 'builtin' || !nested.executeTool || !nested.tools?.some(t => t.name === name)) {
-		throw Error(`Delegation requires Pi nested tool permissions and the built-in ${name} tool. Continue directly.`);
+	if (tool?.sourceInfo?.source !== 'builtin') {
+		return tool ? `A replacement ${name} tool is registered; Ralph requires Pi's built-in ${name}.` : `Pi's built-in ${name} is missing.`;
 	}
-	return nested as NestedContext;
+	if (!nested.executeTool || !nested.tools?.some(t => t.name === name)) {
+		return `Delegation requires Pi nested tool permissions and the built-in ${name} tool.`;
+	}
+}
+
+function builtin(pi: Pick<ExtensionAPI, 'getAllTools'>, ctx: ExtensionContext, name: 'read' | 'edit') {
+	const issue = builtinIssue(pi, ctx, name);
+	if (issue) throw Error(`${issue} Continue directly.`);
+	return ctx as unknown as NestedContext;
 }
 
 /** Execute the real edit, not a permission probe followed by a Git write. */

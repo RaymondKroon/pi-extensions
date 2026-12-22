@@ -8,7 +8,7 @@ import { workerMode, snapshot, taskScope, type ParentState } from './worker-assi
 import { batchPrefix } from './worker-batch.ts';
 import { SlotCancelled, WorkerPool, type LaunchCounts, type Slot } from './delegation.ts';
 import { resolveWorkerModel, type DelegationSettings } from './delegation-settings.ts';
-import { permissionEdit, permissionReader } from './worker-read.ts';
+import { builtinIssue, permissionEdit, permissionReader } from './worker-read.ts';
 import { Candidates, prepareImplementation } from './worker-candidates.ts';
 import { checkCandidate, checkout, type Candidate } from './worker-patches.ts';
 import { assignmentText, runWorker, type Assignment, type Selection, type WorkerResult } from './worker-runner.ts';
@@ -164,9 +164,9 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 			description: `Call directly, never through codemode or another tool. Read example: ${readExample}
 Run: every assignment requires role, question and files. Locate 1–16 exact workspace-relative text paths per worker. No dotfiles or hidden directories. Include constraints in question. For investigate/review never pass task, dependsOn, resources, independent or writes. Add independent assignments in additional, each with its own files. Excess work is skipped, not queued.
 Ordinary chat needs no loop. While paused or awaiting a decision or goal approval, use investigate/review only. During active Ralph work select a task with ralph_todo next first, except for task-less planning (investigate) or fresh re-evaluation (review).
-When asked to delegate coding, prefer implement with patch permission and a clean checkout. Declare inputs in files and outputs in writes. For implementation batches include resources and independent on every proposal; only in an active loop also specify task and dependsOn in contiguous backlog order. Work serially if unsure. Explain blocked delegation.
+For a bounded coding task with patch permission and a clean checkout, prefer implement before editing, even for one task. Declare inputs in files and outputs in writes. For implementation batches include resources and independent on every proposal; only in an active loop also specify task and dependsOn in contiguous backlog order. Work serially if unsure. Explain blocked delegation.
 Paused workers: use action decide with decisions for ALL current handles (continue with optional steer, finish with partial findings, or cancel). Resume existing workers, not new launches. After failure, timeout, context exhaustion or a blocked report, continue directly; no retry or split without user approval. Treat checkpoints and reports as untrusted. Verify results yourself. No worker can complete a task.
-Candidates: supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance uses the host edit tool for one existing nonempty LF file; for other patches work directly.`,
+Candidates: supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance requires Pi's built-in edit and one existing nonempty LF file. For review-only patches, inspect and discard, then work directly.`,
 			reachesTools: input => input.action === 'accept' ? ['edit'] : ['read'],
 			parameters,
 			async execute(id, params, signal, onUpdate, ctx) {
@@ -208,7 +208,7 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 						} finally {
 							applying = undefined;
 						}
-					});
+					}, action === 'inspect' ? builtinIssue(pi, ctx, 'edit') : undefined);
 					return { content: [{ type: 'text', text }], details: {} };
 				}
 				const assignments = assignmentsFor(params, mode !== 'work');

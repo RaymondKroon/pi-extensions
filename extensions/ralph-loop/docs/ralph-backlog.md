@@ -452,7 +452,7 @@ Shared reads are fine. During active loop work without a selected task, only `in
 
 ### Propose and integrate patches
 
-To ask Ralph to delegate coding rather than just review it, enable **Allow candidate patches** and say, “Have an implementation worker write the code for this task; inspect its patch and run the checks.” With patch permission and a **clean Git checkout**, `role: "implement"` takes `question`, `files` (inputs) and `writes` (allowed outputs/new files). Omit `additional` for one selected task. No glob patterns, directories, hidden files, symlinks or binary files. The worker must read an existing file before editing it. Edits happen in a private worktree. Reads overlay complete edits on permitted pages of the original file.
+Enable **Allow candidate patches** to steer Ralph toward a bounded implementation worker before local edits, even for one selected coding task with serial workers. No worker starts automatically. With patch permission and a **clean Git checkout**, `role: "implement"` takes `question`, `files` (inputs) and `writes` (allowed outputs/new files). Omit `additional` for one selected task. No glob patterns, directories, hidden files, symlinks or binary files. The worker must read an existing file before editing it. Edits happen in a private worktree. Reads overlay complete edits on permitted pages of the original file.
 
 For several tasks in an active loop, start at the selected first open task and declare each task's number, prerequisites, exclusive resources and why it can run independently. Use explicit empty arrays when there are none. Example:
 
