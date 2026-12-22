@@ -13,7 +13,7 @@ test('workers default to disabled, serial and uncapped per task; invalid values 
 
 test('role tool overrides round trip independently, including an empty loadout', () => {
 	const base = workerSettings();
-	expect(base.tools).toEqual({ investigate: ['read'], review: ['read'], implement: ['read', 'edit', 'write', 'codemode'] });
+	expect(base.tools).toEqual({ investigate: ['read', 'codemode'], review: ['read', 'codemode'], implement: ['read', 'edit', 'write', 'codemode'] });
 	const custom = applyWorkerValue(base, 'worker.review.tools', '["bash","mcp__demo","bash"]');
 	expect(workerValues(custom)['worker.review.tools']).toBe('["bash","mcp__demo"]');
 	expect(applyWorkerValue(custom, 'worker.investigate.tools', '[]').tools).toEqual({ ...custom.tools, investigate: [] });

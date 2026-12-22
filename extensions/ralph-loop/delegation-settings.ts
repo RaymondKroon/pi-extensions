@@ -7,7 +7,7 @@ import { isRalphTool } from './ralph-tools.ts';
 export const roles = ['investigate', 'review', 'implement'] as const;
 export type Role = typeof roles[number];
 const flags = { enabled: 'Delegate work', parallel: 'Parallel workers', directEdits: 'Enable implementation' };
-const defaultTools = { investigate: ['read'], review: ['read'], implement: ['read', 'edit', 'write', 'codemode'] };
+const defaultTools = { investigate: ['read', 'codemode'], review: ['read', 'codemode'], implement: ['read', 'edit', 'write', 'codemode'] };
 const policies = ['Every iteration', 'On concern', 'Automatic'] as const;
 const limits = {
 	maxAgents: ['Maximum workers', 3, 32],

@@ -1035,6 +1035,22 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		});
 	}
 
+	for (const role of ['investigate', 'review']) test(role + ' defaults to worker-local codemode with read only', async () => {
+		await writeFile(join(projectDir, 'form.ts'), 'const width = 320;');
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_delegate', { role, question: 'Find width', files: ['form.ts'] }, 'worker'),
+			toolCallResponder('codemode', { code: 'return await tools.read({path: "form.ts"})' }, 'script_read'),
+			textResponder(JSON.stringify({ answer: '320', evidence: ['form.ts'], gaps: [], blocked: false })),
+			textResponder('Parent finished.')
+		]);
+		const sess = await workerSession({ codemode: 'on' });
+		sess.setActiveToolsByName([...sess.getActiveToolNames(), 'codemode']);
+		await sess.prompt('Check the form.');
+		expect(endpoint.requests[1]!.body.tools?.map(t => (t.function as { name: string }).name).sort()).toEqual(['codemode', 'read']);
+		expect(requestText(endpoint.requests[2]!)).toContain('const width = 320;');
+		expect(requestText(endpoint.requests[3]!)).toContain('reported');
+	});
+
 	for (const kind of ['blocked', 'control only', 'mixed', 'computation', 'script error', 'direct', 'disabled']) {
 		test(`Pi codemode cannot orchestrate workers or earn a worker-only continuation: ${kind}`, async () => {
 			await writeFile(join(agentDir, 'ralph', 'e2e-session.ralph'), RALPH_GOAL_ONLY + '\nT 1 - "Check the form"\n');

@@ -146,7 +146,8 @@ and wakes the same parent once per report or checkpoint. Keep decisions per
 batch. Cancellation invalidates pending wakes; a clean wait is not a stall.
 
 Each worker has its own Pi session and role-specific tools, never Ralph controls.
-Investigation and review default to read only. Preserve local history only for
+All roles default to worker-local codemode when active in Pi. Investigation
+and review otherwise get only `read` by default. Preserve local history only for
 persistent sessions. Restoring it runs nothing and grants nothing. Steering is
 worker-specific and cannot extend permissions or deadlines. Follow-ups are new,
 charged, tool-free calls. Return bounded reports, not transcripts or reasoning.
