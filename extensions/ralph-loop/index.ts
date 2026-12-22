@@ -49,7 +49,7 @@ import { WorkerArchive } from './worker-archive.ts';
 import { workerView } from './worker-view.ts';
 import { WorkerPane } from './worker-zellij.ts';
 import { WorkerTranscriptPanes } from './worker-transcripts.ts';
-import { createWorkerTool } from './worker-tool.ts';
+import { createWorkerTool, WORKER_WAKE } from './worker-tool.ts';
 import { CYCLE_TOOL_NAME, DELEGATE, RALPH_TOOL_NAMES } from './ralph-tools.ts';
 import { workerMode } from './worker-assignment.ts';
 import type { LaunchCounts } from './delegation.ts';
@@ -2523,6 +2523,10 @@ export default function (pi: ExtensionAPI) {
 		}
 	});
 
+	const requireWorkersSettled = () => {
+		if (workerTool.busy()) throw Error('Review outstanding worker results and decide paused workers before completing or cycling.');
+	};
+
 	const persistState = (next: RalphState) => {
 		if (workerMode(next) !== workerMode(state) || next.iteration !== state?.iteration || next.todoPath !== state?.todoPath ||
 			next.blockedItem !== state?.blockedItem || next.paused !== state?.paused) workerTool.cancel();
@@ -2863,6 +2867,7 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const note = params.note.trim();
 			if (!note) throw new Error('A cycle note is required: why the fresh iteration is requested.');
+			if (workerTool.awaitingWake()) requireWorkersSettled();
 			const reload = params.reload === true;
 			if (!state?.enabled && goalDraft) throw new Error('Review or discard the goal draft before starting an auto cycle.');
 			if (!state?.enabled) {
@@ -3045,6 +3050,7 @@ export default function (pi: ExtensionAPI) {
 			const armingAction =
 				params.action === 'add' || params.action === 'add-many' || params.action === 'update' || params.action === 'complete';
 			if (armingAction && !state?.enabled && todoPath === sessionPath && autoModeEnabled()) {
+				requireWorkersSettled();
 				const armed = await armAutoLoop(ctx);
 				armedNow = armed !== undefined;
 			}
@@ -3169,6 +3175,7 @@ export default function (pi: ExtensionAPI) {
 						if (state?.enabled && state.todoPath === todoPath && state.checkpointHandoff && !params.note?.trim()) {
 							throw new Error('Provide a completion note with outcome and verification, or explain why verification is not applicable.');
 						}
+						requireWorkersSettled();
 						const task = backlog.complete(params.task, scope);
 						mutated = true;
 						const number = backlog.taskNumbers(scope).get(task.id) ?? task.id;
@@ -3613,6 +3620,7 @@ export default function (pi: ExtensionAPI) {
 							throw new Error('Goal completion requires an iteration that started in re-evaluation. Plan and complete the tasks first, then finish recording and stop. Ralph starts a fresh review automatically.');
 						}
 						const iteration = state.iteration;
+						requireWorkersSettled();
 						const receipt = await verifyGoal(ctx.cwd, getAgentDir(), goal.body, params.observations, signal);
 						// Commands can run for minutes; never overwrite intervening user edits.
 						backlog = Backlog.open(todoPath);
@@ -3621,6 +3629,7 @@ export default function (pi: ExtensionAPI) {
 							state.stopRequested || state.paused || state.blocked || backlog.goal()?.body !== goal.body || backlog.counts().open) {
 							throw new Error('Goal, backlog or loop changed during verification; re-evaluate before claiming.');
 						}
+						requireWorkersSettled();
 						backlog.claimGoal(params.note, receipt);
 						mutated = true;
 						output = `The goal is claimed and Ralph is paused. Verification evidence:\n${reviewSummary(receipt)}\n${params.note.trim()}\n\nOnly the user can accept the goal, with /ralph approve. If the user replies with changes needed, call ralph_goal with action "withdraw" and a note describing what is missing.`;
@@ -4711,6 +4720,8 @@ export default function (pi: ExtensionAPI) {
 	pi.on('message_update', (_event, ctx) => {
 		freshIterationPending = false;
 		updateStatus(ctx);
+		// Defer the automatic budget cut until the parent's worker reports arrive.
+		if (workerTool.awaitingWake()) return;
 		if (
 			state?.enabled &&
 			!state.blocked &&
@@ -4751,6 +4762,7 @@ export default function (pi: ExtensionAPI) {
 	let runSignal: AbortSignal | undefined;
 	pi.on('message_end', (event) => {
 		const { message } = event;
+		if (message?.role === 'custom' && message.customType === WORKER_WAKE) workerTool.delivered(message.details);
 		if (message?.role === 'assistant') {
 			lastAssistantStopReason = message.stopReason;
 			runSawAssistantMessage = true;
@@ -5141,7 +5153,8 @@ export default function (pi: ExtensionAPI) {
 			return;
 		}
 		if (!state?.enabled) {
-			if (proposal) return;
+			if (userAborted || lastAssistantStopReason === 'error' || lastAssistantStopReason === 'length') workerTool.cancel();
+			if (proposal || workerTool.awaitingWake()) return;
 			// Auto mode intercepts a plain session at its context budget: arm
 			// the auto loop and run the finish-up (todo recording) cycle.
 			// An aborted run never arms — the user just tried to end the turn.
@@ -5260,6 +5273,10 @@ export default function (pi: ExtensionAPI) {
 			}
 			return;
 		}
+		// A clean stop can mean the parent has no more independent work.
+		// The one-shot result message starts the next turn, not a new iteration.
+		if (lastAssistantStopReason === 'length') workerTool.cancel();
+		if (!state.stopRequested && workerTool.awaitingWake()) return;
 		// Loop-escape fallback: the intercept instructed the model to call
 		// ralph_cycle, but a looping model sometimes ignores it — if the turn
 		// settles without a queued cycle, queue the escape cycle ourselves.
@@ -6391,6 +6408,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (command === 'stop') {
 				if (!state?.enabled) {
+					workerTool.cancel();
 					ctx.ui.notify('Ralph loop is already stopped', 'info');
 					return;
 				}

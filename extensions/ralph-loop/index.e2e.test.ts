@@ -209,7 +209,8 @@ function toolCallResponder(toolName: string, args: Record<string, unknown>, call
 	];
 }
 
-function startMockEndpoint(script: ScriptedResponder[], fallback?: ScriptedResponder, fallbackDelayMs = 0) {
+function startMockEndpoint(script: ScriptedResponder[], fallback?: ScriptedResponder, fallbackDelayMs = 0,
+	beforeResponse?: (body: RecordedRequest['body']) => Promise<void>) {
 	const requests: RecordedRequest[] = [];
 	let nextResponder = 0;
 	const server = Bun.serve({
@@ -220,6 +221,7 @@ function startMockEndpoint(script: ScriptedResponder[], fallback?: ScriptedRespo
 			const usesFallback = nextResponder >= script.length;
 			const responder = script[nextResponder++] ?? fallback ?? textResponder('Done.');
 			const lines = responder(body);
+			await beforeResponse?.(body);
 			return new Response(
 				(async function* () {
 					// Slow fallback responses down so tests can abort mid-stream.
@@ -586,6 +588,82 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		for (const file of files) expect(first).toContain('DIRECT_CONTENT_' + file);
 		await sess.prompt('/ralph stop');
 	});
+
+	for (const mixed of [false, true]) test('Pi overlaps sibling delegate calls: ' + (mixed ? 'foreground + background' : 'both foreground'), async () => {
+		const workers = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		const parent = Promise.withResolvers<void>();
+		const isWorker = (body: RecordedRequest['body']) => JSON.stringify(body.messages).includes('disposable Ralph worker');
+		const part = (body: RecordedRequest['body']) => JSON.stringify(body.messages).includes('Check part 0') ? 0 : 1;
+		const calls: ScriptedResponder = () => [
+			...[0, 1].map(index => dataLine({
+				id: 'chatcmpl-mock', object: 'chat.completion.chunk',
+				choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [
+					{ index, id: 'fg_' + index, type: 'function', function: { name: 'ralph_delegate', arguments: JSON.stringify({
+						role: 'review', question: 'Check part ' + index, files: [], background: mixed && index === 1
+					}) } }
+				] } }]
+			})),
+			dataLine({ id: 'chatcmpl-mock', object: 'chat.completion.chunk',
+				choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+				usage: { prompt_tokens: 100, completion_tokens: 10, total_tokens: 110 } }),
+			'data: [DONE]\n\n'
+		];
+		endpoint = startMockEndpoint([calls], body => isWorker(body)
+			? textResponder(JSON.stringify({ answer: 'finding-' + part(body), evidence: [], gaps: [], blocked: false }))(body)
+			: textResponder('Reviewed.')(body), 0, async body => {
+			if (isWorker(body)) await workers[part(body)]!.promise;
+			else if (JSON.stringify(body.messages).includes('finding-0')) await parent.promise;
+		});
+		const sess = await workerSession({ parallel: true });
+		const run = sess.prompt('Run both reviews.');
+		try {
+			await waitFor(() => endpoint!.requests.length >= 3, 'two concurrent workers', 3000);
+			for (const req of endpoint.requests.slice(1)) expect(isWorker(req.body)).toBe(true);
+			workers[0]!.resolve();
+			if (mixed) {
+				await waitFor(() => endpoint!.requests.length >= 4, 'parent continuing with foreground result', 2000);
+				const progress = requestText(endpoint.requests[3]!);
+				expect(progress).toContain('finding-0');
+				expect(progress).toContain('Background job #2 started');
+				expect(progress).not.toContain('finding-1');
+				workers[1]!.resolve();
+				await waitFor(() => sess.agent.hasQueuedMessages(), 'background report steered into busy parent', 2000);
+			}
+		} finally {
+			for (const gate of workers) gate.resolve();
+			parent.resolve();
+			await run;
+		}
+		const final = requestText(endpoint.requests.at(-1)!);
+		expect(final).toContain('finding-0');
+		expect(final.match(/finding-1/g)).toHaveLength(1);
+	}, 8000);
+
+	test('background worker reads after parent returns, then wakes idle Pi once with its report', async () => {
+		await writeFile(join(projectDir, 'late.txt'), 'AFTER_PARENT_RETURN');
+		let release!: () => void;
+		const gate = new Promise<void>(resolve => { release = resolve; });
+		const isWorker = (body: RecordedRequest['body']) => JSON.stringify(body.messages).includes('disposable Ralph worker');
+		const respond: ScriptedResponder = body => {
+			const text = JSON.stringify(body.messages);
+			if (!isWorker(body)) return textResponder(text.includes('late finding') ? 'Acknowledged.' : 'Parent continued.')(body);
+			if (!text.includes('AFTER_PARENT_RETURN')) return toolCallResponder('read', { path: 'late.txt' }, 'late_read')(body);
+			return textResponder(JSON.stringify({ answer: 'late finding', evidence: [], gaps: [], blocked: false }))(body);
+		};
+		endpoint = startMockEndpoint([toolCallResponder('ralph_delegate', {
+			role: 'review', question: 'Read late.txt', files: ['late.txt'], background: true
+		})], respond, 0, async body => { if (isWorker(body)) await gate; });
+		const sess = await workerSession();
+		try {
+			await sess.prompt('Delegate in the background.');
+			expect(endpoint.requests.some(req => requestText(req).includes('Background job #1 started'))).toBe(true);
+			expect(endpoint.requests.some(req => requestText(req).includes('late finding'))).toBe(false);
+		} finally { release(); }
+		await waitFor(() => endpoint!.requests.some(req => requestText(req).includes('late finding')), 'idle parent wake', 3000);
+		await sess.waitForIdle();
+		expect(endpoint.requests.filter(req => requestText(req).includes('late finding'))).toHaveLength(1);
+		expect(endpoint.requests.filter(req => requestText(req).includes('AFTER_PARENT_RETURN'))).toHaveLength(1);
+	}, 8000);
 
 	test('Escape during an implementation request cancels the worker without a late restart', async () => {
 		const file = join(projectDir, 'app.ts');

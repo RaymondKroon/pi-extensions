@@ -16,8 +16,9 @@ When planning, group genuinely independent tasks contiguously. Before editing ea
 {{/if}}
 {{/if}}
 {{#if parallel}}
-Batch independent assignments in one ralph_delegate call using additional, not separate calls. Avoid overlapping research. Briefly explain any constraint preventing expected parallel work.
+Run independent assignments as separate calls in the same response or in one ralph_delegate call using additional. Avoid overlapping research. Briefly explain any constraint preventing expected parallel work.
 {{else}}
 Use one worker at a time; omit additional.
 {{/if}}
+Use background:true when you have independent work across turns. Wait for the automatic result or checkpoint before completing or cycling; do not poll. Otherwise omit background.
 Respect permissions, dependencies and budgets. If an assignment fails or is blocked, continue directly; do not retry or split it without user approval.

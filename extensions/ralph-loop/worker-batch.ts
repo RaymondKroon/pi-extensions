@@ -19,6 +19,19 @@ function overlaps(a: string, b: string) {
 	return a === b || a.startsWith(b + '/') || b.startsWith(a + '/');
 }
 
+/** Read roles have no write declarations. Unknown paths cannot establish
+ * independence from a live writer. Same normalization as implementation batches. */
+export function readConflict(readers: Proposal[], writers: Proposal[], cwd: string) {
+	for (const reader of readers) {
+		if (!reader.files.length) return 'Declare read paths or wait for the other workers before mixing reads and writes';
+		for (const file of reader.files) for (const writer of writers) {
+			if (writer.writes?.some(path => overlaps(resolve(cwd, path).toLowerCase(), resolve(cwd, file).toLowerCase()))) {
+				return 'File conflict with a concurrent worker: ' + file;
+			}
+		}
+	}
+}
+
 export function prerequisiteIds(tasks: Task[], numbers: string[]) {
 	return numbers.map(number => {
 		const task = tasks[Number(number) - 1];

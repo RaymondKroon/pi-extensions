@@ -140,6 +140,11 @@ Implementation and parallelism need separate grants. Respect phase, scope,
 launch limits, concurrency and deadlines. Pauses and pending decisions or
 approval forbid implementation. Scope changes invalidate outstanding work.
 
+Independent calls may run concurrently even in the foreground. Foreground
+waits for results before the parent's next turn. Background returns a job ID
+and wakes the same parent once per report or checkpoint. Keep decisions per
+batch. Cancellation invalidates pending wakes; a clean wait is not a stall.
+
 Each worker has its own Pi session and role-specific tools, never Ralph controls.
 Investigation and review default to read only. Preserve local history only for
 persistent sessions. Restoring it runs nothing and grants nothing. Steering is

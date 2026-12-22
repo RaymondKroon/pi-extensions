@@ -423,17 +423,28 @@ Saved worker JSONL files live under `<Pi agent directory>/ralph/workers/<parent 
 
 **Context settings:** In `/ralph config` → Context, edit the default or open Model overrides → Add model override and type to search the available models. The list shows configured models only until you add one. Select the save scope first. Clear a percentage to remove it there. Exact provider/model values resolve Session → Directory/branch → Global → built-in before falling back to the default. These thresholds apply to both the parent and workers. A small window or low percentage may leave too little room for an assignment plus a reply.
 
+**Parallel calls and background jobs** are independent choices. With Parallel workers enabled and Pi in parallel mode, independent calls in one assistant response can start together. A sequential tool in that response can make Pi serialize it. Use `additional` to group assignments into one batch with a shared report and checkpoint barrier. All calls share the same capacity and launch limits.
+
+- Foreground (default): the parent waits for results before its next model turn. Two foreground workers can still run concurrently.
+- `background: true`: return a job ID immediately and continue unrelated work across turns. For example:
+
+```json
+{"role":"review","question":"Check parser edge cases.","files":["src/parser.ts"],"background":true}
+```
+
+Ralph sends one automatic update for that batch's report or checkpoint. It steers a busy parent or wakes an idle parent, which can start a billable turn. No alarm or polling is needed. If nothing independent remains, end the turn and wait. Review results before completing work or cycling. Use foreground while paused or waiting for the user. Pausing, stopping, switching sessions or reloading cancels outstanding jobs and their pending wakes; jobs do not restart from history.
+
 **Worker iterations:** Workers → Worker cycling is enabled by default, with five total iterations per launch. Parent approval defaults to Every iteration. On concern pauses only for a checkpoint marked uncertain or blocked; Automatic resumes without review. Time spent waiting counts toward the original timeout. The parent, not the human, answers paused checkpoints. For example:
 
 ```json
 {"action":"decide","decisions":[{"handle":"<first>","action":"continue","steer":"Check empty input first"},{"handle":"<second>","action":"finish"}]}
 ```
 
-Include every pending handle exactly once. If the dashboard cancels a paused worker, the parent can still send the original list or omit that handle. Its decision is ignored and cannot restart the worker. Cancelling the last paused worker closes the batch. Continue starts a fresh model context with progress, steering and the same scope. Finish returns partial findings. Cancel drops that worker. Repeated progress or the iteration ceiling stops the worker with its last checkpoint. A paused batch expires on timeout, parent handoff or invalidation. The dashboard can still inspect the transcript, not resume expired handles.
+Include every pending handle **from one batch** exactly once. Decide separate batches independently, in any order. Set `background: true` on `decide` to continue that job in the background; otherwise the call waits. If the dashboard cancels a paused worker, the parent can still send the original list or omit that handle. Its decision is ignored and cannot restart the worker. Cancelling the last paused worker closes the batch. Continue starts a fresh model context with progress, steering and the same scope. Finish returns partial findings. Cancel drops that worker. Repeated progress or the iteration ceiling stops the worker with its last checkpoint. A paused batch expires on timeout, parent handoff or invalidation. The dashboard can still inspect the transcript, not resume expired handles.
 
 **Limits and recovery:** Request and tool-call counts are informational. A worker can make multiple model requests and each request can contain multiple tool calls. The runtime deadline, context and payload checks still apply. A fast worker can make many billable requests before its deadline. If incomplete, a worker can return evidence and gaps as `blocked`; a timeout or context failure can stop it before it reports. Neither failure nor a blocked report refunds the launch or undoes changes. Check the gaps or diagnostic and continue directly. Ralph does not queue a retry or split; either would mean new launches and possible cost. Get user approval before delegating the failed work again.
 
-Use Pi with model-only tool exposure, nested permission checks (tested with 1.10.0). Workers use the session’s tool implementations through Pi, including replacements such as better-edit. They inherit model-visible skill descriptions and can load skill files if given `read`. These descriptions and requested content go to the worker model. No extension is reloaded. Call `ralph_delegate` directly, even in codemode-only sessions. Scripts and other tools cannot call it. Use `additional` for parallel work, not a wrapper. Missing or disabled tools are not silently replaced. If unavailable, over the limit or unsure of independence, work directly. Never change permissions, stash, reset or commit user work to enable delegation.
+Use Pi with model-only tool exposure, nested permission checks (tested with 1.10.0). Workers use the session’s tool implementations through Pi, including replacements such as better-edit. They inherit model-visible skill descriptions and can load skill files if given `read`. These descriptions and requested content go to the worker model. No extension is reloaded. Call `ralph_delegate` directly, even in codemode-only sessions. Scripts and other tools cannot call it. Use direct sibling calls or `additional` for parallel work, not a wrapper. Missing or disabled tools are not silently replaced. If unavailable, over the limit or unsure of independence, work directly. Never change permissions, stash, reset or commit user work to enable delegation.
 
 Ordinary direct reads are not intercepted to encourage delegation. A tool error inside a worker goes back to that worker so it can correct the call or report missing evidence.
 
@@ -481,7 +492,7 @@ For several tasks in an active loop, start at the selected first open task and d
 
 Ralph checks the contiguous prefix in scoped backlog order (proposal order in standalone chat). Missing or open prerequisites, incomplete declarations, overlapping writes, read/write overlap, resource conflicts or insufficient capacity stop the batch at that task. Task cycling or per-task commits restrict implementation to one worker at a time. Skips are reported, not queued. Do not mix role `implement` with investigation or review in a batch.
 
-The batch checks declarations only. Workers share the same live files; one worker can observe another worker's edits. Run dependent steps serially and verify the combined result.
+Conflict checks span live calls as well as `additional`. Declare `resources` and `independent` even on the first implementation if other implementations will overlap it. Give read workers explicit disjoint paths when running alongside writers. The checks cover declarations only. Workers share the same live files; one worker can observe another worker's edits. Run dependent steps serially and verify the combined result.
 
 ## Commit policy (`commitPolicy`)
 
