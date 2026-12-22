@@ -793,7 +793,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			toolCallResponder('ralph_delegate', assignment, 'review'),
 			body => toolCallResponder('read', { path: 'app.ts' }, 'first')(body)
 				.map(line => line.replace('"prompt_tokens":100', '"prompt_tokens":15000').replace('"total_tokens":110', '"total_tokens":15010')),
-			textResponder(JSON.stringify({ progress: 'Found the exported limit', next: 'Confirm its value', concern: false })),
+			textResponder(JSON.stringify({ progress: 'Found the exported limit', next: 'Confirm its value', concern: true })),
 			body => {
 				const handle = JSON.stringify(body.messages?.at(-1)).match(/[\da-f-]{36}/)?.[0];
 				return toolCallResponder('ralph_delegate', { action: 'decide', decisions: [{ handle, action: 'continue', steer: 'Re-read the export' }] }, 'resume')(body);
@@ -813,6 +813,8 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect(requests[2]).toContain('only investigate and review');
 		expect(requests[4]).toContain('Context checkpoint');
 		expect(requests[5]).toContain('1 paused');
+		expect(requests[5]).toContain('Prefer continue');
+		expect(requests[5]).toContain('concern is not a stop signal');
 		expect(requests[6]).toContain('Re-read the export');
 		expect(requests[6]).toContain('Found the exported limit');
 		expect(requests[6]).not.toMatch(/export const limit|Checked the criteria|Criterion one/);

@@ -61,6 +61,17 @@ test('a withdrawn handle is ignored only in the round that issued it', async () 
 	expect(await second).toEqual(current);
 });
 
+test('a large read within the selected model budget does not force a checkpoint', async () => {
+	const seen: Context[] = [];
+	const large = { ...selection, model: { ...selection.model, contextWindow: 262_144 }, threshold: 0.8 };
+	const result = await runWorker(provider([[readCall()], [report]], seen), large,
+		assignment, async () => 'x'.repeat(300_000), budget(signal), () => {}, undefined, undefined, undefined,
+		{ settings: workerSettings(), approve: async () => { throw Error('Unexpected checkpoint'); } });
+	expect(result).toMatchObject({ status: 'reported', requests: 2 });
+	expect(getCurrentTools(seen[1]!.messages).map(t => t.name)).toEqual(['read']);
+	expect(JSON.stringify(seen[1])).toContain('x'.repeat(300_000));
+});
+
 test('checkpoint keeps the transcript but resumes with only the assignment, summary and steering', async () => {
 	const seen: Context[] = [];
 	const session = new WorkerSession();
@@ -238,7 +249,9 @@ test('worker context estimates account for provider usage, multibyte input and r
 	expect(workerContextError(context('x'.repeat(4000)), 8000, 2048, 0.5, 800)).toContain('budget 1152');
 	expect(workerContextError(context('x'.repeat(200000)), 256000, 2048, 0.5)).toBeUndefined();
 	expect(workerContextError(context('漢'.repeat(4000)), 8000, 2048)).toContain('estimated 6679 input tokens');
-	expect(workerContextError(context('漢'.repeat(90_000)), 256_000, 2048)).toMatch(/payload limit reached \(\d+ bytes, Ralph limit 256000 bytes/);
+	const large = context('漢'.repeat(90_000));
+	expect(workerContextError(large, 256_000, 2048, 0.8, 3000)).toBeUndefined();
+	expect(workerContextError(large, 256_000, 2048, 0.5, 3000)).toContain('Worker context limit reached');
 });
 
 test('invalid reports do not leak arbitrary provider output', async () => {
