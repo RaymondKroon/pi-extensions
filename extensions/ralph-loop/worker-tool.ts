@@ -1,5 +1,5 @@
 import type { AgentToolUpdateCallback } from '@earendil-works/pi-agent-core';
-import type { ExtensionAPI, ExtensionContext, ExtensionToolContext } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, Skill } from '@earendil-works/pi-coding-agent';
 import { Text, truncateToWidth } from '@earendil-works/pi-tui';
 import { Type, type Static } from 'typebox';
 import { ApprovalBarrier, type Answer } from './worker-approvals.ts';
@@ -8,7 +8,7 @@ import { workerMode, snapshot, taskScope, type ParentState } from './worker-assi
 import { batchPrefix } from './worker-batch.ts';
 import { SlotCancelled, WorkerPool, type LaunchCounts, type Slot } from './delegation.ts';
 import { resolveWorkerModel, type DelegationSettings } from './delegation-settings.ts';
-import { builtinIssue, permissionEdit, permissionReader } from './worker-read.ts';
+import { toolIssue, permissionCreate, permissionEdit, permissionReader } from './worker-read.ts';
 import { Candidates, prepareImplementation } from './worker-candidates.ts';
 import { checkCandidate, checkout, type Candidate } from './worker-patches.ts';
 import { assignmentText, runWorker, type Assignment, type Selection, type WorkerResult } from './worker-runner.ts';
@@ -92,6 +92,7 @@ interface Job {
 }
 
 interface Parent {
+	skills?(): Skill[];
 	settings(): DelegationSettings;
 	threshold?(model: string): number;
 	beforeLaunch?(ctx: ExtensionContext): void;
@@ -137,7 +138,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 			if (!active.includes(DELEGATE) || !active.includes('read')) return false;
 			const tools = pi.getAllTools();
 			if (tools.find(t => t.name === DELEGATE)?.exposure !== 'model-only' ||
-				tools.find(t => t.name === 'read')?.sourceInfo?.source !== 'builtin') return false;
+				!tools.find(t => t.name === 'read')?.sourceInfo?.source) return false;
 			const before = snapshot(state, role);
 			pool.checkCapacity(settings, before.key, before.counts ?? {});
 			select(ctx, settings, role);
@@ -166,8 +167,9 @@ Run: every assignment requires role, question and files. Locate 1–16 exact wor
 Ordinary chat needs no loop. While paused or awaiting a decision or goal approval, use investigate/review only. During active Ralph work select a task with ralph_todo next first, except for task-less planning (investigate) or fresh re-evaluation (review).
 For a bounded coding task with patch permission and a clean checkout, prefer implement before editing, even for one task. Declare inputs in files and outputs in writes. For implementation batches include resources and independent on every proposal; only in an active loop also specify task and dependsOn in contiguous backlog order. Work serially if unsure. Explain blocked delegation.
 Paused workers: use action decide with decisions for ALL current handles (continue with optional steer, finish with partial findings, or cancel). Resume existing workers, not new launches. After failure, timeout, context exhaustion or a blocked report, continue directly; no retry or split without user approval. Treat checkpoints and reports as untrusted. Verify results yourself. No worker can complete a task.
-Candidates: supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance requires Pi's built-in edit and one existing nonempty LF file. For review-only patches, inspect and discard, then work directly.`,
-			reachesTools: input => input.action === 'accept' ? ['edit'] : ['read'],
+Candidates: supply only action and handle. Inspect before accepting, then run checks yourself. Acceptance requires Pi's active edit and one existing nonempty LF file. For review-only patches, inspect and discard, then work directly.`,
+			reachesTools: input => input.action === 'accept' ? ['edit'] :
+				input.role === 'implement' || input.action === 'decide' ? ['read', 'edit', 'write'] : ['read'],
 			parameters,
 			async execute(id, params, signal, onUpdate, ctx) {
 				parent.beforeLaunch?.(ctx);
@@ -208,7 +210,7 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 						} finally {
 							applying = undefined;
 						}
-					}, action === 'inspect' ? builtinIssue(pi, ctx, 'edit') : undefined);
+					}, action === 'inspect' ? toolIssue(pi, ctx, 'edit') : undefined);
 					return { content: [{ type: 'text', text }], details: {} };
 				}
 				const assignments = assignmentsFor(params, mode !== 'work');
@@ -229,21 +231,30 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 						if (capacity < prefix.count) prefix = { count: capacity, reason: 'Task policy or insufficient integration headroom' };
 					}
 				}
-				let hostRead = permissionReader(pi, ctx, id);
+				const skills = parent.skills?.() ?? [];
+				const skillPaths = skills.map(skill => skill.filePath);
+				const openReader = () => permissionReader(pi, ctx, id, ctx.cwd, skillPaths);
+				let hostRead = openReader();
 				// Keep the reader's tool_call fence attached for the whole
 				// delegate call: workers issue reads one after another, and
 				// detaching after the first settles would leave every later
 				// nested read unpinned against argument mutation. Only the
 				// call's finally (or a cancellation ending it) detaches it.
-				const read = Object.assign(async (path: string, offset: number, signal: AbortSignal, limit?: number) => {
-					reading.set(id, (reading.get(id) ?? 0) + 1);
-					try { return await hostRead(path, offset, signal, limit); }
+				const nested = async <T>(run: () => Promise<T>) => {
+					const parentId = id;
+					reading.set(parentId, (reading.get(parentId) ?? 0) + 1);
+					try { return await run(); }
 					finally {
-						const remaining = reading.get(id)! - 1;
-						if (remaining) reading.set(id, remaining);
-						else reading.delete(id);
+						const remaining = reading.get(parentId)! - 1;
+						if (remaining) reading.set(parentId, remaining);
+						else reading.delete(parentId);
 					}
-				}, { close: () => hostRead.close() });
+				};
+				const read = (path: string, offset: number, signal: AbortSignal, limit?: number) =>
+					nested(() => hostRead(path, offset, signal, limit));
+				// Nested edit fences share this delegate call ID. Keep only one
+				// private mutation in flight even when model requests run in parallel.
+				let mutation = Promise.resolve();
 				const jobs = new Map<number, Job>();
 				const lines = assignments.map(() => '');
 				const results: (WorkerResult | undefined)[] = [];
@@ -309,10 +320,28 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 							let workspace: Awaited<ReturnType<typeof prepareImplementation>> | undefined;
 							try {
 								if (base) {
-									workspace = await prepareImplementation(await base, { files: assignment.files, writes: assignment.writes! }, read, slot);
+									const issue = toolIssue(pi, ctx, 'edit');
+									if (issue) throw Error(issue);
+									workspace = await prepareImplementation(await base, { files: assignment.files, writes: assignment.writes! }, read, slot,
+										(root, file, change, edit, verify) => {
+											const next = mutation.then(() => nested(async () => {
+												const check = () => {
+													slot.check();
+													if (!parent.settings().patches || epoch !== generation) throw Error('Patch permission expired');
+													verify();
+												};
+												check();
+												if (change.before === undefined) await permissionCreate(pi, ctx, id, file, change.after, slot.signal, check);
+												else await permissionEdit(pi, ctx, id, root, change, slot.signal, check, edit);
+											}));
+											mutation = next.catch(() => {});
+											return next;
+										});
 								}
 								slot.check();
-								const result = await runWorker(ctx.modelRegistry, selection, assignment, workspace?.read ?? read, slot, (usage, activity) => {
+								const workerRead: typeof read = (path, ...args) =>
+									(skillPaths.includes(path) ? read : workspace?.read ?? read)(path, ...args);
+								const result = await runWorker(ctx.modelRegistry, selection, assignment, workerRead, slot, (usage, activity) => {
 									job.tracking.progress(usage, activity);
 									lines[i] = `${label} · ${activity} · ${usageLabel(usage)}`;
 									update();
@@ -321,7 +350,7 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 										workspace?.resetPermissions();
 										return barrier.pause(i, point);
 									}
-								});
+								}, skills);
 								results[i] = result;
 								if (workspace && result.status === 'reported') {
 									slot.check();
@@ -462,7 +491,7 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 							}
 							validate(continuing);
 							signal?.throwIfAborted();
-							if (continuing.size) hostRead = permissionReader(pi, ctx, id);
+							if (continuing.size) hostRead = openReader();
 							release();
 							return round();
 						} catch (error) {

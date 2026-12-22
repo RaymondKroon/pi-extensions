@@ -12,29 +12,40 @@ type NestedContext = {
 	}>;
 };
 
-export function builtinIssue(pi: Pick<ExtensionAPI, 'getAllTools'>, ctx: ExtensionContext, name: 'read' | 'edit') {
+type Host = Pick<ExtensionAPI, 'getAllTools' | 'getActiveTools'>;
+type HostTool = 'read' | 'edit' | 'write';
+
+export function toolIssue(pi: Host, ctx: ExtensionContext, name: HostTool) {
 	const nested = ctx as unknown as Partial<NestedContext>;
-	const tool = pi.getAllTools().find(t => t.name === name);
-	if (tool?.sourceInfo?.source !== 'builtin') {
-		return tool ? `A replacement ${name} tool is registered; Ralph requires Pi's built-in ${name}.` : `Pi's built-in ${name} is missing.`;
-	}
-	if (!nested.executeTool || !nested.tools?.some(t => t.name === name)) {
-		return `Delegation requires Pi nested tool permissions and the built-in ${name} tool.`;
+	if (!pi.getActiveTools().includes(name) || !pi.getAllTools().find(t => t.name === name)?.sourceInfo?.source ||
+		!nested.executeTool || !nested.tools?.some(t => t.name === name)) {
+		return `Delegation requires Pi nested tool permissions and an active ${name} tool.`;
 	}
 }
 
-function builtin(pi: Pick<ExtensionAPI, 'getAllTools'>, ctx: ExtensionContext, name: 'read' | 'edit') {
-	const issue = builtinIssue(pi, ctx, name);
-	if (issue) throw Error(`${issue} Continue directly.`);
-	return ctx as unknown as NestedContext;
+// Use Pi's active implementation, including replacements, without silently
+// switching sources during a nested call.
+function bindTool(pi: Host, ctx: ExtensionContext, name: HostTool) {
+	const origin = () => JSON.stringify(pi.getAllTools().find(t => t.name === name)?.sourceInfo);
+	const source = origin();
+	const check = () => {
+		const issue = toolIssue(pi, ctx, name);
+		if (issue || source !== origin()) throw Error(issue ?? 'Worker tool changed');
+		return ctx as unknown as NestedContext;
+	};
+	check();
+	return check;
 }
 
 /** Execute the real edit, not a permission probe followed by a Git write. */
 export async function permissionEdit(pi: ExtensionAPI, ctx: ExtensionContext, id: string, cwd: string,
-	change: { path: string; before?: string; after: string }, signal: AbortSignal, revalidate: () => void) {
+	change: { path: string; before?: string; after: string }, signal: AbortSignal, revalidate: () => void,
+	privateEdit?: { oldText: string; newText: string }) {
 	signal.throwIfAborted();
-	if (!change.before || realpathSync(ctx.cwd) !== cwd) throw Error('Unsafe edit target');
-	const editor = builtin(pi, ctx, 'edit');
+	if (!change.before || (!privateEdit && realpathSync(ctx.cwd) !== cwd)) throw Error('Unsafe edit target');
+	const check = bindTool(pi, ctx, 'edit');
+	const editor = check();
+	const { oldText, newText } = privateEdit ?? { oldText: change.before, newText: change.after };
 	const { absolute, stamp } = localTextFile(cwd, workspacePath(change.path));
 	if (!readFileSync(absolute).equals(Buffer.from(change.before))) throw Error('Candidate input changed');
 	// A later permission handler may hold the call open for arbitrarily
@@ -68,7 +79,7 @@ export async function permissionEdit(pi: ExtensionAPI, ctx: ExtensionContext, id
 			if (event.parentToolCallId !== id || event.toolName !== 'edit') return;
 			const { input } = event;
 			const edits = input.edits;
-			if (input.path !== absolute || !Array.isArray(edits) || edits.length !== 1 || edits[0]?.oldText !== change.before || edits[0]?.newText !== change.after) {
+			if (input.path !== absolute || !Array.isArray(edits) || edits.length !== 1 || edits[0]?.oldText !== oldText || edits[0]?.newText !== newText) {
 				return { block: true, reason: 'Unreviewed edit' };
 			}
 			Object.freeze(edits[0]);
@@ -78,7 +89,7 @@ export async function permissionEdit(pi: ExtensionAPI, ctx: ExtensionContext, id
 				get() {
 					if (active && !gate.signal.aborted) {
 						try {
-							builtin(pi, ctx, 'edit');
+							check();
 							revalidate();
 						} catch { gate.abort(); }
 					}
@@ -88,7 +99,7 @@ export async function permissionEdit(pi: ExtensionAPI, ctx: ExtensionContext, id
 			Object.freeze(input);
 		});
 		const reply = await editor.executeTool('edit', {
-			path: absolute, edits: [{ oldText: change.before, newText: change.after }]
+			path: absolute, edits: [{ oldText, newText }]
 		}, { signal: AbortSignal.any([signal, conflict.signal, gate.signal]) });
 		signal.throwIfAborted();
 		if (reply.isError || conflict.signal.aborted) throw Error('Host edit denied or failed. Inspect checkout, keep the task open and continue directly.');
@@ -97,6 +108,25 @@ export async function permissionEdit(pi: ExtensionAPI, ctx: ExtensionContext, id
 		off?.();
 		watcher.close();
 	}
+}
+
+/** Only a new file inside a disposable private worktree can use write. */
+export async function permissionCreate(pi: ExtensionAPI, ctx: ExtensionContext, id: string, absolute: string,
+	content: string, signal: AbortSignal, revalidate: () => void) {
+	const check = bindTool(pi, ctx, 'write');
+	const off = pi.on('tool_call', event => {
+		if (event.parentToolCallId !== id || event.toolName !== 'write') return;
+		if (event.input.path !== absolute || event.input.content !== content) return { block: true, reason: 'Unreviewed write' };
+		check();
+		revalidate();
+		Object.freeze(event.input);
+	});
+	try {
+		signal.throwIfAborted();
+		const result = await check().executeTool('write', { path: absolute, content }, { signal });
+		if (result.isError) throw Error('Private write denied');
+		check();
+	} finally { off?.(); }
 }
 
 export function workspacePath(path: unknown): string {
@@ -129,12 +159,14 @@ export function workerReadLimit(limit = WORKER_PAGE_LINES) {
 
 export type WorkerRead = (path: string, offset: number, signal: AbortSignal, limit?: number) => Promise<string>;
 
-/** The only nested call the host's built-in read can receive. Fail closed if its
+/** The only nested call the session's reader can receive. Fail closed if its
  * origin, arguments, or availability changes. Discard errors and nontext results. */
-export function permissionReader(pi: Pick<ExtensionAPI, 'getAllTools' | 'on'>, ctx: ExtensionContext, id: string, cwd = ctx.cwd): WorkerRead & { close(): void } {
+export function permissionReader(pi: Host & Pick<ExtensionAPI, 'on'>, ctx: ExtensionContext, id: string, cwd = ctx.cwd,
+	skills: readonly string[] = []): WorkerRead & { close(): void } {
 	const root = realpathSync(cwd);
-	builtin(pi, ctx, 'read');
-	// A later tool_call handler may rewrite event.input or drop the built-in
+	const skillFiles = new Map(skills.map(path => [path, realpathSync(path)]));
+	const check = bindTool(pi, ctx, 'read');
+	// A later tool_call handler may rewrite event.input or drop the active
 	// reader while a nested call is in flight; Pi checks no hooks after a
 	// mutation. Only one nested read runs at a time, so the in-flight event
 	// is the only candidate: match its reviewed arguments, pin every input
@@ -150,7 +182,7 @@ export function permissionReader(pi: Pick<ExtensionAPI, 'getAllTools' | 'on'>, c
 		try {
 			const guard = () => {
 				try {
-					builtin(pi, ctx, 'read');
+					check();
 					if (stampOf(entry.absolute) !== entry.stamp) throw Error('Denied');
 				} catch { entry.gate.abort(); }
 			};
@@ -164,8 +196,9 @@ export function permissionReader(pi: Pick<ExtensionAPI, 'getAllTools' | 'on'>, c
 	const read: WorkerRead = async (path, offset, signal, requested) => {
 		signal.throwIfAborted();
 		const limit = workerReadLimit(requested);
-		const nested = builtin(pi, ctx, 'read');
-		const file = localTextFile(root, workspacePath(path));
+		const nested = check();
+		const skill = skillFiles.get(path);
+		const file = skill ? { absolute: skill, stamp: stampOf(skill) } : localTextFile(root, workspacePath(path));
 		if (!Number.isSafeInteger(offset) || offset < 1) throw Error('Invalid read offset');
 		const gate = new AbortController();
 		const before = queue;
@@ -182,7 +215,7 @@ export function permissionReader(pi: Pick<ExtensionAPI, 'getAllTools' | 'on'>, c
 				}
 				// The reader may have been dropped after the file was read; its
 				// permission pipeline no longer bounds this content.
-				builtin(pi, ctx, 'read');
+				check();
 				const result = reply.result.content.map(c => c.text).join('\n');
 				if (result.includes('\0')) throw Error('Expected text file');
 				return result.length <= 8000 ? result : result.slice(0, 8000) + '\n[truncated]';

@@ -700,7 +700,11 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 					}
 				});
 				host.on('tool_call', async (event, ctx) => {
-					if (scenario === 'revoked' && event.toolCallId === 'accept') revoke();
+					if (scenario === 'revoked' && event.toolCallId === 'accept' || scenario === 'read only' && event.toolCallId === 'inspect') revoke();
+					if (event.parentToolCallId === 'patch' && (event.toolName === 'edit' || event.toolName === 'write')) {
+						expect(String(event.input.path)).toContain('/worktrees/');
+						return;
+					}
 					if (event.toolName === 'edit' || event.toolName === 'write') {
 						attempts.push({ parent: event.parentToolCallId, tool: event.toolName, path: event.input.path });
 						if (scenario === 'drift') await writeFile(file, 'original\nuser additions\n');
@@ -717,7 +721,6 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 					}
 				});
 			});
-			if (scenario === 'read only') revoke();
 			await sess.prompt('/ralph start');
 			if (scenario === 'cancel') {
 				await waitFor(() => attempts.length > 0, 'edit cancellation', 3500);
@@ -926,7 +929,36 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect(sess.sessionManager.getEntries().some(e => e.type === 'custom' && e.customType === 'ralph-loop-state')).toBeFalse();
 	}, 12000);
 
-	test('a worker edit needs inspection and explicit acceptance; only parent verifies and completes', async () => {
+	test('a worker inherits model-visible skills and loads only the exact manifest through the active reader', async () => {
+		const manifest = join(agentDir, 'skills', 'example', 'SKILL.md');
+		await mkdir(join(agentDir, 'skills', 'example'), { recursive: true });
+		await writeFile(manifest, '---\nname: example\ndescription: Check an example\n---\nSKILL_BODY');
+		await writeFile(join(agentDir, 'skills', 'hidden.md'), '---\nname: hidden\ndescription: Manual only\ndisable-model-invocation: true\n---\nSECRET');
+		await writeFile(join(projectDir, 'app.ts'), 'source');
+		const script = [
+			toolCallResponder('ralph_delegate', { role: 'investigate', files: ['app.ts'], question: 'Find the example.' }, 'worker'),
+			toolCallResponder('read', { path: manifest }, 'read_skill'),
+			textResponder(JSON.stringify({ answer: 'OK', evidence: [], gaps: [], blocked: false })),
+			textResponder('Done.')
+		];
+		endpoint = startMockEndpoint(script);
+		const calls: unknown[] = [];
+		const sess = await workerSession({}, {}, api => {
+			const pi = api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI;
+			pi.on('tool_call', event => { if (event.toolName === 'read') calls.push([event.parentToolCallId, event.input.path]); });
+		});
+		await sess.prompt('Use a worker.');
+		await sess.waitForIdle();
+		expect(endpoint.requests).toHaveLength(4);
+		expect(requestText(endpoint.requests[1]!)).toContain('Check an example');
+		expect(requestText(endpoint.requests[1]!)).not.toContain('Manual only');
+		expect(requestText(endpoint.requests[1]!)).not.toContain('SKILL_BODY');
+		expect(calls).toEqual([['worker', manifest]]);
+		expect(requestText(endpoint.requests[2]!)).toContain('SKILL_BODY');
+		expect(requestText(endpoint.requests[3]!)).not.toContain('SKILL_BODY');
+	});
+
+	for (const replacement of [false, true]) test('a worker edit needs inspection and explicit acceptance; only parent verifies and completes (better-edit: ' + replacement + ')', async () => {
 		const file = join(projectDir, 'app.ts');
 		await writeFile(file, 'export const value = 1;\n');
 		const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
@@ -943,7 +975,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
 			toolCallResponder('ralph_delegate', { role: 'implement', files: ['app.ts'], writes: ['app.ts'], question: 'Set value to 2.' }, 'call_patch'),
 			toolCallResponder('read', { path: 'app.ts' }, 'call_read'),
-			toolCallResponder('edit', { path: 'app.ts', oldText: '1;', newText: '2;' }, 'call_edit'),
+			toolCallResponder('edit', { path: 'app.ts', edits: [{ oldText: '1;', newText: '2;' }] }, 'call_edit'),
 			textResponder(report),
 			review('accept', 'call_early'),
 			review('inspect', 'call_inspect'),
@@ -952,9 +984,18 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			toolCallResponder('ralph_todo', { action: 'complete', task: '1', note: 'Verified value with grep.' }, 'call_done'),
 			textResponder('Verified by parent.')
 		]);
-		const sess = await workerSession({ patches: true }, { cycleOn: 'budget' });
+		const betterEdit = replacement ? (await import('../better-edit/index.ts')).default : undefined;
+		const edits: unknown[] = [];
+		const sess = await workerSession({ patches: true }, { cycleOn: 'budget' }, api => {
+			const pi = api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI;
+			betterEdit?.(pi);
+			pi.on('tool_call', event => {
+				if (event.toolName === 'edit') edits.push([event.parentToolCallId, event.input.path]);
+			});
+		});
 		await sess.prompt('/ralph start');
 		await waitFor(() => endpoint!.requests.length >= 11, 'parent verification');
+		expect(edits).toEqual([['call_patch', expect.stringContaining('/worktrees/')], ['call_accept', file]]);
 		expect(endpoint.requests[2]!.body.tools?.map(t => (t.function as {name: string}).name)).toEqual(['read', 'edit']);
 		expect(requestText(endpoint.requests[5]!)).toContain('No checkout changes');
 		expect(requestText(endpoint.requests[6]!)).toContain('Inspect the diff');

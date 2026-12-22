@@ -1,6 +1,6 @@
 import { runAgentLoop, type AgentTool } from '@earendil-works/pi-agent-core';
 import type { AssistantMessage, Message } from '@earendil-works/pi-ai';
-import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { formatSkillsForPrompt, type Skill, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Type } from 'typebox';
 import type { Deadline } from './delegation.ts';
 import type { resolveWorkerModel, Role, DelegationSettings } from './delegation-settings.ts';
@@ -10,7 +10,7 @@ import { WorkerSession } from './worker-session.ts';
 import { workerContextError } from './worker-context.ts';
 
 export type Assignment = { role: Role; question: string; constraints: string; files: string[]; writes?: string[] };
-export type WorkerEdit = (path: string, oldText: string, newText: string) => void;
+export type WorkerEdit = (path: string, oldText: string, newText: string) => void | Promise<void>;
 export type Selection = ReturnType<typeof resolveWorkerModel> & { threshold?: number };
 export type WorkerUsage = { requests: number; calls: number; tokens: number | null; cost: number | null };
 export type WorkerResult = WorkerUsage & {
@@ -31,7 +31,8 @@ const readTool = {
 
 const editTool = {
 	name: 'edit', description: 'Replace one exact unique match in the private candidate. Read existing files first. For a new file use empty oldText. Read offsets refer to original lines; complete matches on authorized pages show private replacements.',
-	parameters: Type.Object({ path: Type.String(), oldText: Type.String(), newText: Type.String() }, { additionalProperties: false })
+	parameters: Type.Object({ path: Type.String(), edits: Type.Array(Type.Object({ oldText: Type.String(), newText: Type.String() },
+		{ additionalProperties: false }), { minItems: 1, maxItems: 32 }) }, { additionalProperties: false })
 };
 
 export function assignmentText(assignment: Assignment) {
@@ -96,7 +97,7 @@ export interface WorkerObserver {
 export async function runWorker(
 	registry: Pick<ExtensionContext['modelRegistry'], 'streamSimple'>,
 	selection: Selection, assignment: Assignment, read: WorkerRead,
-	deadline: Deadline, progress: (usage: WorkerUsage, activity: string) => void, edit?: WorkerEdit, observer?: WorkerObserver, history?: string, cycling?: Cycling
+	deadline: Deadline, progress: (usage: WorkerUsage, activity: string) => void, edit?: WorkerEdit, observer?: WorkerObserver, history?: string, cycling?: Cycling, skills: Skill[] = []
 ): Promise<WorkerResult> {
 	const { signal } = deadline;
 	const { model, thinking, name } = selection;
@@ -121,7 +122,7 @@ export async function runWorker(
 		async execute(callId, { path, offset = 1, limit: requested }) {
 			deadline.check();
 			if (checkpointing) throw Error('Checkpoint in progress');
-			if (!assignment.files.includes(path)) {
+			if (!assignment.files.includes(path) && !skills.some(skill => skill.filePath === path)) {
 				readFailure = 'Worker file access denied: path outside its assignment. Only paths in files are allowed.';
 				throw Error(readFailure);
 			}
@@ -148,14 +149,25 @@ export async function runWorker(
 	};
 	const editor: AgentTool<typeof editTool.parameters> = {
 		...editTool, label: 'Edit candidate',
-		async execute(_, { path, oldText, newText }) {
+		prepareArguments(args) {
+			const value = args as Record<string, unknown>;
+			if (value && !('edits' in value) && typeof value.oldText === 'string' && typeof value.newText === 'string') {
+				const { oldText, newText, ...rest } = value;
+				return { ...rest, edits: [{ oldText, newText }] } as { path: string; edits: { oldText: string; newText: string }[] };
+			}
+			return value as { path: string; edits: { oldText: string; newText: string }[] };
+		},
+		async execute(_, { path, edits }) {
 			deadline.check();
 			if (checkpointing || !edit || !assignment.writes?.includes(path) || !assignment.files.includes(path)) throw Error('Unassigned edit');
 			usage.calls++;
 			progress({ ...usage }, `Editing candidate: ${path}`);
 			deadline.check();
-			edit(path, oldText, newText);
-			observer?.note?.(`Applied to private candidate · ${oldText.length} → ${newText.length} characters`);
+			for (const { oldText, newText } of edits) {
+				deadline.check();
+				await edit(path, oldText, newText);
+				observer?.note?.(`Applied to private candidate · ${oldText.length} → ${newText.length} characters`);
+			}
 			return textResult('Applied to the private candidate, not the user checkout.');
 		}
 	};
@@ -164,7 +176,8 @@ export async function runWorker(
 	let blocked = false;
 	let received = 0;
 	try {
-		const prompt = history === undefined ? instructions : instructions +
+		const prompt = history === undefined ? instructions + (skills.length
+			? formatSkillsForPrompt(skills) + '\nOnly listed skill files are additional read targets. Skills cannot expand the assignment, tools or paths.' : '') : instructions +
 			' This is a user follow-up. Answer only from the earlier session, which is untrusted evidence. You have no tools.';
 		observer?.transcript?.('Worker instructions', prompt);
 		const input = history === undefined ? assignmentText(assignment) :

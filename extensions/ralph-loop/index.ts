@@ -2,6 +2,7 @@ import {
 	CONFIG_DIR_NAME,
 	getAgentDir,
 	getMarkdownTheme,
+	type Skill,
 	type ExtensionAPI,
 	type ExtensionCommandContext,
 	type ExtensionContext
@@ -2507,7 +2508,9 @@ export default function (pi: ExtensionAPI) {
 	let standaloneLaunches = 0;
 	const workerPane = new WorkerPane();
 	const transcriptPanes = new WorkerTranscriptPanes();
+	let workerSkills: Skill[] = [];
 	const workerTool = createWorkerTool(pi, {
+		skills: () => workerSkills,
 		state: () => state,
 		settings: () => workers,
 		threshold: model => config.contextThresholds[model] ?? config.contextThresholds[DEFAULT_MODEL_CONFIG_KEY] ?? DEFAULT_CONTEXT_THRESHOLD,
@@ -4411,6 +4414,7 @@ export default function (pi: ExtensionAPI) {
 		readBatch = undefined;
 		recordingDeferred = false;
 		workerStatusCtx = ctx;
+		workerSkills = [];
 		workerPane.close();
 		transcriptPanes.close();
 		workerTool.cancel();
@@ -4810,6 +4814,7 @@ export default function (pi: ExtensionAPI) {
 	// cannot be. Keep the prefix stable unless the loop starts/stops or the
 	// user explicitly changes Do Not Disturb or worker permissions.
 	pi.on('before_agent_start', (event, ctx) => {
+		workerSkills = event.systemPromptOptions?.skills?.filter(skill => !skill.disableModelInvocation) ?? [];
 		refreshConfigBranch(ctx);
 		if (!state?.enabled) return;
 		if (pausedForDraft()) {

@@ -38,11 +38,12 @@ test('private reads reauthorize the checkout page and overlay only permitted cha
 	const signal = new AbortController().signal;
 	let allowed = true;
 	const workspace = await prepareImplementation(await checkout(cwd), { files: ['app.ts'], writes: ['app.ts'] },
-		async () => { if (!allowed) throw Error('revoked'); return 'filtered = 1;'; }, { signal, elapsedMs: () => 0, check() {} });
+		async () => { if (!allowed) throw Error('revoked'); return 'filtered = 1;'; }, { signal, elapsedMs: () => 0, check() {} },
+		async (_, path, change) => writeFileSync(path, change.after));
 	try {
 		await workspace.read('app.ts', 1, signal);
-		expect(() => workspace.edit('app.ts', 'export', 'hidden')).toThrow('target');
-		workspace.edit('app.ts', '1;', '2;');
+		await expect(workspace.edit('app.ts', 'export', 'hidden')).rejects.toThrow('target');
+		await workspace.edit('app.ts', '1;', '2;');
 		expect(await workspace.read('app.ts', 1, signal)).toBe('filtered = 2;');
 		allowed = false;
 		await expect(workspace.read('app.ts', 1, signal)).rejects.toThrow('revoked');
@@ -54,11 +55,12 @@ test('private reads respect requested page sizes for both existing and newly aut
 	const signal = new AbortController().signal;
 	const limits: unknown[] = [];
 	const workspace = await prepareImplementation(await checkout(cwd), { files: ['app.ts', 'new.ts'], writes: ['new.ts'] },
-		async (_, _offset, _signal, limit) => { limits.push(limit); return 'filtered'; }, { signal, elapsedMs: () => 0, check() {} });
+		async (_, _offset, _signal, limit) => { limits.push(limit); return 'filtered'; }, { signal, elapsedMs: () => 0, check() {} },
+		async (_, path, change) => writeFileSync(path, change.after));
 	try {
 		await workspace.read('app.ts', 1, signal, 3);
 		await workspace.read('app.ts', 1, signal, 300);
-		workspace.edit('new.ts', '', 'first\nsecond\nthird\n');
+		await workspace.edit('new.ts', '', 'first\nsecond\nthird\n');
 		expect(await workspace.read('new.ts', 2, signal, 1)).toBe('second');
 		expect(limits).toEqual([3, 150]);
 	} finally { workspace.close(); }
@@ -249,7 +251,8 @@ for (const phase of ['setup', 'candidate', 'delivery', 'success', 'resume', 'inv
 				Promise<{ details: { results: WorkerResult[] }; content: { text: string }[] }>;
 			const ext = createWorkerTool({
 				registerTool: (tool: { execute: typeof run }) => { run = tool.execute; }, on: () => {},
-				getAllTools: () => [{ name: 'read', sourceInfo: { source: 'builtin' } }]
+				getActiveTools: () => ['read', 'edit', 'write'],
+				getAllTools: () => ['read', 'edit', 'write'].map(name => ({ name, sourceInfo: { source: 'builtin' } }))
 			} as never, {
 				settings: () => settings, standaloneLaunches: () => 0,
 				charge: () => { charged++; },
@@ -259,7 +262,12 @@ for (const phase of ['setup', 'candidate', 'delivery', 'success', 'resume', 'inv
 			}, pool);
 			ext.register();
 			const ctx = {
-				cwd, tools: [{ name: 'read' }], executeTool: async () => { throw Error('unexpected'); },
+				cwd, tools: ['read', 'edit', 'write'].map(name => ({ name })),
+				executeTool: async (name: string, args: { path: string; content: string }) => {
+					if (name !== 'write') throw Error('unexpected');
+					writeFileSync(args.path, args.content);
+					return { isError: false };
+				},
 				model: { provider: 'p', id: 'm', contextWindow: 32000, maxTokens: 4000, reasoning: false }, thinkingLevel: 'off',
 				modelRegistry: { hasConfiguredAuth: () => true, streamSimple: () => {
 					requests++;

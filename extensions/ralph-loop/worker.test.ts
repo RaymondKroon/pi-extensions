@@ -357,6 +357,7 @@ test('permission reader fences nested reads against mutation and revocation, and
 		};
 		let source = 'extension';
 		const pi = {
+			getActiveTools: () => ['read'],
 			getAllTools: () => [{ name: 'read', sourceInfo: { source } }],
 			on: (event: string, handler: (event: never) => unknown) => {
 				expect(event).toBe('tool_call');
@@ -365,8 +366,10 @@ test('permission reader fences nested reads against mutation and revocation, and
 			}
 		};
 		const reader = () => permissionReader(pi as never, ctx as never, 'parent');
-		expect(reader).toThrow('built-in');
+		const replaced = reader();
 		source = 'builtin';
+		await expect(replaced('app.ts', 1, signal)).rejects.toThrow('changed');
+		replaced.close();
 		expect(() => permissionReader(pi as never, { cwd } as never, 'parent')).toThrow('nested');
 		const read = reader();
 		for (const path of ['../app.ts', '/app.ts', '.pi/test', '.git/config', 'a//file', 'a/.env', 'secrets.json', 'x.key', 'C:\\bad']) {
@@ -421,7 +424,7 @@ for (const conflict of [false, true]) test(`Pi edit distinguishes transient trun
 		const file = join(cwd, 'app.ts');
 		const change = { path: 'app.ts', before: 'original', after: 'proposed' };
 		writeFileSync(file, change.before);
-		const pi = { getAllTools: () => [{ name: 'edit', sourceInfo: { source: 'builtin' } }], on: () => () => {} };
+		const pi = { getActiveTools: () => ['edit'], getAllTools: () => [{ name: 'edit', sourceInfo: { source: 'extension' } }], on: () => () => {} };
 		const ctx = {
 			cwd, tools: [{ name: 'edit' }],
 			executeTool: async (_name: string, _args: unknown, { signal }: { signal: AbortSignal }) => {

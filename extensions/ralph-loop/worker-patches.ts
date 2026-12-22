@@ -175,7 +175,7 @@ export async function createWorkspace(agentDir: string, base: Base, scope: Scope
 		}
 	} catch (error) { close(); throw error; }
 
-	function edit(path: string, oldText: string, newText: string) {
+	function planEdit(path: string, oldText: string, newText: string) {
 		deadline?.check();
 		if (closed || !scope.writes.includes(path)) throw Error('Outside write scope');
 		const current = textFile(isolated, path);
@@ -187,7 +187,16 @@ export async function createWorkspace(agentDir: string, base: Base, scope: Scope
 		const file = join(isolated, path);
 		mkdirSync(dirname(file), { recursive: true });
 		deadline?.check();
-		writeFileSync(file, text, { flag: current === undefined ? 'wx' : 'w', mode: 0o644 });
+		const verify = (expected: string | undefined) => {
+			deadline?.check();
+			if (closed || textFile(isolated, path) !== expected) throw Error('Private file changed');
+		};
+		return { file, change: { path, before: current, after: text }, verify };
+	}
+
+	function edit(path: string, oldText: string, newText: string) {
+		const { file, change } = planEdit(path, oldText, newText);
+		writeFileSync(file, change.after, { flag: change.before === undefined ? 'wx' : 'w', mode: 0o644 });
 	}
 
 	async function candidate(): Promise<Candidate> {
@@ -213,7 +222,7 @@ export async function createWorkspace(agentDir: string, base: Base, scope: Scope
 		}
 		return { handle: randomUUID(), patch, changes, base, inputs };
 	}
-	return { close, edit, candidate, isolated, inputs };
+	return { close, edit, planEdit, candidate, isolated, inputs };
 }
 
 const identityArgs = ['rev-parse', '--show-toplevel', 'HEAD', '--abbrev-ref', 'HEAD'];

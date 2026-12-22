@@ -4,7 +4,9 @@ import type { Deadline } from './delegation.ts';
 import { workerReadLimit, type WorkerRead } from './worker-read.ts';
 import type { WorkerEdit } from './worker-runner.ts';
 
-export async function prepareImplementation(base: Base, scope: Scope, reader: WorkerRead, deadline: Deadline) {
+type PrivateEdit = (root: string, file: string, change: Change, edit: { oldText: string; newText: string }, check: () => void) => Promise<void>;
+
+export async function prepareImplementation(base: Base, scope: Scope, reader: WorkerRead, deadline: Deadline, apply: PrivateEdit) {
 	deadline.check();
 	const agent = getAgentDir();
 	reapWorkers(agent, base.root);
@@ -37,14 +39,16 @@ export async function prepareImplementation(base: Base, scope: Scope, reader: Wo
 		pages.set(path, authorized);
 		return text.slice(0, 8000);
 	};
-	const edit: WorkerEdit = (path, oldText, newText) => {
+	const edit: WorkerEdit = async (path, oldText, newText) => {
 		const authorized = pages.get(path);
 		if (workspace.inputs.get(path) !== undefined && ![...authorized?.values() ?? []].some(page => page.includes(oldText))) {
 			throw Error('Read the complete target before editing');
 		}
 		editBytes += Buffer.byteLength(oldText) + Buffer.byteLength(newText);
 		if (editBytes > 256_000) throw Error('Private edit history limit reached');
-		workspace.edit(path, oldText, newText);
+		const { file, change, verify } = workspace.planEdit(path, oldText, newText);
+		await apply(workspace.isolated, file, change, { oldText, newText }, () => verify(change.before));
+		verify(change.after);
 		for (const [offset, page] of authorized ?? []) authorized!.set(offset, page.replace(oldText, () => newText).slice(0, 8000));
 		const edits = changes.get(path) ?? [];
 		edits.push({ before: oldText, after: newText });
