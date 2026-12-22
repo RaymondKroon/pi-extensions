@@ -356,16 +356,17 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 									const issue = toolIssue(pi, ctx, 'edit');
 									if (issue) throw Error(issue);
 									workspace = await prepareImplementation(await base, { files: assignment.files, writes: assignment.writes! }, read, slot,
-										(root, file, change, edit, verify) => {
+										(root, file, change, edit, verify, callSignal) => {
 											const next = mutation.then(() => nested(async () => {
 												const check = () => {
 													slot.check();
+													callSignal.throwIfAborted();
 													if (!parent.settings().patches || epoch !== generation) throw Error('Patch permission expired');
 													verify();
 												};
 												check();
-												if (change.before === undefined) await permissionCreate(pi, ctx, id, file, change.after, slot.signal, check);
-												else await permissionEdit(pi, ctx, id, root, change, slot.signal, check, edit);
+												if (change.before === undefined) await permissionCreate(pi, ctx, id, file, change.after, callSignal, check);
+												else await permissionEdit(pi, ctx, id, root, change, callSignal, check, edit);
 											}));
 											mutation = next.catch(() => {});
 											return next;
@@ -375,8 +376,9 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 								const workerRead: typeof read = (path, ...args) =>
 									(skillPaths.includes(path) ? read : workspace?.read ?? read)(path, ...args);
 								const cwd = workspace?.cwd;
-								const bash = cwd && settings.bash && !toolIssue(pi, ctx, 'bash') ? (command: string, timeout: number) => {
-									const next = shellDone.then(() => nested(() => permissionBash(pi, ctx, id, cwd, command, timeout, slot.signal, () => {
+								const bash = cwd && settings.bash && !toolIssue(pi, ctx, 'bash') ? (command: string, timeout: number, callSignal: AbortSignal) => {
+									const next = shellDone.then(() => nested(() => permissionBash(pi, ctx, id, cwd, command, timeout, callSignal, () => {
+										callSignal.throwIfAborted();
 										slot.check();
 										const live = parent.settings();
 										if (!live.enabled || !live.patches || !live.bash || epoch !== generation) throw Error('Worker bash revoked');
@@ -399,7 +401,7 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 										workspace?.resetPermissions();
 										return barrier.pause(i, point);
 									}
-								}, skills, bash);
+								}, { skills, bash, codemode: () => pi.getActiveTools().includes('codemode') });
 								results[i] = result;
 								if (workspace && result.status === 'reported') {
 									slot.check();

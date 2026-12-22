@@ -86,6 +86,86 @@ test('isolated worker exposes only read, returns a compact validated report and 
 	expect(result.report).toContain('app.ts:1');
 });
 
+const script = (code: string) => ({ ...readCall('codemode'), arguments: { code } });
+const scriptsEnabled = { codemode: () => true };
+
+test('worker codemode sees only its own tools and store, and reads never substitute transcript references', async () => {
+	for (const role of ['investigate', 'review'] as const) {
+		const seen: Context[] = [];
+		const pages: string[] = [];
+		const calls = [script(`
+			if (load('page') !== undefined || typeof models !== 'undefined' || typeof process !== 'undefined') throw Error();
+			if (ALL_TOOLS.map(t => t.name).join() !== 'read') throw Error();
+			store('page', await tools.read({path: 'app.ts'}));
+		`), script(`
+			const pages = await Promise.all([tools.read({path:'app.ts'}), tools.read({path:'app.ts'})]);
+			return [load('page'), ...pages].map(p => p.slice(0, 3)).join('-');
+		`)];
+		const result = await runWorker(provider([calls, [readCall()], [report]], seen), selection, { ...assignment, role },
+			async path => { pages.push(path); return 'abc-private'; }, budget(signal), () => {}, undefined, undefined, undefined, undefined,
+			{ ...scriptsEnabled, bash: async () => 'forbidden' });
+		expect(result).toMatchObject({ status: 'reported', requests: 3, calls: 6 });
+		expect(getCurrentTools(seen[0]!.messages).map(t => t.name)).toEqual(['read', 'codemode']);
+		expect(JSON.stringify(seen[1])).toContain('abc-abc-abc');
+		expect(JSON.stringify(seen[1])).not.toContain('abc-private');
+		expect(JSON.stringify(seen[2])).toContain('abc-private');
+		expect(pages).toEqual(Array(4).fill('app.ts'));
+	}
+});
+
+test('caught or concurrent codemode denials stop nested and direct calls without leaking host errors', async () => {
+	for (const args of ["{path:'other.ts'}", "{path:'app.ts',offset:-1}", "{path:'app.ts'}"]) {
+		let reads = 0;
+		const code = `await Promise.allSettled([tools.read(${args}), tools.read({path:'app.ts'})]); return 'ok'`;
+		const result = await runWorker(provider([[script(code), readCall()], [report]]), selection, assignment,
+			async () => { reads++; throw Error('private reason'); }, budget(signal), () => {}, undefined, undefined, undefined, undefined, scriptsEnabled);
+		expect(result).toMatchObject({ status: 'blocked', requests: 1 });
+		expect(result.report).not.toContain('private reason');
+		expect(reads).toBe(args === "{path:'app.ts'}" ? 1 : 0);
+	}
+});
+
+test('codemode is absent when inactive or following up, and revocation blocks a pending script', async () => {
+	for (const mode of ['inactive', 'history', 'revoked']) {
+		const seen: Context[] = [];
+		let enabled = mode !== 'inactive';
+		const result = await runWorker(provider([[script('return 1')], [report]], seen), selection, assignment, async () => '',
+			budget(signal), (_, activity) => { if (activity === 'Waiting for model') enabled = false; }, undefined, undefined,
+			mode === 'history' ? 'earlier report' : undefined, undefined, { codemode: () => enabled });
+		expect(getCurrentTools(seen[0]!.messages).map(t => t.name)).toEqual(mode === 'history' ? [] : mode === 'inactive' ? ['read'] : ['read', 'codemode']);
+		expect(result).toMatchObject({ status: 'blocked', calls: 0, requests: 1 });
+	}
+});
+
+test('implementation scripts cannot expand write scope, enable bash, bypass validation or call parent tools', async () => {
+	for (const [code, shell] of [
+		[`await tools.edit({path:'other.ts', edits:[{oldText:'a',newText:'b'}]})`, false],
+		[`await tools.bash({command:'check'})`, false],
+		[`await tools.bash({command:'check', timeout:301})`, true],
+		[`await tools.ralph_delegate({})`, false],
+		[`await tools.codemode({code:'return 1'})`, false],
+		[`await tools.ralph_todo({action:'next'})`, false]
+	] as const) {
+		let invoked = false;
+		const bash = shell ? async () => { invoked = true; return ''; } : undefined;
+		const result = await runWorker(provider([[script(code)], [report]]), selection,
+			{ ...assignment, role: 'implement', writes: assignment.files }, async () => '', budget(signal), () => {},
+			() => { invoked = true; }, undefined, undefined, undefined, { ...scriptsEnabled, bash });
+		expect(result).toMatchObject({ status: 'blocked', requests: 1 });
+		expect(invoked).toBeFalse();
+	}
+});
+
+test('worker codemode cancels an abandoned host call and refuses the report', async () => {
+	let stopped = false;
+	const result = await runWorker(provider([[script("void tools.read({path:'app.ts'}); return 'done'")], [report]]), selection, assignment,
+		async (_, __, callSignal) => new Promise<string>(resolve => {
+			callSignal.addEventListener('abort', () => { stopped = true; resolve('late'); });
+		}), budget(signal), () => {}, undefined, undefined, undefined, undefined, scriptsEnabled);
+	expect(result).toMatchObject({ status: 'blocked', requests: 1 });
+	expect(stopped).toBeTrue();
+});
+
 test('Pi sessions supply distinct in-memory branches and steering reaches only the selected worker once', async () => {
 	const sessions = [new WorkerSession(selection), new WorkerSession(selection)];
 	const seen: Context[][] = [[], []];
@@ -180,7 +260,7 @@ test('a read-heavy implementation fits a large token budget, preserves evidence 
 			expect(edits).toEqual([]);
 		} else {
 			expect(result).toMatchObject({ status: 'reported', calls: 11, requests: 3 });
-			expect(edits).toEqual([['app.ts', 'old', 'new']]);
+			expect(edits).toEqual([['app.ts', 'old', 'new', signal]]);
 			const last = JSON.stringify(seen[2]);
 			expect(Buffer.byteLength(last)).toBeGreaterThan(64_000);
 			for (const text of ['Page 1\\n', 'Page 10\\n', 'Read only.', 'Where is main?', 'Applied to the private candidate']) {

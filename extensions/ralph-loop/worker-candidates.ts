@@ -4,7 +4,7 @@ import type { Deadline } from './delegation.ts';
 import { workerReadLimit, type WorkerRead } from './worker-read.ts';
 import type { WorkerEdit } from './worker-runner.ts';
 
-type PrivateEdit = (root: string, file: string, change: Change, edit: { oldText: string; newText: string }, check: () => void) => Promise<void>;
+type PrivateEdit = (root: string, file: string, change: Change, edit: { oldText: string; newText: string }, check: () => void, signal: AbortSignal) => Promise<void>;
 
 export async function prepareImplementation(base: Base, scope: Scope, reader: WorkerRead, deadline: Deadline, apply: PrivateEdit) {
 	deadline.check();
@@ -39,7 +39,7 @@ export async function prepareImplementation(base: Base, scope: Scope, reader: Wo
 		pages.set(path, authorized);
 		return text.slice(0, 8000);
 	};
-	const edit: WorkerEdit = async (path, oldText, newText) => {
+	const edit: WorkerEdit = async (path, oldText, newText, signal = deadline.signal) => {
 		const authorized = pages.get(path);
 		if (workspace.inputs.get(path) !== undefined && ![...authorized?.values() ?? []].some(page => page.includes(oldText))) {
 			throw Error('Read the complete target before editing');
@@ -47,7 +47,8 @@ export async function prepareImplementation(base: Base, scope: Scope, reader: Wo
 		editBytes += Buffer.byteLength(oldText) + Buffer.byteLength(newText);
 		if (editBytes > 256_000) throw Error('Private edit history limit reached');
 		const { file, change, verify } = workspace.planEdit(path, oldText, newText);
-		await apply(workspace.isolated, file, change, { oldText, newText }, () => verify(change.before));
+		await apply(workspace.isolated, file, change, { oldText, newText }, () => verify(change.before), signal);
+		signal.throwIfAborted();
 		verify(change.after);
 		for (const [offset, page] of authorized ?? []) authorized!.set(offset, page.replace(oldText, () => newText).slice(0, 8000));
 		const edits = changes.get(path) ?? [];

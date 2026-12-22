@@ -934,7 +934,9 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect(sess.sessionManager.getEntries().some(e => e.type === 'custom' && e.customType === 'ralph-loop-state')).toBeFalse();
 	}, 12000);
 
-	for (const mode of ['enabled', 'disabled in Pi', 'read-only', 'denied']) test('worker bash: ' + mode, async () => {
+	for (const mode of ['enabled', 'disabled in Pi', 'read-only', 'denied', 'codemode', 'codemode denied']) test('worker bash: ' + mode, async () => {
+		const scripted = mode.startsWith('codemode');
+		const denied = mode.endsWith('denied');
 		const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
 		git('init', '-q');
 		await writeFile(join(projectDir, 'app.ts'), 'original\n');
@@ -946,35 +948,39 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		const script = [
 			toolCallResponder('ralph_delegate', { ...(implemented ? { role: 'implement', writes: ['app.ts'] } : { role: 'review' }),
 				files: ['app.ts'], question: 'Check the private copy.' }, 'worker'),
-			...(exposed ? [toolCallResponder('bash', { command: 'pwd; test -f app.ts; echo PRIVATE_CWD', timeout: 5 }, 'shell')] : []),
-			...(mode === 'denied' ? [] : [textResponder(JSON.stringify({ answer: 'OK', evidence: [], gaps: [], blocked: false }))]),
+			...(exposed ? [scripted ? toolCallResponder('codemode', {
+				code: `return await tools.bash({command: 'pwd; test -f app.ts; echo PRIVATE_CWD', timeout: 5}).catch(() => 'ignored')`
+			}, 'script') : toolCallResponder('bash', { command: 'pwd; test -f app.ts; echo PRIVATE_CWD', timeout: 5 }, 'shell')] : []),
+			...(denied ? [] : [textResponder(JSON.stringify({ answer: 'OK', evidence: [], gaps: [], blocked: false }))]),
 			textResponder('Done.')
 		];
 		endpoint = startMockEndpoint(script);
 		const calls: unknown[] = [];
 		const betterBash = (await import('../better-bash/index.ts')).default;
-		const sess = await workerSession({ patches: true, bash: true }, {}, api => {
+		const sess = await workerSession({ patches: true, bash: true, codemode: 'on' }, {}, api => {
 			const pi = api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI;
 			betterBash(pi);
 			pi.on('tool_call', event => {
 				if (event.toolName === 'bash') {
 					calls.push(event.parentToolCallId);
-					if (mode === 'denied') return { block: true, reason: 'PRIVATE_DENIAL' };
+					if (denied) return { block: true, reason: 'PRIVATE_DENIAL' };
 				}
 			});
 		});
+		if (scripted) sess.setActiveToolsByName([...sess.getActiveToolNames(), 'codemode']);
 		if (mode === 'disabled in Pi') sess.setActiveToolsByName(sess.getActiveToolNames().filter(n => n !== 'bash'));
 		await sess.prompt('Use a worker.');
 		await sess.waitForIdle();
 		expect(endpoint.requests).toHaveLength(script.length);
 		const names = endpoint.requests[1]!.body.tools?.map(t => (t.function as { name: string }).name);
 		expect(names?.includes('bash')).toBe(exposed);
+		expect(names?.includes('codemode')).toBe(scripted);
 		expect(calls).toEqual(exposed ? ['worker'] : []);
-		if (mode === 'enabled') expect(requestText(endpoint.requests[2]!)).toContain('/worktrees/');
+		if (exposed && !denied) expect(requestText(endpoint.requests[2]!)).toContain('/worktrees/');
 		const parent = requestText(endpoint.requests.at(-1)!);
 		expect(parent).not.toContain('PRIVATE_CWD');
 		expect(parent).not.toContain('PRIVATE_DENIAL');
-		if (mode === 'denied') expect(parent).toContain('blocked');
+		if (denied) expect(parent).toContain('blocked');
 		expect(git('status', '--porcelain')).toBe('');
 	});
 
@@ -1007,7 +1013,8 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect(requestText(endpoint.requests[3]!)).not.toContain('SKILL_BODY');
 	});
 
-	for (const replacement of [false, true]) test('a worker edit needs inspection and explicit acceptance; only parent verifies and completes (better-edit: ' + replacement + ')', async () => {
+	for (const editor of ['builtin', 'better-edit', 'codemode']) test('a worker edit needs inspection and explicit acceptance; only parent verifies and completes: ' + editor, async () => {
+		const scripted = editor === 'codemode';
 		const file = join(projectDir, 'app.ts');
 		await writeFile(file, 'export const value = 1;\n');
 		const git = (...args: string[]) => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
@@ -1023,8 +1030,10 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		endpoint = startMockEndpoint([
 			toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
 			toolCallResponder('ralph_delegate', { role: 'implement', files: ['app.ts'], writes: ['app.ts'], question: 'Set value to 2.' }, 'call_patch'),
-			toolCallResponder('read', { path: 'app.ts' }, 'call_read'),
-			toolCallResponder('edit', { path: 'app.ts', edits: [{ oldText: '1;', newText: '2;' }] }, 'call_edit'),
+			scripted ? toolCallResponder('codemode', { code: `return await tools.read({path: 'app.ts'})` }, 'script_read')
+				: toolCallResponder('read', { path: 'app.ts' }, 'call_read'),
+			scripted ? toolCallResponder('codemode', { code: `return await tools.edit({path:'app.ts', edits:[{oldText:'1;', newText:'2;'}]})` }, 'script_edit')
+				: toolCallResponder('edit', { path: 'app.ts', edits: [{ oldText: '1;', newText: '2;' }] }, 'call_edit'),
 			textResponder(report),
 			review('accept', 'call_early'),
 			review('inspect', 'call_inspect'),
@@ -1033,19 +1042,20 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			toolCallResponder('ralph_todo', { action: 'complete', task: '1', note: 'Verified value with grep.' }, 'call_done'),
 			textResponder('Verified by parent.')
 		]);
-		const betterEdit = replacement ? (await import('../better-edit/index.ts')).default : undefined;
+		const betterEdit = editor !== 'builtin' ? (await import('../better-edit/index.ts')).default : undefined;
 		const edits: unknown[] = [];
-		const sess = await workerSession({ patches: true }, { cycleOn: 'budget' }, api => {
+		const sess = await workerSession({ patches: true, codemode: 'on' }, { cycleOn: 'budget' }, api => {
 			const pi = api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI;
 			betterEdit?.(pi);
 			pi.on('tool_call', event => {
 				if (event.toolName === 'edit') edits.push([event.parentToolCallId, event.input.path]);
 			});
 		});
+		if (scripted) sess.setActiveToolsByName([...sess.getActiveToolNames(), 'codemode']);
 		await sess.prompt('/ralph start');
 		await waitFor(() => endpoint!.requests.length >= 11, 'parent verification');
 		expect(edits).toEqual([['call_patch', expect.stringContaining('/worktrees/')], ['call_accept', file]]);
-		expect(endpoint.requests[2]!.body.tools?.map(t => (t.function as {name: string}).name)).toEqual(['read', 'edit']);
+		expect(endpoint.requests[2]!.body.tools?.map(t => (t.function as {name: string}).name)).toEqual(scripted ? ['read', 'edit', 'codemode'] : ['read', 'edit']);
 		expect(requestText(endpoint.requests[5]!)).toContain('No checkout changes');
 		expect(requestText(endpoint.requests[6]!)).toContain('Inspect the diff');
 		expect(requestText(endpoint.requests[7]!)).toContain('+export const value = 2;');
@@ -1093,7 +1103,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			const script = [toolCallResponder('ralph_todo', { action: 'next' }, 'next')];
 			if (kind === 'direct') {
 				script.push(toolCallResponder('ralph_delegate', assignment, 'worker'),
-					toolCallResponder('read', { path: 'form.ts' }, 'read'),
+					toolCallResponder('codemode', { code: `return await tools.read({path:'form.ts'})` }, 'script_read'),
 					textResponder(JSON.stringify({ answer: '320', evidence: ['form.ts'], gaps: [], blocked: false })));
 			} else {
 				const prefix = kind === 'mixed' ? 'text(await tools.read({path: "form.ts"}));'
@@ -1118,7 +1128,10 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			expect(declared?.includes('ralph_delegate')).toBe(kind !== 'disabled');
 			expect(sess.getCallableToolNames()).not.toContain('ralph_delegate');
 			expect(endpoint.requests.filter(req => requestText(req).includes('disposable Ralph worker'))).toHaveLength(kind === 'direct' ? 2 : 0);
-			if (kind === 'direct') expect(last).toContain('reported');
+			if (kind === 'direct') {
+				expect(requestText(endpoint.requests[3]!)).toContain('const width = 320;');
+				expect(last).toContain('reported');
+			}
 			else if (kind === 'computation') expect(last).toContain('320');
 			else if (kind === 'script error') expect(last).toContain('parent error');
 			else {

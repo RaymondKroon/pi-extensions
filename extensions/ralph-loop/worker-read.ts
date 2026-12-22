@@ -236,6 +236,7 @@ export function permissionReader(pi: Host & Pick<ExtensionAPI, 'on'>, ctx: Exten
 			// Serialize nested reads: while one is in flight its event is the
 			// only candidate, so the fence never matches a foreign call.
 			await before;
+			signal.throwIfAborted();
 			pending.push({ absolute: file.absolute, offset, limit, stamp: file.stamp, gate });
 			try {
 				const reply = await nested.executeTool('read', { path: file.absolute, offset, limit }, { signal: AbortSignal.any([signal, gate.signal]) });

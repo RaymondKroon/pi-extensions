@@ -8,10 +8,12 @@ import { WORKER_PAGE_LINES, workerReadLimit, workspacePath, type WorkerRead } fr
 import type { WorkerTranscript } from './worker-transcripts.ts';
 import { WorkerSession } from './worker-session.ts';
 import { workerContextError } from './worker-context.ts';
+import { workerCodemode } from './worker-codemode.ts';
 
 export type Assignment = { role: Role; question: string; constraints: string; files: string[]; writes?: string[] };
-export type WorkerBash = (command: string, timeout: number) => Promise<string>;
-export type WorkerEdit = (path: string, oldText: string, newText: string) => void | Promise<void>;
+export type WorkerBash = (command: string, timeout: number, signal: AbortSignal) => Promise<string>;
+export type WorkerEdit = (path: string, oldText: string, newText: string, signal?: AbortSignal) => void | Promise<void>;
+type WorkerExtras = { skills?: Skill[]; bash?: WorkerBash; codemode?: () => boolean };
 export type Selection = ReturnType<typeof resolveWorkerModel> & { threshold?: number };
 export type WorkerUsage = { requests: number; calls: number; tokens: number | null; cost: number | null };
 export type WorkerResult = WorkerUsage & {
@@ -99,7 +101,8 @@ export interface WorkerObserver {
 export async function runWorker(
 	registry: Pick<ExtensionContext['modelRegistry'], 'streamSimple'>,
 	selection: Selection, assignment: Assignment, read: WorkerRead,
-	deadline: Deadline, progress: (usage: WorkerUsage, activity: string) => void, edit?: WorkerEdit, observer?: WorkerObserver, history?: string, cycling?: Cycling, skills: Skill[] = [], bash?: WorkerBash
+	deadline: Deadline, progress: (usage: WorkerUsage, activity: string) => void, edit?: WorkerEdit, observer?: WorkerObserver, history?: string, cycling?: Cycling,
+	{ skills = [], bash, codemode }: WorkerExtras = {}
 ): Promise<WorkerResult> {
 	const { signal } = deadline;
 	const { model, thinking, name } = selection;
@@ -119,9 +122,9 @@ export async function runWorker(
 	// Core validates before execute. Classify sequential read failures locally;
 	// never send the host's raw errors or model-supplied arguments to the parent.
 	let readFailure: string | undefined;
-	const reader: AgentTool<typeof readTool.parameters> = {
+	const reader = (script: boolean): AgentTool<typeof readTool.parameters> => ({
 		...readTool, label: 'Read',
-		async execute(callId, { path, offset = 1, limit: requested }) {
+		async execute(callId, { path, offset = 1, limit: requested }, callSignal = signal) {
 			deadline.check();
 			if (checkpointing) throw Error('Checkpoint in progress');
 			if (!assignment.files.includes(path) && !skills.some(skill => skill.filePath === path)) {
@@ -135,9 +138,12 @@ export async function runWorker(
 			deadline.check();
 			// Always perform the authorized read. Only collapse an exact repeat of
 			// the same page, with its earlier full result still in the transcript.
-			const raw = await read(path, offset, signal, limit);
+			const raw = await read(path, offset, callSignal, limit);
 			deadline.check();
 			const text = raw.length <= 8100 ? raw : `${raw.slice(0, 8000)}\n[truncated]`;
+			// A script cannot follow transcript references, and its filtered output
+			// is not evidence that the worker model has seen this entire page.
+			if (script) return textResult(text);
 			const key = JSON.stringify([path, offset, limit]);
 			const earlier = earlierReads.get(key);
 			if (earlier?.text === text) {
@@ -148,7 +154,7 @@ export async function runWorker(
 			earlierReads.set(key, { callId, text });
 			return textResult(text);
 		}
-	};
+	});
 	const editor: AgentTool<typeof editTool.parameters> = {
 		...editTool, label: 'Edit candidate',
 		prepareArguments(args) {
@@ -159,7 +165,7 @@ export async function runWorker(
 			}
 			return value as { path: string; edits: { oldText: string; newText: string }[] };
 		},
-		async execute(_, { path, edits }) {
+		async execute(_, { path, edits }, callSignal = signal) {
 			deadline.check();
 			if (checkpointing || !edit || !assignment.writes?.includes(path) || !assignment.files.includes(path)) throw Error('Unassigned edit');
 			usage.calls++;
@@ -167,13 +173,15 @@ export async function runWorker(
 			deadline.check();
 			for (const { oldText, newText } of edits) {
 				deadline.check();
-				await edit(path, oldText, newText);
+				callSignal.throwIfAborted();
+				await edit(path, oldText, newText, callSignal);
 				observer?.note?.(`Applied to private candidate · ${oldText.length} → ${newText.length} characters`);
 			}
 			return textResult('Applied to the private candidate, not the user checkout.');
 		}
 	};
-	const tools: AgentTool[] = history !== undefined ? [] : edit ? [reader, editor] : [reader];
+	const tools: AgentTool[] = history !== undefined ? [] : [reader(false)];
+	if (edit) tools.push(editor);
 	if (bash && edit && assignment.role === 'implement' && history === undefined) {
 		const parameters = Type.Object({
 			command: Type.String({ minLength: 1, maxLength: 8000 }),
@@ -182,17 +190,27 @@ export async function runWorker(
 		const shell: AgentTool<typeof parameters> = {
 			name: 'bash', label: 'Worker bash', parameters,
 			description: 'Run a foreground check in your private sparse copy, which contains only assigned files. Stay inside it. No background jobs or changes outside scope. Use edit for changes. Timeout in seconds (default 30).',
-			async execute(_, { command, timeout = 30 }) {
+			async execute(_, { command, timeout = 30 }, callSignal = signal) {
 				deadline.check();
 				if (checkpointing) throw Error('Checkpoint in progress');
 				usage.calls++;
 				progress({ ...usage }, 'Running bash');
-				const result = await bash(command, timeout);
+				const result = await bash(command, timeout, callSignal);
 				deadline.check();
 				return textResult(result);
 			}
 		};
 		tools.push(shell);
+	}
+	if (history === undefined && codemode?.()) {
+		const nested = tools.map(tool => tool.name === 'read' ? reader(true) : tool);
+		tools.push(workerCodemode(nested, () => {
+			deadline.check();
+			if (checkpointing || !codemode()) throw Error('Worker codemode unavailable');
+		}, () => {
+			usage.calls++;
+			progress({ ...usage }, 'Running codemode');
+		}));
 	}
 	observer?.loadout?.(tools.map(tool => tool.name), history === undefined ? skills.map(skill => skill.name) : []);
 	let failure = 'Worker request failed';
@@ -299,10 +317,10 @@ export async function runWorker(
 					messages.push(instruction);
 					context = { ...context, messages };
 					// Keep edit confirmations and earlier evidence. Trim only as
-					// many of the newest read pages as necessary, preserving IDs.
+					// many recent read or script results as necessary, preserving IDs.
 					for (let i = messages.length - 1; i >= 0; i--) {
 						const m = messages[i]!;
-						if (m.role !== 'toolResult' || m.toolName !== 'read') continue;
+						if (m.role !== 'toolResult' || (m.toolName !== 'read' && m.toolName !== 'codemode')) continue;
 						if (!workerContextError(context, window, replyTokens, 1)) break;
 						const excerpt = m.content.map(p => p.type === 'text' ? p.text : '').join('');
 						if (excerpt.length > 256) messages[i] = { ...m, content: [{ type: 'text', text: excerpt.slice(0, 160) + ' [budget truncated; re-read as needed]' }] };

@@ -5,6 +5,7 @@
     "": {
       "name": "ralph-loop-extension",
       "dependencies": {
+        "@earendil-works/pi-codemode": "1.10.0",
         "handlebars": "^4.7.9",
       },
       "devDependencies": {
