@@ -163,6 +163,22 @@ test('opting into Zellij mid-run attaches once, shows prior activity and detache
 	} finally { slot.release(); }
 });
 
+test('worker metadata fits compact rows and expands to every worker and skill', () => {
+	const loadouts = [1, 2, 3, 4].map(id => ({
+		id, model: 'provider/model', thinking: 'high', tools: ['read', 'edit', 'bash'], skills: ['search', 'docs\x1b[2J']
+	}));
+	const compact = workerResultComponent('Hidden report', 'Running', false, [], loadouts);
+	const lines = compact.render(40);
+	expect(lines.every(line => visibleWidth(line) <= 40)).toBeTrue();
+	expect(lines.join('\n')).toContain('tools: read, edit, bash');
+	expect(lines.join('\n')).toContain('skills: search, docs');
+	expect(lines.join('\n')).not.toMatch(/Hidden report|\x1b\[2J/);
+	expect(lines.at(-1)).toContain('+1 more worker');
+	const expanded = workerResultComponent('Report', 'Done', true, [], loadouts).render(120).join('\n');
+	expect(expanded).toContain('#4 provider/model · reasoning: high · tools: read, edit, bash · skills: search, docs');
+	expect(expanded).toContain('Report');
+});
+
 test('compact rows are bounded, sanitized and never quote worker text or setup errors', () => {
 	const slot = new WorkerPool().reserve(settings(), 'test', {}, () => {});
 	try {

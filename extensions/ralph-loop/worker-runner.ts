@@ -91,6 +91,7 @@ export interface Cycling {
 export interface WorkerObserver {
 	readonly session?: WorkerSession;
 	readonly transcript?: WorkerTranscript;
+	loadout?(tools: string[], skills: string[]): void;
 	note?(text: string): void;
 	streaming?(activity: string): void;
 }
@@ -193,6 +194,7 @@ export async function runWorker(
 		};
 		tools.push(shell);
 	}
+	observer?.loadout?.(tools.map(tool => tool.name), history === undefined ? skills.map(skill => skill.name) : []);
 	let failure = 'Worker request failed';
 	let pending = false;
 	let blocked = false;

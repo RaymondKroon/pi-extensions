@@ -888,10 +888,13 @@ describe('delegation lifecycle', () => {
 		expect(updates.some(text => text.includes('#1 1 req · investigate') && text.includes('Find main'))).toBeTrue();
 		expect(updates[0]).toContain('#2 0 req');
 		expect(updates[0]).toContain('/ralph workers');
+		expect(updates.some(text => text.includes('#1 p/m · reasoning: off · tools: read · skills: none'))).toBeTrue();
 		reply();
 		const result = await run;
 		expect(render(result)).toContain('1 reported · 1 failed · ctrl+o details');
 		expect(render(result)).toContain('#2 0 req · Context limit');
+		expect(render(result)).toContain('#1 p/m · reasoning: off · tools: read · skills: none');
+		expect(render(result, true)).toContain('#2 p/m · reasoning: off · tools: read · skills: none');
 		expect(render(result)).not.toContain('stale answer');
 		expect(render(result, true)).toContain('stale answer');
 		expect(render(result, true)).toContain('estimated');

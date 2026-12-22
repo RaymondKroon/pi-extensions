@@ -1,6 +1,6 @@
 import type { AgentToolUpdateCallback } from '@earendil-works/pi-agent-core';
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, Skill } from '@earendil-works/pi-coding-agent';
-import { Text, truncateToWidth } from '@earendil-works/pi-tui';
+import { Text, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
 import { Type, type Static } from 'typebox';
 import { ApprovalBarrier, type Answer } from './worker-approvals.ts';
 import { Backlog } from './backlog.ts';
@@ -89,6 +89,7 @@ interface Job {
 	tracking: ReturnType<WorkerMonitor['start']>;
 	label: string;
 	candidate?: Candidate;
+	loadout?: WorkerLoadout;
 }
 
 interface Parent {
@@ -103,11 +104,39 @@ interface Parent {
 	openTranscript?(id: number, role: Assignment['role']): WorkerTranscript | undefined;
 }
 
-export function workerResultComponent(text: string, summary: string | undefined, expanded: boolean, previews: string[] = []) {
-	if (expanded) return new Text(workerTerminalText(text), 0, 0);
-	const lines = [summary ?? text.split('\n', 1)[0] ?? '', ...previews.slice(0, 3)]
-		.map(line => workerTerminalText(line).replaceAll('\n', ' '));
-	return { invalidate() {}, render: (width: number) => lines.map(line => truncateToWidth(line, width)) };
+type WorkerLoadout = { id: number; model: string; thinking: string; tools: string[]; skills: string[] };
+
+export function workerResultComponent(text: string, summary: string | undefined, expanded: boolean,
+	previews: string[] = [], loadouts: WorkerLoadout[] = []) {
+	const singleLine = (line: string) => workerTerminalText(line).replaceAll('\n', ' ');
+	const metadata = (expanded ? loadouts : loadouts.slice(0, 3)).map(({ id, model, thinking, tools, skills }) => [
+		`#${id} ${model}`, `reasoning: ${thinking}`, `tools: ${tools.join(', ') || 'none'}`, `skills: ${skills.join(', ') || 'none'}`
+	].map(singleLine));
+	if (expanded) {
+		const lines = metadata.map(fields => fields.join(' · '));
+		return new Text([...lines, workerTerminalText(text)].join('\n'), 0, 0);
+	}
+	const lines = [summary ?? text.split('\n', 1)[0] ?? '', ...previews.slice(0, 3)].map(singleLine);
+	return {
+		invalidate() {},
+		render(width: number) {
+			const rows = [...lines];
+			for (const [worker, ...fields] of metadata) {
+				let row = worker;
+				for (const field of fields) {
+					const joined = `${row} · ${field}`;
+					if (visibleWidth(joined) <= width) row = joined;
+					else {
+						rows.push(row);
+						row = `  ${field}`;
+					}
+				}
+				rows.push(row);
+			}
+			if (loadouts.length > metadata.length) rows.push(`+${loadouts.length - metadata.length} more workers`);
+			return rows.map(line => truncateToWidth(line, width));
+		}
+	};
 }
 
 export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new WorkerPool()) {
@@ -124,7 +153,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 	const nestedCalls = new Map<string, number>();
 	let applying: { id: string; abort: AbortController } | undefined;
 	let generation = 0;
-	type Output = { content: { type: 'text'; text: string }[]; details: { summary?: string; results?: (WorkerResult | undefined)[]; previews?: string[] } };
+	type Output = { content: { type: 'text'; text: string }[]; details: { summary?: string; results?: (WorkerResult | undefined)[]; previews?: string[]; loadouts?: WorkerLoadout[] } };
 	type Resume = (answers: Answer[], id: string, ctx: ExtensionToolContext, signal?: AbortSignal, update?: AgentToolUpdateCallback<unknown>) => Promise<Output>;
 	let pending: { resume: Resume; revalidate: () => void } | undefined;
 	// Advisory only: event hooks lack executeTool. Check host metadata and
@@ -156,11 +185,13 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 			name: DELEGATE, label: 'Ralph worker', executionMode: 'sequential', exposure: 'model-only',
 			renderCall: (_args, theme) => new Text(theme.fg('toolTitle', theme.bold('Ralph workers')), 0, 0),
 			renderResult: (result, { expanded }, _theme, context) => {
-				const { summary, previews, results } = (result.details ?? {}) as { summary?: string; previews?: string[]; results?: WorkerResult[] };
-				const hint = summary && previews?.length ? context.keyText?.('app.tools.expand') : '';
+				const { summary, previews, results, loadouts } = (result.details ?? {}) as {
+					summary?: string; previews?: string[]; results?: WorkerResult[]; loadouts?: WorkerLoadout[];
+				};
+				const hint = summary && (previews?.length || loadouts?.length) ? context.keyText?.('app.tools.expand') : '';
 				const title = [summary, hint && `${hint} details`, results?.length && 'Alt+W session'].filter(Boolean).join(' · ');
 				return workerResultComponent(result.content.map(block => block.type === 'text' ? block.text : '').join('\n'),
-					title || undefined, expanded, previews);
+					title || undefined, expanded, previews, loadouts);
 			},
 			description: `Call directly, never through codemode or another tool. Read example: ${readExample}
 Run: every assignment requires role, question and files. Locate 1–16 exact workspace-relative text paths per worker. No dotfiles or hidden directories. Include constraints in question. For investigate/review never pass task, dependsOn, resources, independent or writes. Add independent assignments in additional, each with its own files. Excess work is skipped, not queued.
@@ -257,6 +288,7 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 				let mutation = Promise.resolve();
 				let shellDone = Promise.resolve();
 				const jobs = new Map<number, Job>();
+				const loadouts = () => [...jobs.values()].flatMap(job => job.loadout ?? []);
 				const lines = assignments.map(() => '');
 				const results: (WorkerResult | undefined)[] = [];
 				const start = Date.now();
@@ -300,7 +332,7 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 						const header = `${running} · ${started} · ${Date.now() - start}ms`;
 						const previews = [...jobs.values()].map(job => job.tracking.preview()).filter(line => line !== undefined);
 						onUpdate?.({ content: [{ type: 'text', text: [header, ...lines].join('\n') }],
-							details: { summary: `${running} · Alt+W session · /ralph workers · ${started}`, previews } });
+							details: { summary: `${running} · Alt+W session · /ralph workers · ${started}`, previews, loadouts: loadouts() } });
 					};
 					updateActivity();
 					update();
@@ -356,7 +388,13 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 									job.tracking.progress(usage, activity);
 									lines[i] = `${label} · ${activity} · ${usageLabel(usage)}`;
 									update();
-								}, workspace?.edit, job.tracking, undefined, {
+								}, workspace?.edit, {
+									...job.tracking,
+									loadout: (tools, skills) => {
+										job.loadout = { id: job.tracking.id, model: selection.name, thinking: selection.thinking, tools, skills };
+										update();
+									}
+								}, undefined, {
 									settings, approve: point => {
 										workspace?.resetPermissions();
 										return barrier.pause(i, point);
@@ -441,7 +479,7 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 							counts.set(status, (counts.get(status) ?? 0) + 1);
 						}
 						const summary = [...counts].map(([status, count]) => `${count} ${status}`).join(' · ');
-						return { content: [{ type: 'text', text: lines.join('\n') }], details: { results, summary, previews } };
+						return { content: [{ type: 'text', text: lines.join('\n') }], details: { results, summary, previews, loadouts: loadouts() } };
 					};
 					const validate = (continuing?: Set<number>) => {
 						if (abandoned || generation !== epoch || ctx.cwd !== originalCwd || !parent.settings().enabled ||
@@ -473,7 +511,7 @@ Candidates: supply only action and handle. Inspect before accepting, then run ch
 								// original assignment. Only unwind this barrier's workspaces.
 								try { validate(); } catch { abort(); }
 							} };
-							return { content: [{ type: 'text', text: summary + '\n' + JSON.stringify(points) }], details: { summary } };
+							return { content: [{ type: 'text', text: summary + '\n' + JSON.stringify(points) }], details: { summary, loadouts: loadouts() } };
 						} catch (error) {
 							abort();
 							throw error;
