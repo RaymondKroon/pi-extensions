@@ -42,7 +42,7 @@ You are executing the goal: keep the plan honest; add or adjust tasks to the pla
 {{/if}}
 {{#if resumePacket}}
 {{resumePacket}}
-Check the named files and findings against the worktree, then continue from the checkpoint.
+Start with the checkpoint’s next step. Check what changed since handoff and verify relevant findings with targeted reads or tests. Do not repeat the whole survey.
 {{else}}
 Call ralph_todo with action "next" to get the next open task{{categoryScope}}.
 {{/if}}

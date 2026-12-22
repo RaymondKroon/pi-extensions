@@ -806,6 +806,7 @@ describe('delegation lifecycle', () => {
 		}
 		const output = await decide(decisions.reverse());
 		expect(output.match(/reported/g)).toHaveLength(2);
+		expect(seen[0]).toContain('read only the ranges needed');
 		expect(seen.filter(p => p.includes('focus-0'))).toHaveLength(1);
 		expect(seen.filter(p => p.includes('focus-1'))).toHaveLength(1);
 		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 2 } });
@@ -971,19 +972,32 @@ describe('delegation lifecycle', () => {
 		} finally { view.dispose(); }
 	});
 
-	for (const parallel of [true, false]) test('parent parallel planning guidance follows worker permissions: ' + parallel, async () => {
-		const { fake, ui } = await workerLoop(parallel);
+	async function parentPrompt(fake: ReturnType<typeof createFakePi>, ui: FakeCtx) {
 		const prompt = await fake.fire('before_agent_start', ui.ctx, { systemPrompt: 'BASE' }) as { systemPrompt: string };
-		expect(prompt.systemPrompt.includes('one ralph_delegate call using additional')).toBe(parallel);
-		expect(prompt.systemPrompt).not.toContain('Prefer eligible parallel implementation');
-		if (parallel) {
-			expect(prompt.systemPrompt).toContain('Before editing each nontrivial task');
-			expect(prompt.systemPrompt).toContain('Verify results yourself');
-		}
+		return prompt.systemPrompt;
+	}
+
+	for (const parallel of [true, false]) test('active research guidance follows worker permissions: ' + parallel, async () => {
+		const { fake, ui, state } = await workerLoop(parallel);
+		const prompt = await parentPrompt(fake, ui);
+		expect(prompt).toContain('Keep small lookups local');
+		expect(prompt).toContain('prefer ralph_delegate (role investigate) before reading');
+		expect(prompt).toContain('select with ralph_todo next');
+		expect(prompt).toContain('path:symbol evidence and gaps');
+		expect(prompt).toContain('Verify results yourself with focused reads and tests');
+		expect(prompt).toContain('do not retry or split it without user approval');
+		expect(prompt.includes('one ralph_delegate call using additional, not separate calls')).toBe(parallel);
+		expect(prompt.includes('one worker at a time; omit additional')).toBe(!parallel);
+		expect(prompt.includes('Before editing each nontrivial task')).toBe(parallel);
+		expect(prompt).not.toContain('Prefer eligible parallel implementation');
+		expect(state()).not.toHaveProperty('workerLaunches');
+		await fake.commands.get('ralph')!.handler('pause', ui.ctx);
+		expect(await parentPrompt(fake, ui)).not.toContain('ralph_delegate');
 	});
 
 	test('disabled sessions do not register or prompt for workers', async () => {
-		const { fake } = await freshLoop();
+		const { fake, ui } = await freshLoop();
+		expect(await parentPrompt(fake, ui)).not.toContain('ralph_delegate');
 		expect(fake.tools.has('ralph_delegate')).toBeFalse();
 		expect(fake.pi.getActiveTools()).not.toContain('ralph_delegate');
 		expect(fake.userMessages[0].text).not.toContain('ralph_delegate');
@@ -1063,8 +1077,12 @@ describe('delegation lifecycle', () => {
 
 	for (const review of [false, true]) test(`taskless goal work is phase-gated, bounded and cannot claim the goal (review: ${review})`, async () => {
 		const goal = '# ralph v2\n\nG "Build a menu" open\n' + (review ? '\nT 1 - "Render menu"\nD 1\n' : '');
-		const { call, reply, state } = await workerLoop(false, goal);
+		const { fake, ui, call, reply, state } = await workerLoop(false, goal);
 		const request = { ...params, role: review ? 'review' : 'investigate' };
+		const prompt = await parentPrompt(fake, ui);
+		expect(prompt).toContain(`prefer ralph_delegate (role ${request.role})`);
+		expect(prompt).toContain(review ? 'use review only' : 'use investigate only');
+		expect(prompt.includes('select with ralph_todo next')).toBe(!review);
 		await expect(call({ ...request, role: review ? 'investigate' : 'review' }, 'ralph_delegate')).rejects.toThrow('Select');
 		const run = call(request, 'ralph_delegate');
 		reply();
@@ -5051,6 +5069,7 @@ T 1 - "Port the routes."
 		const prompt = fake.userMessages[0].text;
 		expect(prompt).toContain('Goal checkpoint (iteration 1):');
 		expect(prompt).toContain('… (full note via ralph_goal show)');
+		expect(prompt).toContain('target fresh checks');
 		// The tail is out of the injected prompt; the full note stays on disk.
 		expect(prompt).not.toContain('tail-marker');
 	});
@@ -8148,6 +8167,7 @@ GB
 		const finish = fake.userMessages.at(-1)!.text;
 		expect(finish).toContain('action "checkpoint"');
 		expect(finish).toContain('exact next step');
+		expect(finish).toContain('verified path:symbol findings and unresolved questions');
 		expect(finish).not.toContain('so its body is self-contained');
 
 		// The fresh iteration's context note points at the checkpoint.

@@ -97,6 +97,23 @@ describe('prompt-template', () => {
 		}
 	});
 
+	test('parallel implementation guidance requires eligible task work, not goal review', () => {
+		for (const phase of ['planning', 'execution', 're-evaluation']) {
+			const prompt = renderPrompt('worker-guidance', { phase, parallel: true, implementation: true });
+			expect(prompt.includes('Prefer eligible parallel implementation')).toBe(phase !== 're-evaluation');
+			expect(prompt.includes('While the goal has no tasks, use investigate only')).toBe(phase === 'planning');
+			expect(prompt).toContain('one ralph_delegate call using additional');
+		}
+	});
+
+	test('task and goal checkpoints keep evidence for targeted follow-up', () => {
+		for (const isGoal of [true, false]) {
+			const text = renderPrompt('context-checkpoint', { isGoal });
+			expect(text).toContain('path:symbol findings');
+			expect(text).toContain('failed approaches and exact next step');
+		}
+	});
+
 	test('each loop phase renders only its instructions, with a single resume packet', () => {
 		for (const mode of ['tasks', 'auto', 'planning', 'execution', 're-evaluation']) {
 			for (const task of [true, false]) for (const dndMode of [true, false]) {
@@ -110,6 +127,7 @@ describe('prompt-template', () => {
 					closeStep: renderPrompt('close-step', { policy: 'task', task })
 				});
 				expect(text.match(/SELECTED_TASK/g)?.length ?? 0).toBe(execution ? 1 : 0);
+				expect(text.includes('verify relevant findings with targeted reads or tests')).toBe(execution);
 				expect(text.includes('Do Not Disturb is on')).toBe(dndMode);
 				expect(text.includes('stop working when the commit is made')).toBe(execution && task);
 				expect(text.includes('continue with the next open task')).toBe(execution && !task);

@@ -1174,7 +1174,8 @@ function goalBlock(goal: Goal, checkpointCapChars: number): string {
 	}
 	if (goal.checkpoint) {
 		lines.push(
-			`Goal checkpoint (iteration ${goal.checkpointIteration ?? '?'}): ${truncateCheckpoint(goal.checkpoint, checkpointCapChars, 'full note via ralph_goal show')}`
+			`Goal checkpoint (iteration ${goal.checkpointIteration ?? '?'}): ${truncateCheckpoint(goal.checkpoint, checkpointCapChars, 'full note via ralph_goal show')}`,
+			'Use these findings to target fresh checks, not as proof that a criterion passes.'
 		);
 	}
 	return lines.join('\n');
@@ -4778,13 +4779,12 @@ export default function (pi: ExtensionAPI) {
 		if (pausedForDraft()) {
 			return { systemPrompt: `${event.systemPrompt}\n\nRalph auto is paused for goal drafting. Stay in chat. Do not resume backlog work.` };
 		}
-		const parallelGuidance = workers.enabled && workers.parallel && workers.maxAgents > 1 && workerMode(state) === 'work'
-			? 'When planning, group genuinely independent tasks contiguously. Before editing each nontrivial task, look for useful parallel work. ' +
-				(workers.patches && state.cycleOn !== 'task' && state.commitPolicy !== 'task'
-					? 'Prefer eligible parallel implementation from a clean checkout before making local changes. If ineligible, use independent investigation or review. '
-					: 'Use independent investigation or review even when implementation must be serial. ') +
-				'Batch independent assignments in one ralph_delegate call using additional. Keep scopes small and respect permissions, dependencies and budgets. ' +
-				'Verify results yourself. Skip trivial work; if a real constraint prevents expected parallel work, briefly explain why.\n'
+		const workerGuidance = workers.enabled && workerMode(state) === 'work'
+			? renderPrompt('worker-guidance', {
+				phase: baselineGoalPhase(state),
+				parallel: workers.parallel && workers.maxAgents > 1,
+				implementation: workers.patches && state.cycleOn !== 'task' && state.commitPolicy !== 'task'
+			}) + '\n'
 			: '';
 		const decisionGuidance = dndOverride !== undefined
 			? `The user set Do Not Disturb ${dndOverride ? 'on' : 'off'} for this session. Follow this current decision guidance over earlier iteration prompts:\n${renderPrompt('decision-note', { dndMode: state.dndMode })}`
@@ -4805,7 +4805,7 @@ export default function (pi: ExtensionAPI) {
 				'then resume the ongoing work in the same context. Do not finish up merely because you answered. ' +
 				`Honor a user request to stop or pause. Saving a goal draft pauses auto work; stay in chat instead of continuing the task.\n` +
 				(state.commitPolicy === 'manual' ? 'Manual commit policy: leave commits to the user. Do not stage, commit or push.\n' : '') +
-				parallelGuidance + `\n${decisionGuidance}`
+				workerGuidance + `\n${decisionGuidance}`
 		};
 	});
 
