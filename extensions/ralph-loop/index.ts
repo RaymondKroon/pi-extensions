@@ -44,7 +44,7 @@ import { loadChecks, parseChecks, repoRoot, reviewIssues, reviewSummary, saveChe
 import { renderPrompt } from './prompt-template.ts';
 import { createDraftPreview, createGoalReview, type ReviewChoice } from './goal-review.ts';
 import { contextMeter, createRalphHome, type RalphDashboard, type RalphHome } from './ralph-home.ts';
-import { CONFIG_PANEL_HEIGHT, CONFIG_PANEL_WIDTH, createRalphSettings, contextModels } from './ralph-settings.ts';
+import { CONFIG_PANEL_HEIGHT, CONFIG_PANEL_WIDTH, createRalphSettings, contextModels, effectiveLabel } from './ralph-settings.ts';
 import { WorkerArchive } from './worker-archive.ts';
 import { workerView } from './worker-view.ts';
 import { WorkerPane } from './worker-zellij.ts';
@@ -5690,7 +5690,7 @@ export default function (pi: ExtensionAPI) {
 			},
 			{
 				id: 'contextThreshold',
-				label: 'Default (fallback)',
+				label: 'Default threshold',
 				description: 'Parent and worker context threshold for models without an explicit override.',
 				currentValue: contextThresholdLabel(contextThresholdFor(config, ctx)),
 				submenu: (currentValue, done) =>
@@ -5887,11 +5887,7 @@ export default function (pi: ExtensionAPI) {
 			},
 			{
 				id: 'contextModels', label: 'Model overrides', currentValue: '',
-				description: 'Search all models, edit a percentage or clear it to remove the override in this scope.',
-				submenu: (_, done) => contextModels(
-					ctx.modelRegistry.getAvailable().map(m => `${m.provider}/${m.id}`).filter(safeModel).sort(), configured(),
-					model => detail(thresholdPrefix + model), thresholdEditor,
-					(model, value) => change(thresholdPrefix + model, value), () => done())
+				description: 'The current model override appears first. Clear a percentage to remove it in this scope, or choose Add to search.'
 			},
 			...modelRows()
 		];
@@ -5902,10 +5898,10 @@ export default function (pi: ExtensionAPI) {
 			const found = resolvedValue(effectiveProfiles, thresholdPrefix + model);
 			const value = contextThresholdLabel(state?.enabled ? state.contextThreshold : contextThresholdFor(config, ctx));
 			// A restored loop can still be using its saved threshold rather than today's settings.
-			const source = !found || contextThresholdLabel(Number(found.value.slice(0, -1)) / 100) !== value
-				? 'Active loop'
-				: `${scopeNames[found.scope]} ${found.key === keyFor('contextThreshold') ? 'fallback' : 'model override'}`;
-			return { value, source, model: safeModel(model) ? model : '' };
+			const matches = found && contextThresholdLabel(Number(found.value.slice(0, -1)) / 100) === value;
+			const override = !!matches && found.key !== keyFor('contextThreshold');
+			const source = matches ? `${scopeNames[found.scope]} ${override ? 'model override' : 'fallback'}` : 'Active loop';
+			return { value, source, override, model: safeModel(model) ? model : '' };
 		};
 		const configured = () => [...new Set(Object.values(effectiveProfiles).flatMap(p => Object.keys(p)
 			.filter(k => k.startsWith(thresholdPrefix) && overrideValue(p, k) !== undefined)
@@ -5930,7 +5926,7 @@ export default function (pi: ExtensionAPI) {
 			if (item.id === 'scope' || item.id === 'contextModels') continue;
 			const description = Object.getOwnPropertyDescriptor(item, 'description');
 			Object.defineProperty(item, 'description', {
-				get: () => `In use: ${detail(item.id).inUse}. ${description?.get?.call(item) ?? description?.value ?? ''}`,
+				get: () => `${effectiveLabel(item.id, detail(item.id).inUse)}. ${description?.get?.call(item) ?? description?.value ?? ''}`,
 				configurable: true
 			});
 		}
@@ -5969,7 +5965,13 @@ export default function (pi: ExtensionAPI) {
 				}
 		};
 		return (theme: RalphViewTheme, onClose: () => void, requestRender: () => void, height: () => number) =>
-			createRalphSettings(items, theme, change, onClose, requestRender, height, detail, activeThreshold);
+			createRalphSettings(items, theme, change, onClose, requestRender, height, detail, {
+				activeThreshold,
+				openModels: (close, rows) => contextModels(
+					ctx.modelRegistry.getAvailable().map(m => `${m.provider}/${m.id}`).filter(safeModel).sort(), configured(),
+					model => detail(thresholdPrefix + model), thresholdEditor,
+					(model, value) => change(thresholdPrefix + model, value), close, modelConfigKey(ctx), rows)
+			});
 	};
 
 	const openConfig = async (ctx: ExtensionCommandContext) => {

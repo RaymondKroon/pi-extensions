@@ -11,6 +11,34 @@ test('additive model precedence and removal before default fallback', () => {
 	expect(get('p/b')?.scope).toBe('session');
 });
 
+test('model picker shows scroll direction and hidden counts, keeps selection on resize and can still add', () => {
+	const models = Array.from({ length: 15 }, (_, i) => `p/m${i}`);
+	let height = 10;
+	const view = contextModels([...models, 'p/new'], models, () => ({ saved: '70%', inUse: '70% (Directory)' }),
+		() => { throw Error('unexpected edit'); }, () => {}, () => {}, 'p/m14', () => height);
+	const text = () => {
+		const lines = view.render(42);
+		expect(lines.length).toBeLessThanOrEqual(height);
+		return lines.join('\n');
+	};
+	expect(text()).toContain('→ 70% current p/m14');
+	expect(text()).toContain('↓ 10 more · ↑↓ scroll');
+	for (let i = 0; i < 8; i++) view.handleInput('\x1b[B');
+	expect(text()).toContain('↑ 5 above · ↓ 5 more');
+	expect(text()).toContain('→ 70% p/m6');
+	height = 14;
+	expect(text()).toContain('→ 70% p/m6');
+	for (let i = 0; i < 7; i++) view.handleInput('\x1b[B');
+	expect(text()).toContain('↑ 6 above · ↑↓ scroll');
+	expect(text()).not.toContain('more');
+	expect(text()).toContain('→ 70% p/m13');
+	for (let i = 0; i < 14; i++) view.handleInput('\x1b[A');
+	view.handleInput('\r');
+	expect(text()).toContain('p/new');
+	view.handleInput('\x1b');
+	expect(text()).toContain('→ + Add model override');
+});
+
 test('model picker lists overrides first, searches available models and edits the chosen key', () => {
 	let saved: string[] = [];
 	const view = contextModels(['p/a', 'p/b', 'q/c'], ['p/a'], () => ({ saved: 'Unset', inUse: '50% (Global)' }),

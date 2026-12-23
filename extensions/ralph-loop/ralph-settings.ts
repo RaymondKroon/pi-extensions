@@ -7,11 +7,13 @@ import type { RalphViewTheme } from './view-kit.ts';
 
 export function contextModels(available: string[], configured: string[],
 	detail: (model: string) => { saved: string; inUse: string }, editor: NonNullable<SettingItem['submenu']>,
-	save: (model: string, value: string) => void, close: () => void) {
+	save: (model: string, value: string) => void, close: () => void,
+	current = '', height: () => number = () => 14) {
 	const search = new Input();
 	let adding = false, index = 0;
 	let edit: ReturnType<typeof editor> | undefined;
-	const rows = () => adding ? available.filter(m => !configured.includes(m) && m.toLowerCase().includes(search.getValue().toLowerCase())) : ['', ...configured];
+	const overrides = configured.includes(current) ? [current, '', ...configured.filter(m => m !== current)] : ['', ...configured];
+	const rows = () => adding ? available.filter(m => !configured.includes(m) && m.toLowerCase().includes(search.getValue().toLowerCase())) : overrides;
 	return {
 		invalidate() { edit?.invalidate(); search.invalidate(); },
 		render(width: number) {
@@ -20,15 +22,28 @@ export function contextModels(available: string[], configured: string[],
 			const info = model ? detail(model) : undefined;
 			const heading = info ? [model!, `Saved: ${info.saved} · In use: ${info.inUse}`] : [];
 			if (edit) return [...heading, ...edit.render(width)];
-			const start = Math.max(0, index - 5);
-			return [...(adding ? ['Search available models', ...search.render(width)] : ['Model overrides · Enter to edit']),
-				...models.slice(start, start + 7).map((m, i) => (start + i === index ? '→ ' : '  ') +
-					(m ? `${detail(m).inUse}  ${m}` : '+ Add model override')), ...heading];
+			const title = adding ? ['Search available models', ...search.render(width)]
+				: [`Model overrides (${configured.length}) · ↑↓ move · Enter`];
+			const room = height() - title.length;
+			// Reserve the same two detail lines even on Add so the list doesn't jump.
+			const capacity = Math.max(1, room - (room >= 5 ? 2 : 0));
+			const size = models.length > capacity ? Math.max(1, capacity - 1) : capacity;
+			const start = Math.max(0, Math.min(index - Math.floor(size / 2), models.length - size));
+			const below = Math.max(0, models.length - start - size);
+			const scroll = [start && `↑ ${start} above`, below && `↓ ${below} more`].filter(Boolean).join(' · ');
+			const lines = models.slice(start, start + size).map((m, i) => {
+				const cursor = start + i === index ? '→ ' : '  ';
+				if (!m) return cursor + '+ Add model override';
+				const [value, scope] = detail(m).inUse.split(' ');
+				const row = `${cursor}${value} ${m === current ? 'current ' : ''}${m}`;
+				return scope && visibleWidth(`${row} ${scope}`) <= width ? `${row} ${scope}` : row;
+			});
+			return [...title, ...(scroll ? [`${scroll} · ↑↓ scroll`] : []), ...lines, ...heading];
 		},
 		handleInput(data: string) {
 			if (edit) return edit.handleInput?.(data);
 			const models = rows();
-			if (matchesKey(data, Key.escape)) { if (!adding) return close(); adding = false; index = 0; }
+			if (matchesKey(data, Key.escape)) { if (!adding) return close(); adding = false; index = overrides.indexOf(''); }
 			else if (matchesKey(data, Key.up)) index = Math.max(0, index - 1);
 			else if (matchesKey(data, Key.down)) index = Math.max(0, Math.min(models.length - 1, index + 1));
 			else if (matchesKey(data, Key.enter)) {
@@ -44,6 +59,9 @@ export function contextModels(available: string[], configured: string[],
 		}
 	};
 }
+
+export const effectiveLabel = (id: string, value: string) =>
+	`${id === 'contextThreshold' ? 'Fallback' : 'In use'}: ${value}`;
 
 export const CONFIG_PANEL_WIDTH = 90;
 export const CONFIG_PANEL_HEIGHT = 20;
@@ -72,9 +90,15 @@ export function createRalphSettings(
 	requestRender: () => void,
 	height: () => number,
 	detail?: (id: string) => { saved: string; inUse: string },
-	activeThreshold?: () => { value: string; source: string; model: string }
+	context?: {
+		activeThreshold(): { value: string; source: string; model: string; override: boolean };
+		openModels(close: () => void, height: () => number): ReturnType<typeof contextModels>;
+	}
 ) {
 	let tab = 0;
+	let bodyHeight = CONFIG_PANEL_HEIGHT;
+	const models = items.find(item => item.id === 'contextModels');
+	if (models && context) models.submenu = (_, done) => context.openModels(() => done(), () => bodyHeight);
 	let editing: string | undefined;
 	for (const item of items) {
 		const open = item.submenu;
@@ -123,8 +147,9 @@ export function createRalphSettings(
 				? [label, nav].slice(0, innerHeight - 1) : [...heading, nav];
 			const availableHeight = innerHeight - header.length - Number(divider);
 			const summary: string[] = [];
-			if (!editing && group.name === 'Context' && activeThreshold && availableHeight > 1) {
-				const { value, source, model } = activeThreshold();
+			const threshold = group.name === 'Context' ? context?.activeThreshold() : undefined;
+			if (threshold && (!editing || editing === 'contextThreshold') && availableHeight > 4) {
+				const { value, source, model } = threshold;
 				const active = theme.fg('accent', theme.bold(`Active: ${value}`));
 				const line = [active, source, model].filter(Boolean).join(' · ');
 				if (visibleWidth(line) <= bodyWidth) summary.push(line);
@@ -136,19 +161,23 @@ export function createRalphSettings(
 					summary.length = Math.min(summary.length, availableHeight - 1);
 				}
 			}
-			const bodyHeight = availableHeight - summary.length;
+			bodyHeight = availableHeight - summary.length;
 			const currentRows = rows[tab]!;
 			const originals = currentRows.map(item => item.currentValue);
 			let body: readonly string[];
 			try {
 				if (detail && !editing) for (const item of currentRows) {
-					if (item.id === 'contextModels') continue;
+					if (item.id === 'contextModels') {
+						if (threshold?.override) item.currentValue = bodyWidth >= 64
+							? `${threshold.value} current · ${item.currentValue}` : threshold.value;
+						continue;
+					}
 					if (item.id === 'scope' && scope) item.currentValue = scopeNames[scope];
 					else {
 						const { saved, inUse } = detail(item.id);
 						// The row is always about the selected scope. On a
 						// narrow pane, the selected row's help carries In use.
-						item.currentValue = bodyWidth >= 72 ? `${saved}  ·  In use: ${inUse}` : saved;
+						item.currentValue = bodyWidth >= 72 ? `${saved}  ·  ${effectiveLabel(item.id, inUse)}` : saved;
 					}
 				}
 				body = lists[tab]!.render(bodyWidth);
@@ -158,8 +187,9 @@ export function createRalphSettings(
 			if (editing && editing !== 'contextModels' && detail && bodyHeight > 1) {
 				const { saved, inUse } = detail(editing);
 				const edited = scope ? `${scopeNames[scope]}: ${saved}` : saved;
-				const summary = `In use: ${inUse} · ${edited}`;
-				const lines = visibleWidth(summary) <= bodyWidth ? [summary] : [`In use: ${inUse}`, edited];
+				const effective = effectiveLabel(editing, inUse);
+				const summary = `${effective} · ${edited}`;
+				const lines = visibleWidth(summary) <= bodyWidth ? [summary] : [effective, edited];
 				body = [...lines.slice(0, bodyHeight - 1).map(line => theme.fg('dim', line)), ...body];
 			}
 			// A very short terminal can cut into the list itself, not just its help.

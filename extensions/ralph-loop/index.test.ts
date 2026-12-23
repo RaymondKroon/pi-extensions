@@ -9799,7 +9799,7 @@ describe('ralph-loop extension (global config store)', () => {
 	const fullConfig = (extra: Record<string, unknown> = {}) =>
 		({ contextThresholds: {}, dndMode: false, maxIterations: 10, compactionMode: true, autoMode: 'off', cycleOn: { tasks: 'task', goal: 'task', auto: 'budget' }, ...extra });
 
-	const writeStore = (store: { defaults?: Record<string, unknown>; dirs?: Record<string, unknown> }) =>
+	const writeStore = (store: { defaults?: Record<string, unknown>; dirs?: Record<string, unknown>; overrides?: Record<string, unknown> }) =>
 		writeFile(storePath(), `${JSON.stringify(store, null, '\t')}\n`);
 
 	const readStore = () =>
@@ -10179,6 +10179,53 @@ describe('ralph-loop extension (global config store)', () => {
 		expect(rows()).toMatch(/Investigate thinking\s+inherit/);
 	});
 
+	test('Context exposes the current override at entry and first in a long list, including inherited duplicates', async () => {
+		execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
+		const model = { provider: 'openai-codex', id: 'gpt-6.3-astra', contextWindow: 128000 };
+		const current = `${model.provider}/${model.id}`;
+		const others = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`another/model-${i}`, 0.6]));
+		await writeStore({
+			defaults: fullConfig({ contextThresholds: { ...others, [current]: 0.7 } }),
+			dirs: { [dir]: { main: fullConfig({ contextThresholds: { [current]: 0.7 } }) } },
+			overrides: { dirs: { [dir]: { 'refs/heads/main': { 'contextThreshold:__default__': '80%' } } } }
+		});
+		const fake = createFakePi();
+		extension(fake.pi as never);
+		const ui = createFakeCtx(dir);
+		Object.assign(ui.ctx, { model, modelRegistry: { getAvailable: () => [model] } });
+		await fake.fire('session_start', ui.ctx, { reason: 'startup' });
+		const view = await openLoopSettings(fake, ui);
+		const input = (...keys: string[]) => keys.forEach(key => view.handleInput(key));
+		const text = (width = 90) => stripVTControlCharacters(view.render(width).join('\n'));
+		const down = '\x1b[B';
+		input('\t');
+		for (const width of [90, 42]) {
+			expect(text(width)).toContain('Active: 70% · Directory model override');
+			expect(text(width)).toContain(current);
+			expect(text(width)).toMatch(/Default threshold\s+80%/);
+			expect(text(width)).toMatch(/Model overrides\s+70%/);
+			expect(text(width)).not.toContain('In use: 80%');
+		}
+		input(down, '\r');
+		expect(text()).toContain('Fallback: 80% (Directory)');
+		expect(text()).not.toContain('In use: 80%');
+		input('\x1b', down, down, down, down, '\r');
+		for (const width of [90, 42]) {
+			expect(text(width)).toContain('Model overrides (7)');
+			expect(text(width)).toContain('↑↓');
+			expect(text(width)).toContain(`→ 70% current ${current}`);
+			expect(text(width)).toContain('another/model-5');
+			expect(text(width)).toContain('Saved: 70% · In use: 70% (Directory)');
+		}
+		input('\r', '\x15', '\r'); // clearing Directory reveals the same Global override
+		expect(text()).toContain('Active: 70% · Global model override');
+		input('\x1b[A', '\x1b[A', '\x1b[A', '\x1b[A', '\x1b[A', '\r'); // Save to Global
+		input(down, down, down, down, down, '\r', '\r', '\x15', '\r');
+		expect(text()).toContain('Active: 80% · Directory fallback');
+		expect(text()).toMatch(/Model overrides\s+6 configured/);
+		await fake.fire('session_shutdown', ui.ctx);
+	});
+
 	test('Context summary and loop status follow the active provider/model and default fallback', async () => {
 		const { fake, ui, state } = await freshLoop();
 		const model = { provider: 'openai', id: 'gpt-4o', contextWindow: 128000 };
@@ -10191,7 +10238,7 @@ describe('ralph-loop extension (global config store)', () => {
 		input('\t', down, down, down, down, down, '\r', '\r');
 		expect(text()).toContain('Search available models');
 		input('openai', '\r', '\x15', '67', '\r');
-		expect(text()).toMatch(/Model overrides\s+1 configured/);
+		expect(text()).toMatch(/Model overrides\s+67% current · 1 configured/);
 		const check = (provider: string, percent: number, source: string) => {
 			expect(text()).not.toContain('In use: None');
 			const kind = source === 'Default' ? 'fallback' : 'model override';
@@ -10206,7 +10253,7 @@ describe('ralph-loop extension (global config store)', () => {
 			if (next === other) check('other', 50, 'Default');
 			else check('openai', 67, 'Directory');
 		}
-		input('\r', down, '\r', '\x15', '\r'); // clear the Directory override
+		input('\r', '\r', '\x15', '\r'); // clear the preselected Directory override
 		expect(text()).toMatch(/Model overrides\s+0 configured/);
 		check('openai', 50, 'Default');
 		await fake.fire('session_shutdown', ui.ctx);
@@ -10230,14 +10277,14 @@ describe('ralph-loop extension (global config store)', () => {
 			return stripVTControlCharacters(lines.join('\n'));
 		};
 		expect(text()).toContain('Active: 80% · Global model override · openai/gpt-4o');
-		expect(text()).toMatch(/Default \(fallback\)\s+70%\s+·\s+In use: 70% \(Directory\)/);
+		expect(text()).toMatch(/Default threshold\s+70%\s+·\s+Fallback: 70% \(Directory\)/);
 		for (const width of [28, 42]) {
 			expect(text(width)).toContain('Active: 80%');
 			expect(text(width)).toContain('Global model override');
 			expect(text(width)).toContain('openai/gpt-4o');
 		}
 		input('\r', '\r'); // Session
-		expect(text()).toMatch(/Default \(fallback\)\s+Unset/);
+		expect(text()).toMatch(/Default threshold\s+Unset/);
 		expect(text()).toContain('Active: 80% · Global model override');
 		input(down, '\r', '\x15', '80', '\r'); // even an equal Session fallback loses to the exact key
 		expect(text()).toContain('Active: 80% · Global model override');
