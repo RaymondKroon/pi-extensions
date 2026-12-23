@@ -106,6 +106,8 @@ describe('prompt-template', () => {
 			expect(prompt).toContain('one ralph_delegate call using additional');
 			expect(prompt).toContain('skills:[] for routine reads');
 			expect(prompt).toContain('omit skills to inherit all');
+			expect(prompt).toContain('Each call waits for its workers');
+			expect(prompt).not.toMatch(/background|job ID/);
 		}
 	});
 

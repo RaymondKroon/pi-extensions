@@ -561,7 +561,7 @@ for (const fixture of [
 });
 
 describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
-	test('a large read batch launches one background worker; a direct retry stays local', async () => {
+	test('a large read batch waits for one foreground report; a direct retry stays local', async () => {
 		const gate = Promise.withResolvers<void>();
 		const files = Array.from({ length: 6 }, (_, i) => `source-${i}.txt`);
 		for (const file of files) await writeFile(join(projectDir, file), 'DIRECT_CONTENT_' + file);
@@ -599,11 +599,11 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		});
 		await sess.prompt('/ralph start');
 		try {
-			await waitFor(() => endpoint!.requests.length >= 4, 'worker and independent parent requests', 2500);
+			await waitFor(() => endpoint!.requests.length >= 3, 'automatic worker request', 2500);
 			const requests = endpoint.requests.map(requestText);
 			const worker = requests.find(text => text.includes('disposable Ralph worker'));
 			for (const file of files) expect(worker).toContain(file);
-			expect(requests.some(text => text.includes('Background job #1 started'))).toBe(true);
+			expect(requests).toHaveLength(3);
 			expect(requests.join('')).not.toContain('DIRECT_CONTENT_');
 		} finally { gate.resolve(); }
 		await waitFor(() => reads.length === 12, 'delegated reads then parent verification', 3000);
@@ -614,9 +614,8 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await sess.prompt('/ralph stop');
 	}, 10000);
 
-	for (const mixed of [false, true]) test('Pi overlaps sibling delegate calls: ' + (mixed ? 'foreground + background' : 'both foreground'), async () => {
+	test('Pi overlaps foreground delegate calls and waits for both reports', async () => {
 		const workers = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
-		const parent = Promise.withResolvers<void>();
 		const isWorker = (body: RecordedRequest['body']) => JSON.stringify(body.messages).includes('disposable Ralph worker');
 		const part = (body: RecordedRequest['body']) => JSON.stringify(body.messages).includes('Check part 0') ? 0 : 1;
 		const calls: ScriptedResponder = () => [
@@ -624,7 +623,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 				id: 'chatcmpl-mock', object: 'chat.completion.chunk',
 				choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [
 					{ index, id: 'fg_' + index, type: 'function', function: { name: 'ralph_delegate', arguments: JSON.stringify({
-						role: 'review', question: 'Check part ' + index, files: [], background: mixed && index === 1
+						role: 'review', question: 'Check part ' + index, files: []
 					}) } }
 				] } }]
 			})),
@@ -637,57 +636,20 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			? textResponder(JSON.stringify({ answer: 'finding-' + part(body), evidence: [], gaps: [], blocked: false }))(body)
 			: textResponder('Reviewed.')(body), 0, async body => {
 			if (isWorker(body)) await workers[part(body)]!.promise;
-			else if (JSON.stringify(body.messages).includes('finding-0')) await parent.promise;
 		});
 		const sess = await workerSession({ parallel: true });
 		const run = sess.prompt('Run both reviews.');
 		try {
 			await waitFor(() => endpoint!.requests.length >= 3, 'two concurrent workers', 3000);
 			for (const req of endpoint.requests.slice(1)) expect(isWorker(req.body)).toBe(true);
-			workers[0]!.resolve();
-			if (mixed) {
-				await waitFor(() => endpoint!.requests.length >= 4, 'parent continuing with foreground result', 2000);
-				const progress = requestText(endpoint.requests[3]!);
-				expect(progress).toContain('finding-0');
-				expect(progress).toContain('Background job #2 started');
-				expect(progress).not.toContain('finding-1');
-				workers[1]!.resolve();
-				await waitFor(() => sess.agent.hasQueuedMessages(), 'background report steered into busy parent', 2000);
-			}
 		} finally {
 			for (const gate of workers) gate.resolve();
-			parent.resolve();
 			await run;
 		}
+		expect(endpoint.requests).toHaveLength(4);
 		const final = requestText(endpoint.requests.at(-1)!);
 		expect(final).toContain('finding-0');
 		expect(final.match(/finding-1/g)).toHaveLength(1);
-	}, 8000);
-
-	test('background worker reads after parent returns, then wakes idle Pi once with its report', async () => {
-		await writeFile(join(projectDir, 'late.txt'), 'AFTER_PARENT_RETURN');
-		let release!: () => void;
-		const gate = new Promise<void>(resolve => { release = resolve; });
-		const isWorker = (body: RecordedRequest['body']) => JSON.stringify(body.messages).includes('disposable Ralph worker');
-		const respond: ScriptedResponder = body => {
-			const text = JSON.stringify(body.messages);
-			if (!isWorker(body)) return textResponder(text.includes('late finding') ? 'Acknowledged.' : 'Parent continued.')(body);
-			if (!text.includes('AFTER_PARENT_RETURN')) return toolCallResponder('read', { path: 'late.txt' }, 'late_read')(body);
-			return textResponder(JSON.stringify({ answer: 'late finding', evidence: [], gaps: [], blocked: false }))(body);
-		};
-		endpoint = startMockEndpoint([toolCallResponder('ralph_delegate', {
-			role: 'review', question: 'Read late.txt', files: ['late.txt'], background: true
-		})], respond, 0, async body => { if (isWorker(body)) await gate; });
-		const sess = await workerSession();
-		try {
-			await sess.prompt('Delegate in the background.');
-			expect(endpoint.requests.some(req => requestText(req).includes('Background job #1 started'))).toBe(true);
-			expect(endpoint.requests.some(req => requestText(req).includes('late finding'))).toBe(false);
-		} finally { release(); }
-		await waitFor(() => endpoint!.requests.some(req => requestText(req).includes('late finding')), 'idle parent wake', 3000);
-		await sess.waitForIdle();
-		expect(endpoint.requests.filter(req => requestText(req).includes('late finding'))).toHaveLength(1);
-		expect(endpoint.requests.filter(req => requestText(req).includes('AFTER_PARENT_RETURN'))).toHaveLength(1);
 	}, 8000);
 
 	test('Escape during an implementation request cancels the worker without a late restart', async () => {

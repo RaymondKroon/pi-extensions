@@ -49,7 +49,7 @@ import { WorkerArchive } from './worker-archive.ts';
 import { workerView } from './worker-view.ts';
 import { WorkerPane } from './worker-zellij.ts';
 import { WorkerTranscriptPanes } from './worker-transcripts.ts';
-import { createWorkerTool, WORKER_WAKE } from './worker-tool.ts';
+import { createWorkerTool } from './worker-tool.ts';
 import { CYCLE_TOOL_NAME, DELEGATE, RALPH_TOOL_NAMES } from './ralph-tools.ts';
 import { workerMode } from './worker-assignment.ts';
 import type { LaunchCounts } from './delegation.ts';
@@ -2871,7 +2871,6 @@ export default function (pi: ExtensionAPI) {
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const note = params.note.trim();
 			if (!note) throw new Error('A cycle note is required: why the fresh iteration is requested.');
-			if (workerTool.awaitingWake()) requireWorkersSettled();
 			const reload = params.reload === true;
 			if (!state?.enabled && goalDraft) throw new Error('Review or discard the goal draft before starting an auto cycle.');
 			if (!state?.enabled) {
@@ -4725,8 +4724,6 @@ export default function (pi: ExtensionAPI) {
 	pi.on('message_update', (_event, ctx) => {
 		freshIterationPending = false;
 		updateStatus(ctx);
-		// Defer the automatic budget cut until the parent's worker reports arrive.
-		if (workerTool.awaitingWake()) return;
 		if (
 			state?.enabled &&
 			!state.blocked &&
@@ -4767,7 +4764,6 @@ export default function (pi: ExtensionAPI) {
 	let runSignal: AbortSignal | undefined;
 	pi.on('message_end', (event, ctx) => {
 		const { message } = event;
-		if (message?.role === 'custom' && message.customType === WORKER_WAKE) workerTool.delivered(message.details);
 		if (message?.role === 'assistant') {
 			lastAssistantStopReason = message.stopReason;
 			runSawAssistantMessage = true;
@@ -5160,7 +5156,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (!state?.enabled) {
 			if (userAborted || lastAssistantStopReason === 'error' || lastAssistantStopReason === 'length') workerTool.cancel();
-			if (proposal || workerTool.awaitingWake()) return;
+			if (proposal) return;
 			// Auto mode intercepts a plain session at its context budget: arm
 			// the auto loop and run the finish-up (todo recording) cycle.
 			// An aborted run never arms — the user just tried to end the turn.
@@ -5279,10 +5275,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			return;
 		}
-		// A clean stop can mean the parent has no more independent work.
-		// The one-shot result message starts the next turn, not a new iteration.
 		if (lastAssistantStopReason === 'length') workerTool.cancel();
-		if (!state.stopRequested && workerTool.awaitingWake()) return;
 		// Loop-escape fallback: the intercept instructed the model to call
 		// ralph_cycle, but a looping model sometimes ignores it — if the turn
 		// settles without a queued cycle, queue the escape cycle ourselves.

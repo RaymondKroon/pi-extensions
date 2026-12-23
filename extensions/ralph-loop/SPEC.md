@@ -141,12 +141,12 @@ launch limits, concurrency and deadlines. Pauses and pending decisions or
 approval forbid implementation. Scope changes invalidate outstanding work.
 
 During active work, route eligible batches of four or more direct reads to one
-background investigation or goal review. Preserve direct reads when admission
+foreground investigation or goal review. Preserve direct reads when admission
 is unavailable and allow direct verification after the automatic launch.
-Independent calls may run concurrently even in the foreground. Foreground
-waits for results before the parent's next turn. Background returns a job ID
-and wakes the same parent once per report or checkpoint. Keep decisions per
-batch. Cancellation invalidates pending wakes; a clean wait is not a stall.
+Independent calls may run concurrently. Each run or checkpoint decision waits
+for its batch and returns reports or checkpoints directly to the parent
+before its next turn. Keep decisions per batch. Do not start a new parent
+turn to deliver worker results.
 
 Each worker has its own Pi session and role-specific tools, never Ralph controls.
 All roles default to worker-local codemode when active in Pi. Investigation

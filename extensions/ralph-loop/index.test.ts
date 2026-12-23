@@ -674,90 +674,65 @@ describe('delegation lifecycle', () => {
 				{ stopReason: 'toolUse', usage: { totalTokens: 8500 }, content: [{ type: 'toolCall', id: 'a', name: 'read', arguments: { path: 'app.ts' } }] };
 			return { async *[Symbol.asyncIterator]() {}, result: async () => ({ role: 'assistant', ...message }) };
 		} });
-		const paused = split ? await (async () => {
-			const [fg, bg] = await Promise.all([call(params, 'ralph_delegate'), call({ ...params, background: true, question: 'Other' }, 'ralph_delegate')]);
-			expect(bg).toContain('Background job #2');
-			await flush();
-			const wakes = fake.customMessages.filter(m => m.message.customType === 'ralph-worker-result');
-			expect(wakes).toHaveLength(1);
-			const points = [fg, wakes[0]!.message.content!].map(text => JSON.parse(text.split('\n').at(-1)!)[0]);
-			return '2 paused\n' + JSON.stringify(points);
-		})() : await call({ ...params, additional: [{ ...params, question: 'Other' }] }, 'ralph_delegate');
-		expect(paused).toContain(firstSettled ? '1 paused' : '2 paused');
-		const points = JSON.parse(paused.split('\n')[1]!) as { handle: string }[];
+		const other = { ...params, question: 'Other' };
+		const rounds = split
+			? await Promise.all([call(params, 'ralph_delegate'), call(other, 'ralph_delegate')])
+			: [await call({ ...params, additional: [other] }, 'ralph_delegate')];
+		const points = rounds.flatMap(text => {
+			expect(text).toContain('paused · decide every handle');
+			return JSON.parse(text.split('\n').at(-1)!) as { handle: string }[];
+		});
+		expect(points).toHaveLength(firstSettled ? 1 : 2);
 		const decisions = points.map(({ handle }, i) => ({ handle, action: 'continue', steer: 'focus-' + i }));
 		const decide = (answers = decisions) => call({ action: 'decide', decisions: answers }, 'ralph_delegate');
 		return { fake, ui, call, state, decisions, decide, seen };
 	}
 
-	test('separate foreground and background checkpoints can be decided out of order exactly once', async () => {
-		const { fake, call, decide, decisions, state } = await checkpointBatch(false, 'task', true);
+	test('separate foreground checkpoints can be decided out of order exactly once', async () => {
+		const { decide, decisions, state } = await checkpointBatch(false, 'task', true);
 		await expect(decide()).rejects.toThrow('exactly one');
-		const resumed = await call({ action: 'decide', background: true, decisions: decisions.slice(1) }, 'ralph_delegate');
-		expect(resumed).toContain('Background job #2');
+		expect(await decide(decisions.slice(1))).toContain('reported');
 		expect(await decide(decisions.slice(0, 1))).toContain('reported');
-		await flush();
-		const wakes = fake.customMessages.filter(m => m.message.customType === 'ralph-worker-result');
-		expect(wakes).toHaveLength(2);
-		expect(wakes[1]!.message.content).toContain('reported');
 		await expect(decide(decisions.slice(1))).rejects.toThrow('expired');
 		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 2 } });
 	});
 
-	test('aborting a background decision cancels the resumed round without a wake', async () => {
+	test('aborting a decision cancels the resumed foreground round', async () => {
 		const { fake, ui, decisions } = await checkpointBatch();
 		const parent = new AbortController();
 		const tool = fake.tools.get('ralph_delegate') as { execute(...args: unknown[]): Promise<unknown> };
-		await tool.execute('resume', { action: 'decide', background: true, decisions }, parent.signal, undefined, ui.ctx);
+		const resumed = tool.execute('resume', { action: 'decide', decisions }, parent.signal, undefined, ui.ctx);
 		parent.abort();
-		await flush();
+		expect(await resumed).toMatchObject({ content: [{ text: expect.stringContaining('cancelled') }] });
 		expect(statusLine(ui.widgets)).toContain('parallel (0/3)');
-		expect(fake.customMessages.some(m => m.message.customType === 'ralph-worker-result')).toBe(false);
 	});
 
-	test('background result keeps the loop alive and prevents premature completion or cycling', async () => {
-		const { fake, call, reply, settle, state } = await workerLoop();
+	test('worker calls hold capacity and block task completion until the report returns', async () => {
+		const { fake, call, reply } = await workerLoop();
 		await call({ action: 'next' });
-		expect(await call({ ...params, background: true }, 'ralph_delegate')).toContain('Background job #1');
+		const tool = fake.tools.get('ralph_delegate') as { parameters: { properties: object }; description: string };
+		expect(tool.parameters.properties).not.toHaveProperty('background');
+		expect(tool.description).not.toContain('background');
+		const run = call(params, 'ralph_delegate');
 		await expect(call(params, 'ralph_delegate')).rejects.toThrow('capacity');
 		await expect(call({ action: 'complete', task: '1', note: 'too early' })).rejects.toThrow('outstanding');
-		await expect(call({ note: 'too early' }, 'ralph_cycle')).rejects.toThrow('outstanding');
-		await settle();
-		expect(state()).toMatchObject({ enabled: true, paused: false, iteration: 1 });
 		reply();
-		await flush();
-		const wakes = fake.customMessages.filter(m => m.message.customType === 'ralph-worker-result');
-		expect(wakes).toHaveLength(1);
-		expect(wakes[0]!.options).toMatchObject({ triggerTurn: true, deliverAs: 'steer' });
+		expect(await run).toContain('reported');
 		expect(await call({ action: 'complete', task: '1', note: 'verified' })).toContain('Marked');
 	});
 
-	for (const command of ['pause', 'stop', 'shutdown']) test('no late background wake after ' + command, async () => {
-		const { fake, ui, call, reply, signal } = await workerLoop();
-		await call({ action: 'next' });
-		await call({ ...params, background: true }, 'ralph_delegate');
-		await flush();
-		if (command === 'shutdown') await fake.fire('session_shutdown', ui.ctx);
-		else await fake.commands.get('ralph')!.handler(command, ui.ctx);
-		reply();
-		await flush();
-		expect(signal()?.aborted).toBe(true);
-		expect(fake.customMessages.some(m => m.message.customType === 'ralph-worker-result')).toBe(false);
-	});
-
-	test('separate live jobs share checkout conflict checks, resources and capacity', async () => {
+	test('concurrent calls share checkout conflict checks, resources and capacity', async () => {
 		const { fake, ui, call, reply } = await workerLoop(true, undefined, true);
 		await fake.commands.get('ralph')!.handler('stop', ui.ctx);
 		Object.assign(ui.ctx, { getContextUsage: () => ({ tokens: 100, contextWindow: 100000 }) });
-		const writer = { role: 'implement', background: true, files: [], writes: ['src/a'], question: 'A', resources: ['db'], independent: 'own package' };
-		await call(writer, 'ralph_delegate');
+		const writer = { role: 'implement', files: [], writes: ['src/a'], question: 'A', resources: ['db'], independent: 'own package' };
+		const first = call(writer, 'ralph_delegate');
 		await expect(call({ ...writer, writes: ['b'] }, 'ralph_delegate')).rejects.toThrow('Exclusive resource');
 		await expect(call({ ...writer, writes: ['SRC'], resources: [] }, 'ralph_delegate')).rejects.toThrow('File conflict');
 		await expect(call({ ...params, files: ['SRC/a'] }, 'ralph_delegate')).rejects.toThrow('File conflict');
-		expect(await call({ ...writer, writes: ['b'], resources: [] }, 'ralph_delegate')).toContain('Background job #2');
+		const second = call({ ...writer, writes: ['b'], resources: [] }, 'ralph_delegate');
 		reply();
-		await flush();
-		expect(fake.customMessages.filter(m => m.message.customType === 'ralph-worker-result')).toHaveLength(2);
+		for (const result of await Promise.all([first, second])) expect(result).toContain('reported');
 	});
 
 	for (const mode of ['chat', 'claim', 'decision', 'pause'] as const) test('standalone checkpoint and decisions: ' + mode, async () => {
@@ -1080,13 +1055,16 @@ describe('delegation lifecycle', () => {
 		expect(routed).toHaveLength(2);
 		expect(routed![1]).toMatchObject({ name: 'bash', id: 'other', arguments: { command: 'pwd' } });
 		expect(routed![0]).toMatchObject({ id: 'read-0', name: 'ralph_delegate',
-			arguments: { files: ['a.ts'], skills: [], role: 'investigate', background: true } });
+			arguments: { files: ['a.ts'], skills: [], role: 'investigate' } });
+		expect(routed![0]!.arguments).not.toHaveProperty('background');
 		expect(routed![0]!.arguments.question).toContain('"offset":4,"limit":1');
 		expect(state()).not.toHaveProperty('workerLaunches');
 		const tool = fake.tools.get('ralph_delegate') as { execute(...args: unknown[]): Promise<unknown> };
-		await tool.execute('read-0', routed![0]!.arguments, undefined, undefined, ui.ctx);
-		reply();
+		const result = tool.execute('read-0', routed![0]!.arguments, undefined, undefined, ui.ctx);
 		await flush();
+		expect(loop.signal()).toBeDefined();
+		reply();
+		expect(await result).toMatchObject({ content: [{ text: expect.stringContaining('reported') }] });
 		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 1 }, autoReadKeys: ['task:1'] });
 		expect(await readResponse(loop, 9)).toBeUndefined();
 		await call({ action: 'complete', task: '1', note: 'verified' });
@@ -1345,7 +1323,7 @@ describe('delegation lifecycle', () => {
 		expect(fake.userMessages).toHaveLength(before);
 	});
 
-	for (const action of ['pause', 'stop', 'shutdown', 'decision', 'handoff', 'disable']) test(`${action} fences late reports without a worker wakeup`, async () => {
+	for (const action of ['pause', 'stop', 'shutdown', 'decision', 'handoff', 'disable']) test(`${action} cancels the worker and discards late reports`, async () => {
 		const { call, fake, ui, signal, reply } = await workerLoop();
 		await call({ action: 'next' });
 		const result = call(params, 'ralph_delegate');
