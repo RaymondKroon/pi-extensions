@@ -2208,7 +2208,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 					maxIterations: 10
 				},
 				// Bind the reload action like pi's interactive mode does, so the
-				// dispatched /ralph reload runs the real reload flow.
+				// internal cycle handoff runs the real reload flow.
 				{
 					commandContextActions: {
 						reload: async () => {
@@ -2226,7 +2226,7 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 			expect(requestText(endpoint!.requests[0]!)).toContain('Run the Ralph loop');
 
 			// The model reacts to the tool result; the turn settles. The
-			// extension then dispatches /ralph reload (the session is idle at
+			// extension then dispatches the internal reload (the session is idle at
 			// settle), which runs the real reload flow: a new extension runner.
 			await waitFor(() => endpoint!.requests.length >= 2, 30000);
 			expect(requestText(endpoint!.requests[1]!)).toContain('Cycle queued');

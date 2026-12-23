@@ -5374,7 +5374,7 @@ export default function (pi: ExtensionAPI) {
 					// fresh iteration) on the new code. Treat the reload as terminal:
 					// this instance is stale after it.
 					persistState({ ...state, cycleCheckpointing: false });
-					await pi.sendUserMessage('/ralph reload', { expandPromptTemplates: true });
+					await pi.sendUserMessage('/ralph --cycle-reload', { expandPromptTemplates: true });
 				} else {
 					persistState({ ...state, cycleCheckpointing: false });
 					startFreshIteration(ctx);
@@ -6540,6 +6540,19 @@ export default function (pi: ExtensionAPI) {
 				);
 				return;
 			}
+			// Only command contexts can reload Pi. Accept the internal handoff
+			// after the recording turn, never as a manual reload or a backlog path.
+			if (command === '--cycle-reload') {
+				if (commandArgs.length === 1 && state?.enabled && state.reloadRequested &&
+					state.cycleQueued && !state.cycleCheckpointing && state.cycleReason === 'model-requested') {
+					await ctx.reload();
+				}
+				return;
+			}
+			if (command === 'reload') {
+				ctx.ui.notify('Use Pi’s /reload when the agent is idle.', 'info');
+				return;
+			}
 			if (command !== '' && !RALPH_COMMANDS.some(({ value }) => value === command)) {
 				// The first non-subcommand argument is a backlog file for the home view.
 				if (ctx.mode !== 'tui') {
@@ -6558,16 +6571,6 @@ export default function (pi: ExtensionAPI) {
 					return;
 				}
 				await openHome(ctx);
-				return;
-			}
-			if (command === 'reload') {
-				// The reload entrypoint: manual use and the queued reload of a
-				// model-requested cycle (ralph_cycle with reload: true). ctx.reload()
-				// runs the /reload flow (session_shutdown, extension/resource reload,
-				// session_start with reason "reload"); the loop state is restored from
-				// the session entries. Treat the reload as terminal — code after it
-				// still runs from the pre-reload version.
-				await ctx.reload();
 				return;
 			}
 			if (command === 'set-goal') {

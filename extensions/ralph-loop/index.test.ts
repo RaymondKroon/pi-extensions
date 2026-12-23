@@ -7098,6 +7098,8 @@ describe('ralph-loop extension (/ralph home view)', () => {
 			getArgumentCompletions: (prefix: string) => Array<{ value: string }> | null;
 		};
 		expect(command.description).not.toContain('todos');
+		expect(command.description).not.toContain('reload');
+		expect(command.getArgumentCompletions('rel')).toBeNull();
 		for (const prefix of ['', 't', 's', 'i', 'st', 're', 'co']) {
 			const values = (command.getArgumentCompletions(prefix) ?? []).map((o) => o.value);
 			expect(values).not.toContain('todos');
@@ -7118,7 +7120,6 @@ describe('ralph-loop extension (/ralph home view)', () => {
 			'pause',
 			'resume',
 			'stop',
-			'reload',
 			'status',
 			'workers',
 			'config'
@@ -10511,7 +10512,7 @@ describe('ralph-loop extension (ralph_cycle tool)', () => {
 		await fake.fire('agent_settled', fakeCtx.ctx);
 		await flush();
 
-		expect(fake.userMessages.some((m) => m.text === '/ralph reload')).toBe(false);
+		expect(fake.userMessages.some((m) => m.text === '/ralph --cycle-reload')).toBe(false);
 		expect(fake.customMessages.some((m) => m.message.customType === 'ralph-loop-context-boundary')).toBe(true);
 		const iteration = fake.userMessages.at(-1)!.text;
 		expect(iteration).toContain('requested a fresh iteration because: stuck pattern');
@@ -10520,7 +10521,7 @@ describe('ralph-loop extension (ralph_cycle tool)', () => {
 		expect(lastState(fake).reloadRequested).toBeUndefined();
 	});
 
-	test('reload: the recording turn settles into a /ralph reload dispatch, and the reloaded instance continues the cycle', async () => {
+	test('reload: the recording turn dispatches the internal reload and the reloaded instance continues the cycle', async () => {
 		const fake = createFakePi();
 		extension(fake.pi as never);
 		const fakeCtx = createFakeCtx(dir);
@@ -10535,7 +10536,7 @@ describe('ralph-loop extension (ralph_cycle tool)', () => {
 		// settle) and leaves the durable "iteration pending" marker.
 		await fake.fire('agent_settled', fakeCtx.ctx);
 		const reloadMessage = fake.userMessages.at(-1)!;
-		expect(reloadMessage.text).toBe('/ralph reload');
+		expect(reloadMessage.text).toBe('/ralph --cycle-reload');
 		expect(reloadMessage.options).toEqual({ expandPromptTemplates: true });
 		// No fresh iteration yet: no boundary marker, no iteration prompt.
 		expect(fake.customMessages.some((m) => m.message.customType === 'ralph-loop-context-boundary')).toBe(false);
@@ -10675,7 +10676,7 @@ describe('ralph-loop extension (ralph_cycle tool)', () => {
 		// The recording turn settles: the reload is dispatched (a no-op in a bare
 		// SDK session without a bound reload action) and the durable marker stays.
 		await fake.fire('agent_settled', fakeCtx.ctx);
-		expect(fake.userMessages.at(-1)?.text).toBe('/ralph reload');
+		expect(fake.userMessages.at(-1)?.text).toBe('/ralph --cycle-reload');
 		expect(lastState(fake).cycleQueued).toBe(true);
 		expect(lastState(fake).cycleCheckpointing).toBe(false);
 
@@ -10706,7 +10707,7 @@ describe('ralph-loop extension (ralph_cycle tool)', () => {
 		expect(state.reloadRequested).toBeUndefined();
 	});
 
-	test('/ralph reload runs the reload flow and treats it as terminal', async () => {
+	test('manual reload is removed and the internal handoff only reloads after cycle recording', async () => {
 		const fake = createFakePi();
 		extension(fake.pi as never);
 		const fakeCtx = createFakeCtx(dir);
@@ -10716,7 +10717,19 @@ describe('ralph-loop extension (ralph_cycle tool)', () => {
 		(fakeCtx.ctx as { reload?: () => Promise<void> }).reload = async () => {
 			reloads += 1;
 		};
-		await fake.commands.get('ralph')!.handler('reload', fakeCtx.ctx);
+		const ralph = fake.commands.get('ralph')!;
+		await ralph.handler('reload', fakeCtx.ctx);
+		expect(fakeCtx.notifications.at(-1)?.message).toContain('/reload');
+		expect(fakeCtx.customFactories).toHaveLength(0);
+		await ralph.handler('--cycle-reload', fakeCtx.ctx);
+		await startLoop(fake, fakeCtx);
+		await cycleTool(fake).execute('t', { note: 'apply changes', reload: true }, undefined, undefined, fakeCtx.ctx);
+		await ralph.handler('--cycle-reload', fakeCtx.ctx);
+		expect(reloads).toBe(0);
+		await fake.fire('agent_settled', fakeCtx.ctx);
+		await ralph.handler('reload', fakeCtx.ctx);
+		expect(reloads).toBe(0);
+		await ralph.handler('--cycle-reload', fakeCtx.ctx);
 		expect(reloads).toBe(1);
 	});
 

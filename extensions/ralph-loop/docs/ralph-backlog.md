@@ -575,6 +575,7 @@ call. With no active loop it arms the auto loop first when auto mode is "on"
 moves on); otherwise it fails (start a loop with `/ralph start`). After
 calling it, stop working — the recording turn follows.
 
-`/ralph reload` runs the same reload flow manually (the loop state is restored
-from the session; a pending model-requested cycle continues on the
-reloaded code).
+For a manual reload, use Pi’s `/reload` while the agent is idle. If the loop
+is busy, use `/ralph pause`, wait for the turn to finish, then run `/reload`
+and `/ralph resume`. Model-requested cycles with `reload: true` reload
+automatically after recording progress.
