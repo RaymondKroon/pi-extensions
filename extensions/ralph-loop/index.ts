@@ -399,6 +399,8 @@ interface RalphState {
 	/** Absent for legacy loops that rewrite task bodies. */
 	checkpointHandoff?: boolean;
 	workerLaunches?: LaunchCounts;
+	/** One automatic read launch per selected task or goal phase per context. */
+	autoReadKeys?: string[];
 	activeTaskId?: number;
 	activeTaskTitle?: string;
 	worktreeNote?: string;
@@ -514,6 +516,7 @@ function isRalphState(value: unknown): value is RalphState {
 			isCheckpointCapChars(state.progress.scored) && typeof state.progress.reason === 'string' &&
 			Array.isArray(state.progress.seen) && state.progress.seen.every(key => typeof key === 'string'))) &&
 		(state.pendingFindings === undefined || (Array.isArray(state.pendingFindings) && state.pendingFindings.every(key => typeof key === 'string'))) &&
+		(state.autoReadKeys === undefined || (Array.isArray(state.autoReadKeys) && state.autoReadKeys.every(key => typeof key === 'string'))) &&
 		(state.nudgedIds === undefined || (Array.isArray(state.nudgedIds) && state.nudgedIds.every(Number.isInteger))) &&
 		(state.checkpointCapChars === undefined || isCheckpointCapChars(state.checkpointCapChars)) &&
 		typeof state.contextThreshold === 'number' &&
@@ -2511,9 +2514,10 @@ export default function (pi: ExtensionAPI) {
 		activityChanged: () => { if (workerStatusCtx) updateStatus(workerStatusCtx); },
 		openTranscript: (id, role) => transcriptPanes.start(id, role),
 		standaloneLaunches: () => standaloneLaunches,
-		charge: workerLaunches => {
+		charge: (workerLaunches, autoReadKey) => {
 			if (state && workerMode(state) === 'work') {
-				persistState({ ...state, workerLaunches });
+				persistState({ ...state, workerLaunches,
+					...(autoReadKey ? { autoReadKeys: [...(state.autoReadKeys ?? []), autoReadKey] } : {}) });
 				return;
 			}
 			// Don't arm auto, append loop state or unblock a decision for a chat launch.
@@ -3721,6 +3725,7 @@ export default function (pi: ExtensionAPI) {
 			iteration: state.iteration + 1,
 			pendingFindings: undefined,
 			nudgedIds: undefined,
+			autoReadKeys: undefined,
 			continuationPending: false,
 			handoffRetried: false,
 			checkpointKey: undefined,
@@ -4760,12 +4765,13 @@ export default function (pi: ExtensionAPI) {
 	// covering aborts that land in gaps where no message event fires (e.g.
 	// between a tool result and the next LLM request).
 	let runSignal: AbortSignal | undefined;
-	pi.on('message_end', (event) => {
+	pi.on('message_end', (event, ctx) => {
 		const { message } = event;
 		if (message?.role === 'custom' && message.customType === WORKER_WAKE) workerTool.delivered(message.details);
 		if (message?.role === 'assistant') {
 			lastAssistantStopReason = message.stopReason;
 			runSawAssistantMessage = true;
+			if (workers.enabled && !loopEscapePending && !runSignal?.aborted) return workerTool.routeReads(message, ctx);
 		} else if (
 			(finishUp?.phase === 'resume' && message?.role === 'user') ||
 			(finishUp?.phase === 'recording' && message?.role === 'custom' &&

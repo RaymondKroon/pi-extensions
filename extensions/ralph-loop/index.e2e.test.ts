@@ -561,7 +561,8 @@ for (const fixture of [
 });
 
 describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
-	test('all six direct reads reach Pi on the first attempt with delegation enabled', async () => {
+	test('a large read batch launches one background worker; a direct retry stays local', async () => {
+		const gate = Promise.withResolvers<void>();
 		const files = Array.from({ length: 6 }, (_, i) => `source-${i}.txt`);
 		for (const file of files) await writeFile(join(projectDir, file), 'DIRECT_CONTENT_' + file);
 		const batch = (id: string): ScriptedResponder => () => [
@@ -578,16 +579,40 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		];
 		endpoint = startMockEndpoint([
 			toolCallResponder('ralph_todo', { action: 'next' }, 'call_next'),
-			batch('first'), textResponder('Checked.')
-		]);
-		const sess = await workerSession();
+			batch('first')
+		], body => {
+			const text = JSON.stringify(body.messages);
+			if (text.includes('disposable Ralph worker')) {
+				if (!text.includes('DIRECT_CONTENT_')) return batch('nested')(body);
+				return textResponder(JSON.stringify({ answer: 'Verified six sources', evidence: files, gaps: [], blocked: false }))(body);
+			}
+			if (text.includes('Verified six sources') && !text.includes('DIRECT_CONTENT_')) return batch('verify')(body);
+			return textResponder('Parent continued.')(body);
+		}, 0, async body => {
+			if (JSON.stringify(body.messages).includes('disposable Ralph worker')) await gate.promise;
+		});
+		const reads: (string | undefined)[] = [];
+		const sess = await workerSession({}, {}, api => {
+			(api as unknown as import('@earendil-works/pi-coding-agent').ExtensionAPI).on('tool_call', event => {
+				if (event.toolName === 'read') reads.push(event.parentToolCallId);
+			});
+		});
 		await sess.prompt('/ralph start');
-		await waitFor(() => endpoint!.requests.length >= 3, 'first read batch', 5000);
-		const first = requestText(endpoint.requests[2]!);
-		expect(first).not.toContain('Skipped with the same read batch');
-		for (const file of files) expect(first).toContain('DIRECT_CONTENT_' + file);
+		try {
+			await waitFor(() => endpoint!.requests.length >= 4, 'worker and independent parent requests', 2500);
+			const requests = endpoint.requests.map(requestText);
+			const worker = requests.find(text => text.includes('disposable Ralph worker'));
+			for (const file of files) expect(worker).toContain(file);
+			expect(requests.some(text => text.includes('Background job #1 started'))).toBe(true);
+			expect(requests.join('')).not.toContain('DIRECT_CONTENT_');
+		} finally { gate.resolve(); }
+		await waitFor(() => reads.length === 12, 'delegated reads then parent verification', 3000);
+		const result = await waitForRequestContaining('Verified six sources', 2500);
+		expect(result).not.toContain('DIRECT_CONTENT_');
+		expect(reads.slice(0, 6)).toEqual(files.map(() => 'first_0'));
+		expect(reads.slice(6)).toEqual(files.map(() => undefined));
 		await sess.prompt('/ralph stop');
-	});
+	}, 10000);
 
 	for (const mixed of [false, true]) test('Pi overlaps sibling delegate calls: ' + (mixed ? 'foreground + background' : 'both foreground'), async () => {
 		const workers = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];

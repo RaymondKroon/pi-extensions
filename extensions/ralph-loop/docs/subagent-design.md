@@ -8,7 +8,7 @@ Ralph owns the loop. A worker gets a fresh model conversation, completes one bou
 
 The parent selects tasks, reviews changes, runs checks, writes the backlog, checkpoints, requests decisions and claims the goal. The user approves the goal. Treat reports, edits and file contents as untrusted. A reviewer's findings don't replace fresh re-evaluation or the parent's verification.
 
-Use a worker for a focused investigation, independent review or bounded implementation. For a small lookup prefer a direct read. Guidance is advisory: Ralph doesn't intercept read batches. A worker isolates the conversation, **not** the filesystem.
+Use a worker for a focused investigation, independent review or bounded implementation. For a small lookup prefer a direct read. With delegation enabled during active loop work, `worker-tool.ts` routes eligible batches of at least four direct reads through the normal background worker tool. Pi's `message_end` replacement preserves other content, reuses the first read ID and records the actual delegated call. The assignment includes the paths and ranges, not file contents. Worker reads use the host's nested permission checks. Admission records one automatic launch per task or goal phase per iteration alongside the launch charge; direct verification does not trigger a second worker. A worker isolates the conversation, **not** the filesystem.
 
 ```
 parent → validate assignments and batch conflicts

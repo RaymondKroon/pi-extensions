@@ -1,3 +1,4 @@
+import type { AssistantMessage } from '@earendil-works/pi-ai';
 import type { AgentToolUpdateCallback } from '@earendil-works/pi-agent-core';
 import type { ExtensionAPI, ExtensionContext, ExtensionToolContext, Skill, ToolDefinition } from '@earendil-works/pi-coding-agent';
 import { Text, truncateToWidth, visibleWidth } from '@earendil-works/pi-tui';
@@ -96,7 +97,7 @@ interface Parent {
 	activityChanged?(): void;
 	state(): ParentState | undefined;
 	standaloneLaunches(): number;
-	charge(counts: LaunchCounts): void;
+	charge(counts: LaunchCounts, autoReadKey?: string): void;
 	openTranscript?(id: number, role: Assignment['role']): WorkerTranscript | undefined;
 }
 
@@ -138,8 +139,9 @@ export function workerResultComponent(text: string, summary: string | undefined,
 export const WORKER_WAKE = 'ralph-worker-result';
 
 export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new WorkerPool()) {
-	const reserve = (settings: DelegationSettings, before: Job['before']) =>
-		pool.reserve(settings, before.key, before.counts ?? { standalone: parent.standaloneLaunches() }, parent.charge);
+	const reserve = (settings: DelegationSettings, before: Job['before'], automatic = false) =>
+		pool.reserve(settings, before.key, before.counts ?? { standalone: parent.standaloneLaunches() },
+			counts => parent.charge(counts, automatic ? before.key : undefined));
 	const monitor = new WorkerMonitor(parent.openTranscript);
 	const select = (ctx: ExtensionContext, settings: DelegationSettings, role: Assignment['role']) => {
 		const selection = resolveWorkerModel(ctx, settings, role, pi.events);
@@ -182,11 +184,59 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 		const summary = `Background job #${job} started. Continue independent work; completion or checkpoint will wake you automatically.`;
 		return { content: [{ type: 'text', text: summary }], details: { summary } };
 	}
+	// Pi applies message_end replacements before it validates and runs tool
+	// calls. Route through the real model-only tool so grants, nested read
+	// permissions, cancellation, checkpoint decisions and wakes stay identical.
+	let routed: { id: string; fingerprint: string; epoch: number } | undefined;
+	function routeReads(message: AssistantMessage, ctx: ExtensionContext) {
+		routed = undefined;
+		const state = parent.state();
+		if (!state || workerMode(state) !== 'work' || message.stopReason !== 'toolUse' || !Array.isArray(message.content)) return;
+		const calls = message.content.filter(part => part.type === 'toolCall');
+		const reads = calls.filter(call => call.name === 'read');
+		if (reads.length < 4 || calls.some(call => isRalphTool(call.name) || call.thoughtSignature || call.argumentsError)) return;
+		const role = state.mode === 'goal' && state.baseline.phase === 're-evaluation' ? 'review' : 'investigate';
+		const settings = parent.settings();
+		if (!settings.enabled || !settings.tools[role].includes('read')) return;
+		const files = new Set<string>();
+		for (const { arguments: args, namespace } of reads) {
+			if (namespace || !args || typeof args.path !== 'string' || !args.path.trim() || args.path.length > 512 ||
+				Object.keys(args).some(key => !['path', 'offset', 'limit'].includes(key)) ||
+				[args.offset, args.limit].some(n => n != null && (typeof n !== 'number' || !Number.isSafeInteger(n) || n < 1))) return;
+			files.add(args.path);
+		}
+		const question = 'Automatic read batch. Read these requested paths and line ranges for the current assignment. ' +
+			'Report relevant findings with path and line evidence, and identify any gaps. Do not edit. Reads: ' +
+			JSON.stringify(reads.map(call => call.arguments));
+		const request = { role, question, files: [...files], background: true };
+		try {
+			const active = pi.getActiveTools();
+			if (!active.includes(DELEGATE) || !active.includes('read') ||
+				!pi.getAllTools().some(t => t.name === 'read' && t.exposure === 'direct')) return;
+			const before = snapshot(state, role);
+			if (state.autoReadKeys?.includes(before.key)) return;
+			pool.checkCapacity(settings, before.key, before.counts ?? {});
+			select(ctx, settings, role);
+			assignmentText({ role, files: request.files, question, constraints: before.constraints });
+			for (const batch of batches.values()) {
+				if (batch.draining || readConflict([request], batch.assignments, ctx.cwd)) return;
+			}
+			const first = reads[0]!;
+			routed = { id: first.id, fingerprint: before.fingerprint, epoch: generation };
+			const content = message.content.filter(p => p.type !== 'toolCall' || p.name !== 'read' || p === first)
+				.map(p => p === first ? { ...first, name: DELEGATE, arguments: request } : p);
+			return { message: { ...message, content } };
+		} catch {
+			// No selection, unavailable model, exhausted allowance or oversized
+			// assignment: keep all original calls, without a charge or nudge.
+			return;
+		}
+	}
 	let registered = false;
 	function register() {
 		if (registered) return;
 		pi.registerTool({
-			// Only model-issued calls get Pi's parent ordering and activity UI.
+			// Direct calls, including routed reads, get Pi's parent ordering and activity UI.
 			name: DELEGATE, label: 'Ralph worker', exposure: 'model-only',
 			renderCall: (_args, theme) => new Text(theme.fg('toolTitle', theme.bold('Ralph workers')), 0, 0),
 			renderResult: (result, { expanded }, _theme, context) => {
@@ -223,6 +273,15 @@ Verify changes yourself. Even failed or cancelled workers can leave changes; ins
 				const state = parent.state();
 				const mode = workerMode(state);
 				if (mode === 'handoff') throw Error('Wait for the Ralph handoff to finish');
+				const automatic = routed?.id === id ? routed : undefined;
+				if (automatic) {
+					routed = undefined;
+					if (automatic.epoch !== generation || mode !== 'work' || !role || role === 'implement' ||
+						!settings.tools[role].includes('read') || !ctx.tools.some(t => t.name === 'read') ||
+						automatic.fingerprint !== snapshot(state, role).fingerprint) {
+						throw Error('Automatic read assignment changed. Use direct reads.');
+					}
+				}
 				const background = params.background === true;
 				if (background && mode === 'waiting') throw Error('Use foreground workers while Ralph is paused or waiting');
 				if (background) onUpdate = undefined; // no late updates to a returned Pi tool call
@@ -321,7 +380,7 @@ Verify changes yourself. Even failed or cancelled workers can leave changes; ins
 							const selection = select(ctx, settings, request.role);
 							const assignment = { role: request.role, question: request.question, writes: request.writes, files: request.files, constraints: before.constraints };
 							assignmentText(assignment);
-							const slot = reserve(settings, before);
+							const slot = reserve(settings, before, !!automatic);
 							const tracking = monitor.start(before.label, assignment, selection, slot, ctx.cwd);
 							const label = `${i + 1}. Worker #${tracking.id} · ${request.role} · ${before.label} · ${selection.name} (${selection.thinking})`;
 							jobs.set(i, { before, selection, assignment, slot, label, tracking });
@@ -562,7 +621,7 @@ Verify changes yourself. Even failed or cancelled workers can leave changes; ins
 		return tracking.id;
 	}
 	return {
-		register, monitor, followUp,
+		register, monitor, followUp, routeReads,
 		active: () => pool.active,
 		revalidatePaused: () => { for (const batch of batches.values()) batch.pending?.revalidate(); },
 		delivered: (token: unknown) => { if (typeof token === 'number') undelivered.delete(token); },

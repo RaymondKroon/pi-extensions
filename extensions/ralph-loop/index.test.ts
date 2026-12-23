@@ -618,7 +618,7 @@ describe('delegation lifecycle', () => {
 		const { fake, ui } = loop;
 		await enable(fake, ui, parallel, directEdits);
 		Object.assign(fake.pi, { getAllTools: () => [
-			{ name: 'read', sourceInfo: { source: 'builtin' } },
+			{ name: 'read', exposure: 'direct', sourceInfo: { source: 'builtin' } },
 			{ name: 'ralph_delegate', exposure: 'model-only' }
 		] });
 		let resolve!: (value: unknown) => void;
@@ -1058,27 +1058,57 @@ describe('delegation lifecycle', () => {
 		} finally { view.dispose(); }
 	});
 
-	async function readResponse({ fake, ui }: Awaited<ReturnType<typeof freshLoop>>, count = 4) {
-		const content = Array.from({ length: count }, (_, i) => ({ type: 'toolCall', id: 'read-' + i, name: 'read' }));
-		await fake.fire('message_end', ui.ctx, { message: { role: 'assistant', stopReason: 'toolUse',
-			content: [...content, { type: 'toolCall', id: 'other', name: 'bash' }] } });
-		const preflight = (toolName: string, toolCallId: string, parentToolCallId?: string) =>
-			fake.fire('tool_call', ui.ctx, { toolName, toolCallId, parentToolCallId });
-		expect(await preflight('read', 'read-0', 'worker')).toBeUndefined();
-		expect(await preflight('bash', 'other')).toBeUndefined();
-		const results = [];
-		for (const { id } of content) results.push(await preflight('read', id));
-		return results.filter(Boolean);
+	async function readResponse({ fake, ui }: Awaited<ReturnType<typeof freshLoop>>, count = 4, extra = {}) {
+		const content = Array.from({ length: count }, (_, i) => ({ type: 'toolCall', id: 'read-' + i, name: 'read',
+			arguments: { path: 'a.ts', offset: i + 1, limit: 1 }, ...(i === 0 ? extra : {}) }));
+		const result = await fake.fire('message_end', ui.ctx, { message: { role: 'assistant', stopReason: 'toolUse',
+			content: [...content, { type: 'toolCall', id: 'other', name: 'bash', arguments: { command: 'pwd' } }] } });
+		return (result as { message: { content: { id: string; name: string; arguments: Record<string, unknown> }[] } } | undefined)?.message.content;
 	}
 
-	test('delegation never intercepts large direct read batches or charges a launch for them', async () => {
+	test('automatic reads preserve ranges and unrelated siblings, charge once and allow direct verification', async () => {
 		const loop = await workerLoop(true);
-		const { fake, ui, call, state } = loop;
+		const { fake, ui, call, state, reply } = loop;
+		expect(await readResponse(loop)).toBeUndefined(); // no selected task
 		await call({ action: 'next' });
-		expect(await readResponse(loop, 6)).toEqual([]);
-		await fake.fire('session_compact', ui.ctx);
-		expect(await readResponse(loop, 9)).toEqual([]);
+		expect(await readResponse(loop, 3)).toBeUndefined();
+		expect(await readResponse(loop, 4, { thoughtSignature: 'signed' })).toBeUndefined();
+		expect(await readResponse(loop, 4, { arguments: { path: 'bad', limit: -1 } })).toBeUndefined();
+		expect(await readResponse(loop, 4, { arguments: { path: 'x'.repeat(513) } })).toBeUndefined();
+		expect(await readResponse(loop, 4, { name: 'ralph_todo' })).toBeUndefined();
+		const routed = await readResponse(loop);
+		expect(routed).toHaveLength(2);
+		expect(routed![1]).toMatchObject({ name: 'bash', id: 'other', arguments: { command: 'pwd' } });
+		expect(routed![0]).toMatchObject({ id: 'read-0', name: 'ralph_delegate',
+			arguments: { files: ['a.ts'], role: 'investigate', background: true } });
+		expect(routed![0]!.arguments.question).toContain('"offset":4,"limit":1');
 		expect(state()).not.toHaveProperty('workerLaunches');
+		const tool = fake.tools.get('ralph_delegate') as { execute(...args: unknown[]): Promise<unknown> };
+		await tool.execute('read-0', routed![0]!.arguments, undefined, undefined, ui.ctx);
+		reply();
+		await flush();
+		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 1 }, autoReadKeys: ['task:1'] });
+		expect(await readResponse(loop, 9)).toBeUndefined();
+		await call({ action: 'complete', task: '1', note: 'verified' });
+		await call({ action: 'next' });
+		expect((await readResponse(loop))?.[0]?.name).toBe('ralph_delegate');
+	});
+
+	test('unavailable model, busy pool, exhausted budget or pause keep the original read calls', async () => {
+		const loop = await workerLoop();
+		const { call, ui, fake, reply, state } = loop;
+		await call({ action: 'next' });
+		Object.assign(ui.ctx.modelRegistry, { hasConfiguredAuth: () => false });
+		expect(await readResponse(loop)).toBeUndefined();
+		Object.assign(ui.ctx.modelRegistry, { hasConfiguredAuth: () => true });
+		const run = call(params, 'ralph_delegate');
+		expect(await readResponse(loop)).toBeUndefined();
+		reply();
+		await run;
+		expect(await readResponse(loop)).toBeUndefined();
+		await fake.commands.get('ralph')!.handler('pause', ui.ctx);
+		expect(await readResponse(loop)).toBeUndefined();
+		expect(state()).toMatchObject({ workerLaunches: { 'task:1': 1 } });
 	});
 
 	async function parentPrompt(fake: ReturnType<typeof createFakePi>, ui: FakeCtx) {
@@ -1111,7 +1141,7 @@ describe('delegation lifecycle', () => {
 		const prompt = await parentPrompt(loop.fake, loop.ui);
 		expect(prompt).toContain('prefer ralph_delegate (role implement)');
 		expect(prompt).toContain('even after local edits or with unstaged changes');
-		expect(await readResponse(loop)).toEqual([]);
+		expect((await readResponse(loop))?.[0]?.arguments.role).toBe('investigate');
 		expect(loop.state()).not.toHaveProperty('workerLaunches');
 	});
 
@@ -1200,7 +1230,7 @@ describe('delegation lifecycle', () => {
 		const loop = await workerLoop(false, goal);
 		const { fake, ui, call, reply, state } = loop;
 		const request = { ...params, role: review ? 'review' : 'investigate' };
-		expect(await readResponse(loop)).toEqual([]);
+		expect((await readResponse(loop))?.[0]?.arguments.role).toBe(request.role);
 		const prompt = await parentPrompt(fake, ui);
 		expect(prompt).toContain(`prefer ralph_delegate (role ${request.role})`);
 		expect(prompt).toContain(review ? 'use review only' : 'use investigate only');

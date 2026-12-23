@@ -446,7 +446,9 @@ Include every pending handle **from one batch** exactly once. Decide separate ba
 
 Use Pi with model-only tool exposure, nested permission checks (tested with 1.10.0). Workers use the session’s tool implementations through Pi, including replacements such as better-edit. They inherit model-visible skill descriptions and can load skill files if given `read`. These descriptions and requested content go to the worker model. No extension is reloaded. Call `ralph_delegate` directly, even in codemode-only sessions. Scripts and other tools cannot call it. Use direct sibling calls or `additional` for parallel work, not a wrapper. Missing or disabled tools are not silently replaced. If unavailable, over the limit or unsure of independence, work directly. Never change permissions, stash, reset or commit user work to enable delegation.
 
-Ordinary direct reads are not intercepted to encourage delegation. A tool error inside a worker goes back to that worker so it can correct the call or report missing evidence.
+**Automatic read batches:** With delegation enabled during active loop work, Ralph routes four or more direct `read` calls in one assistant response to one background investigation (review during goal re-evaluation). It includes the requested paths and line ranges. The parent receives a job ID instead of raw file contents and can continue unrelated work; the report or checkpoint arrives automatically. This can incur worker and parent model charges. Normal permissions, concurrency, launch limits and deadlines apply.
+
+Ralph does this at most once per selected task or taskless goal phase per iteration. Read again directly for verification. Small batches, nested calls (including codemode scripts), calls alongside Ralph controls, signed or unsupported calls, and batches that cannot be admitted stay direct. No automatic dispatch in ordinary chat, while paused or during handoff. A tool error inside a worker goes back to that worker so it can correct the call or report missing evidence.
 
 ### Investigate or review
 

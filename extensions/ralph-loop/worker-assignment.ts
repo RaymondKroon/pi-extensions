@@ -21,6 +21,7 @@ export interface ParentState {
 	activeTaskId?: number;
 	activeTaskTitle?: string;
 	workerLaunches?: LaunchCounts;
+	autoReadKeys?: string[];
 }
 
 // Derived from the parent, never a caller-selected escape from task checks.

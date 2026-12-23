@@ -250,7 +250,7 @@ export function workerItems(ctx: ExtensionContext, settings: DelegationSettings,
 	return [
 		...keys(flags).map(key => ({
 			id: prefix + key, label: flags[key], description: ({
-				enabled: 'Start Pi sessions with the tools chosen below. Check the Models tab first. Disabling cancels workers.',
+				enabled: 'Allow worker model calls, including automatic delegation of 4+ direct reads during loop work. Disabling cancels workers.',
 				parallel: 'Off runs one worker at a time.',
 				directEdits: 'Enable the implement role. Changes are immediate in the shared checkout, with no rollback.'
 			})[key], currentValue: settings[key] ? 'enabled' : 'disabled', values: ['disabled', 'enabled']
