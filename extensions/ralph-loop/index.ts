@@ -5691,7 +5691,7 @@ export default function (pi: ExtensionAPI) {
 			{
 				id: 'contextThreshold',
 				label: 'Default threshold',
-				description: 'Parent and worker context threshold for models without an explicit override.',
+				description: 'Enter edits the default for models without an override. To change the current override, open Model overrides.',
 				currentValue: contextThresholdLabel(contextThresholdFor(config, ctx)),
 				submenu: (currentValue, done) =>
 					numericSettingSubmenu(

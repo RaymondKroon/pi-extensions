@@ -175,9 +175,15 @@ export function createRalphSettings(
 					if (item.id === 'scope' && scope) item.currentValue = scopeNames[scope];
 					else {
 						const { saved, inUse } = detail(item.id);
-						// The row is always about the selected scope. On a
-						// narrow pane, the selected row's help carries In use.
-						item.currentValue = bodyWidth >= 72 ? `${saved}  ·  ${effectiveLabel(item.id, inUse)}` : saved;
+						if (item.id === 'contextThreshold' && threshold) {
+							// Pi reserves the widest label plus cursor, gap and right padding.
+							const room = bodyWidth - Math.max(...currentRows.map(row => visibleWidth(row.label))) - 6;
+							const active = `${saved}  ·  Active: ${threshold.value}`;
+							item.currentValue = [`${active} (${threshold.source})`, active, `${saved}→${threshold.value}`]
+								.find(line => visibleWidth(line) <= room) ?? saved;
+						} else {
+							item.currentValue = bodyWidth >= 72 ? `${saved}  ·  In use: ${inUse}` : saved;
+						}
 					}
 				}
 				body = lists[tab]!.render(bodyWidth);

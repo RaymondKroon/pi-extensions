@@ -10206,7 +10206,13 @@ describe('ralph-loop extension (global config store)', () => {
 			expect(text(width)).toMatch(/Model overrides\s+70%/);
 			expect(text(width)).not.toContain('In use: 80%');
 		}
-		input(down, '\r');
+		input(down);
+		const selected = (width = 90) => text(width).split('\n').find(line => line.includes('→ Default threshold'));
+		expect(selected()).toMatch(/→ Default threshold +80% +· +Active: 70% \(Directory model override\)/);
+		expect(selected(64)).toContain('Active: 70%');
+		expect(selected(42)).toContain('80%→70%');
+		input('\r');
+		expect(text()).toContain('Active: 70% · Directory model override');
 		expect(text()).toContain('Fallback: 80% (Directory)');
 		expect(text()).not.toContain('In use: 80%');
 		input('\x1b', down, down, down, down, '\r');
@@ -10277,14 +10283,14 @@ describe('ralph-loop extension (global config store)', () => {
 			return stripVTControlCharacters(lines.join('\n'));
 		};
 		expect(text()).toContain('Active: 80% · Global model override · openai/gpt-4o');
-		expect(text()).toMatch(/Default threshold\s+70%\s+·\s+Fallback: 70% \(Directory\)/);
+		expect(text()).toMatch(/Default threshold +70% +· +Active: 80% \(Global model override\)/);
 		for (const width of [28, 42]) {
 			expect(text(width)).toContain('Active: 80%');
 			expect(text(width)).toContain('Global model override');
 			expect(text(width)).toContain('openai/gpt-4o');
 		}
 		input('\r', '\r'); // Session
-		expect(text()).toMatch(/Default threshold\s+Unset/);
+		expect(text()).toMatch(/Default threshold +Unset +· +Active: 80% \(Global model override\)/);
 		expect(text()).toContain('Active: 80% · Global model override');
 		input(down, '\r', '\x15', '80', '\r'); // even an equal Session fallback loses to the exact key
 		expect(text()).toContain('Active: 80% · Global model override');
