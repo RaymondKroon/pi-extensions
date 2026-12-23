@@ -26,13 +26,13 @@ export function resolveSetting(profiles: Record<ConfigScope | 'builtIn', Setting
 	for (const scope of precedence) {
 		const profile = profiles[scope];
 		const exact = overrideValue(profile, key);
-		if (exact !== undefined && valid(exact)) return { value: exact, scope };
+		if (exact !== undefined && valid(exact)) return { value: exact, scope, key };
 	}
 	// Defaults fill missing models; they never shadow an explicit model override.
 	if (fallbackKey !== key) {
 		for (const scope of precedence) {
 			const value = overrideValue(profiles[scope], fallbackKey);
-			if (value !== undefined && valid(value)) return { value, scope };
+			if (value !== undefined && valid(value)) return { value, scope, key: fallbackKey };
 		}
 	}
 	return undefined;

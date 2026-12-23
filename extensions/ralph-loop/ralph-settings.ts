@@ -71,7 +71,8 @@ export function createRalphSettings(
 	onClose: () => void,
 	requestRender: () => void,
 	height: () => number,
-	detail?: (id: string) => { saved: string; inUse: string }
+	detail?: (id: string) => { saved: string; inUse: string },
+	activeThreshold?: () => { value: string; source: string; model: string }
 ) {
 	let tab = 0;
 	let editing: string | undefined;
@@ -120,7 +121,22 @@ export function createRalphSettings(
 			const divider = !compact;
 			const header = compact && innerHeight < 5
 				? [label, nav].slice(0, innerHeight - 1) : [...heading, nav];
-			const bodyHeight = innerHeight - header.length - Number(divider);
+			const availableHeight = innerHeight - header.length - Number(divider);
+			const summary: string[] = [];
+			if (!editing && group.name === 'Context' && activeThreshold && availableHeight > 1) {
+				const { value, source, model } = activeThreshold();
+				const active = theme.fg('accent', theme.bold(`Active: ${value}`));
+				const line = [active, source, model].filter(Boolean).join(' · ');
+				if (visibleWidth(line) <= bodyWidth) summary.push(line);
+				else {
+					const first = `${active} · ${source}`;
+					if (visibleWidth(first) <= bodyWidth) summary.push(first);
+					else summary.push(active, source);
+					if (model) summary.push(model);
+					summary.length = Math.min(summary.length, availableHeight - 1);
+				}
+			}
+			const bodyHeight = availableHeight - summary.length;
 			const currentRows = rows[tab]!;
 			const originals = currentRows.map(item => item.currentValue);
 			let body: readonly string[];
@@ -153,7 +169,7 @@ export function createRalphSettings(
 			const content = body.slice(offset, offset + bodyHeight);
 			while (content.length < bodyHeight) content.push('');
 			const fit = (line: string) => truncateToWidth(line, bodyWidth, '…');
-			if (!framed) return [...header, ...content].map(fit);
+			if (!framed) return [...header, ...summary, ...content].map(fit);
 			const border = (line: string) => theme.fg('accent', line);
 			const bar = '─'.repeat(panelWidth - 2);
 			const frameLine = (line: string) => {
@@ -161,7 +177,7 @@ export function createRalphSettings(
 				return border('│') + padding + text + ' '.repeat(bodyWidth - visibleWidth(text)) + padding + border('│');
 			};
 			return [border(`╭${bar}╮`), ...header.map(frameLine),
-				...(divider ? [border(`├${bar}┤`)] : []), ...content.map(frameLine), border(`╰${bar}╯`)];
+				...(divider ? [border(`├${bar}┤`)] : []), ...summary.map(frameLine), ...content.map(frameLine), border(`╰${bar}╯`)];
 		},
 		invalidate: () => lists[tab]!.invalidate(),
 		handleInput(data: string) {

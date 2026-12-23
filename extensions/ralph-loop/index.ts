@@ -5690,7 +5690,7 @@ export default function (pi: ExtensionAPI) {
 			},
 			{
 				id: 'contextThreshold',
-				label: 'Default context threshold',
+				label: 'Default (fallback)',
 				description: 'Parent and worker context threshold for models without an explicit override.',
 				currentValue: contextThresholdLabel(contextThresholdFor(config, ctx)),
 				submenu: (currentValue, done) =>
@@ -5887,11 +5887,7 @@ export default function (pi: ExtensionAPI) {
 			},
 			{
 				id: 'contextModels', label: 'Model overrides', currentValue: '',
-				get description() {
-					const model = modelConfigKey(ctx);
-					const active = safeModel(model) ? `In use: ${detail(thresholdPrefix + model).inUse} for ${model}. ` : '';
-					return active + 'Search all models, edit a percentage or clear it to remove the override in this scope.';
-				},
+				description: 'Search all models, edit a percentage or clear it to remove the override in this scope.',
 				submenu: (_, done) => contextModels(
 					ctx.modelRegistry.getAvailable().map(m => `${m.provider}/${m.id}`).filter(safeModel).sort(), configured(),
 					model => detail(thresholdPrefix + model), thresholdEditor,
@@ -5901,6 +5897,16 @@ export default function (pi: ExtensionAPI) {
 		];
 		const thresholdEditor = items.find(i => i.id === 'contextThreshold')!.submenu!;
 		const safeModel = (key: string) => key.includes('/') && !/[\p{Cc}\p{Cf}]/u.test(key);
+		const activeThreshold = () => {
+			const model = modelConfigKey(ctx);
+			const found = resolvedValue(effectiveProfiles, thresholdPrefix + model);
+			const value = contextThresholdLabel(state?.enabled ? state.contextThreshold : contextThresholdFor(config, ctx));
+			// A restored loop can still be using its saved threshold rather than today's settings.
+			const source = !found || contextThresholdLabel(Number(found.value.slice(0, -1)) / 100) !== value
+				? 'Active loop'
+				: `${scopeNames[found.scope]} ${found.key === keyFor('contextThreshold') ? 'fallback' : 'model override'}`;
+			return { value, source, model: safeModel(model) ? model : '' };
+		};
 		const configured = () => [...new Set(Object.values(effectiveProfiles).flatMap(p => Object.keys(p)
 			.filter(k => k.startsWith(thresholdPrefix) && overrideValue(p, k) !== undefined)
 			.map(k => k.slice(thresholdPrefix.length)).filter(safeModel)))].sort();
@@ -5963,7 +5969,7 @@ export default function (pi: ExtensionAPI) {
 				}
 		};
 		return (theme: RalphViewTheme, onClose: () => void, requestRender: () => void, height: () => number) =>
-			createRalphSettings(items, theme, change, onClose, requestRender, height, detail);
+			createRalphSettings(items, theme, change, onClose, requestRender, height, detail, activeThreshold);
 	};
 
 	const openConfig = async (ctx: ExtensionCommandContext) => {

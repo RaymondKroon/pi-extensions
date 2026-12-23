@@ -10177,7 +10177,7 @@ describe('ralph-loop extension (global config store)', () => {
 		expect(rows()).toMatch(/Investigate thinking\s+inherit/);
 	});
 
-	test('Model overrides help and loop status follow the active provider/model and default fallback', async () => {
+	test('Context summary and loop status follow the active provider/model and default fallback', async () => {
 		const { fake, ui, state } = await freshLoop();
 		const model = { provider: 'openai', id: 'gpt-4o', contextWindow: 128000 };
 		const other = { ...model, provider: 'other' };
@@ -10192,7 +10192,8 @@ describe('ralph-loop extension (global config store)', () => {
 		expect(text()).toMatch(/Model overrides\s+1 configured/);
 		const check = (provider: string, percent: number, source: string) => {
 			expect(text()).not.toContain('In use: None');
-			expect(text()).toContain(`In use: ${percent}% (${source}) for ${provider}/gpt-4o`);
+			const kind = source === 'Default' ? 'fallback' : 'model override';
+			expect(text()).toContain(`Active: ${percent}% · ${source} ${kind} · ${provider}/gpt-4o`);
 			expect(statusLine(ui.widgets)).toContain(`10% / ${percent}%`);
 			expect(state()).toMatchObject({ contextThreshold: percent / 100 });
 		};
@@ -10206,6 +10207,42 @@ describe('ralph-loop extension (global config store)', () => {
 		input('\r', down, '\r', '\x15', '\r'); // clear the Directory override
 		expect(text()).toMatch(/Model overrides\s+0 configured/);
 		check('openai', 50, 'Default');
+		await fake.fire('session_shutdown', ui.ctx);
+	});
+
+	test('Context opens with the effective model override, independent of the fallback and save scope', async () => {
+		const { fake, ui } = await freshLoop();
+		const model = { provider: 'openai', id: 'gpt-4o', contextWindow: 128000 };
+		Object.assign(ui.ctx, { model, modelRegistry: { getAvailable: () => [model] } });
+		let view = await openLoopSettings(fake, ui);
+		const input = (...keys: string[]) => keys.forEach(key => view.handleInput(key));
+		const down = '\x1b[B';
+		input('\t', '\r', down, down, down, down, down, '\r', '\r', '\r', '\x15', '80', '\r'); // Global model
+		view = await openLoopSettings(fake, ui);
+		input('\t', down, '\r', '\x15', '70', '\r'); // Directory fallback
+		view = await openLoopSettings(fake, ui);
+		input('\t');
+		const text = (width = 90) => {
+			const lines = view.render(width);
+			expect(lines.every(line => visibleWidth(line) <= width)).toBeTrue();
+			return stripVTControlCharacters(lines.join('\n'));
+		};
+		expect(text()).toContain('Active: 80% · Global model override · openai/gpt-4o');
+		expect(text()).toMatch(/Default \(fallback\)\s+70%\s+·\s+In use: 70% \(Directory\)/);
+		for (const width of [28, 42]) {
+			expect(text(width)).toContain('Active: 80%');
+			expect(text(width)).toContain('Global model override');
+			expect(text(width)).toContain('openai/gpt-4o');
+		}
+		input('\r', '\r'); // Session
+		expect(text()).toMatch(/Default \(fallback\)\s+Unset/);
+		expect(text()).toContain('Active: 80% · Global model override');
+		input(down, '\r', '\x15', '80', '\r'); // even an equal Session fallback loses to the exact key
+		expect(text()).toContain('Active: 80% · Global model override');
+		Object.assign(ui.ctx, { model: undefined });
+		await fake.fire('model_select', ui.ctx, {});
+		expect(text()).toContain('Active: 80% · Session fallback');
+		expect(text()).not.toContain('__default__');
 		await fake.fire('session_shutdown', ui.ctx);
 	});
 
