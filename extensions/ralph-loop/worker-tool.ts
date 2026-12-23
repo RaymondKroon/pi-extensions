@@ -18,12 +18,15 @@ const readExample = '{"role":"review","question":"Check empty input handling.","
 const checkpointGuidance = 'Prefer continue with focused steering while useful work remains; concern is not a stop signal. Finish only if findings suffice or work is genuinely blocked.';
 const work = {
 	role: Type.Union([Type.Literal('investigate'), Type.Literal('review'), Type.Literal('implement')], {
-		description: 'Required to run. For investigate/review send only role, question and files per worker.'
+		description: 'Required to run. Investigate/review take role, question, files and optional skills.'
 	}),
 	question: Type.String({ minLength: 1, maxLength: 2000, description: 'Required to run. Focused question and relevant constraints, not a task ID.' }),
 	files: Type.Array(Type.String({ minLength: 1, maxLength: 512 }), {
 		maxItems: 16, description: 'Required to run. Suggested starting paths, not an access list. Use [] if unknown.'
 	}),
+	skills: Type.Optional(Type.Array(Type.String({ minLength: 1 }), {
+		description: 'Exact parent-visible skill names for this worker. Omit to inherit all; [] for none.'
+	})),
 	writes: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 512 }), {
 		minItems: 1, maxItems: 16, description: 'Required for implement only. Intended outputs for coordination, not an access list.'
 	})),
@@ -51,8 +54,9 @@ const parameters = Type.Object({
 	}, { additionalProperties: false }), { minItems: 1, maxItems: 32, description: 'decide only. One decision for every paused handle in one batch.' }))
 }, { additionalProperties: false });
 
-function assignmentsFor(input: Static<typeof parameters>, standalone: boolean) {
+function assignmentsFor(input: Static<typeof parameters>, standalone: boolean, visible: Skill[]) {
 	const { additional = [], decisions, action, background, ...first } = input;
+	const names = new Set(visible.map(skill => skill.name));
 	if (decisions !== undefined) throw Error('Use action decide for checkpoints.');
 	return [first, ...additional].map((request, index) => {
 		const { role, question, files, writes, task, dependsOn, resources, independent } = request;
@@ -70,12 +74,15 @@ function assignmentsFor(input: Static<typeof parameters>, standalone: boolean) {
 		} else if (standalone && (task !== undefined || dependsOn !== undefined)) {
 			issues.push('Omit task and dependsOn outside active backlog work.');
 		}
+		if (request.skills?.some(name => !names.has(name))) issues.push('Use only exact parent-visible skill names.');
 		if (issues.length || !role || !question || !files) {
 			const hint = role === 'implement' ? 'Include files ([] if there are no other inputs) and nonempty writes.' :
-				`Use role, question and files only. Use [] if paths are unknown. Example: ${readExample}`;
+				`Use role, question, files and optional skills. Use [] if paths are unknown. Example: ${readExample}`;
 			throw Error(`${where}: ${issues.join(' ')} ${hint}`);
 		}
-		return { ...request, role, question, files };
+		const requested = request.skills && new Set(request.skills);
+		const skills = requested ? visible.filter(skill => requested.has(skill.name)) : visible;
+		return { ...request, role, question, files, skills };
 	});
 }
 
@@ -208,7 +215,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 		const question = 'Automatic read batch. Read these requested paths and line ranges for the current assignment. ' +
 			'Report relevant findings with path and line evidence, and identify any gaps. Do not edit. Reads: ' +
 			JSON.stringify(reads.map(call => call.arguments));
-		const request = { role, question, files: [...files], background: true };
+		const request = { role, question, files: [...files], skills: [], background: true };
 		try {
 			const active = pi.getActiveTools();
 			if (!active.includes(DELEGATE) || !active.includes('read') ||
@@ -250,6 +257,7 @@ export function createWorkerTool(pi: ExtensionAPI, parent: Parent, pool = new Wo
 			},
 			description: `Call directly, never through codemode or another tool. Read example: ${readExample}
 Run: every assignment requires role, question and files. Suggest starting files or use []. Paths guide the worker, not access control. Include constraints in question. For investigate/review never pass task, dependsOn, resources, independent or writes. Use separate calls in one response or additional for independent parallel work. Excess work is skipped, not queued.
+Choose skills separately for each assignment, including additional siblings. Use skills:[] for routine reads, exact parent-visible names for a specialized workflow, or omit skills to inherit all when broader guidance is useful. Skills do not grant tools.
 Foreground calls can overlap; the parent waits for their results. Use background:true for independent work across turns. A job ID returns immediately; one automatic notification brings the report or checkpoint. Do not poll, overlap edits, complete tasks or cycle before reviewing outstanding results.
 Ordinary chat needs no loop. While paused or awaiting a decision or goal approval, use investigate/review only. During active Ralph work select a task with ralph_todo next first, except for task-less planning (investigate) or fresh re-evaluation (review).
 If implementation is enabled, prefer implement for bounded coding tasks. For concurrent calls, declare disjoint paths and include resources and independent on every implementation, even the first. Workers edit the shared checkout directly, including staged or unstaged work. Preserve existing changes. Declare intended inputs in files and outputs in writes. Only in an active loop also specify task and dependsOn in contiguous backlog order. Work serially if unsure. Explain blocked delegation.
@@ -302,7 +310,7 @@ Verify changes yourself. Even failed or cancelled workers can leave changes; ins
 					throw Error('Ralph is waiting; only investigate and review roles are available');
 				}
 				if (action !== 'run') throw Error('Unknown worker action');
-				const assignments = assignmentsFor(params, mode !== 'work');
+				const assignments = assignmentsFor(params, mode !== 'work', parent.skills?.() ?? []);
 				const implementation = assignments.some(a => a.role === 'implement');
 				if ([...batches.values()].some(batch => batch.draining)) throw Error('Wait for cancelled worker tools to settle');
 				const prior = [...batches.values()].flatMap(batch => batch.assignments);
@@ -329,7 +337,6 @@ Verify changes yourself. Even failed or cancelled workers can leave changes; ins
 					if (conflict) throw Error(conflict);
 				}
 				if (prior.length && !prefix.count) throw Error(prefix.reason);
-				const skills = parent.skills?.() ?? [];
 				// Pi may still be unwinding a host tool after a worker timeout or
 				// cancellation. Keep its conflict reservation until both have ended.
 				let outstanding = 0;
@@ -434,7 +441,7 @@ Verify changes yourself. Even failed or cancelled workers can leave changes; ins
 									lines[i] = `${label} · ${activity} · ${usageLabel(usage)}`;
 									update();
 								}, {
-									skills, tools, codemode: selected.includes('codemode') && pi.getActiveTools().includes('codemode'),
+									skills: assignments[i]!.skills, tools, codemode: selected.includes('codemode') && pi.getActiveTools().includes('codemode'),
 									cycling: { settings, approve: point => barrier.pause(i, point) },
 									observer: {
 										session: job.tracking.session,

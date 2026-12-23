@@ -1080,7 +1080,7 @@ describe('delegation lifecycle', () => {
 		expect(routed).toHaveLength(2);
 		expect(routed![1]).toMatchObject({ name: 'bash', id: 'other', arguments: { command: 'pwd' } });
 		expect(routed![0]).toMatchObject({ id: 'read-0', name: 'ralph_delegate',
-			arguments: { files: ['a.ts'], role: 'investigate', background: true } });
+			arguments: { files: ['a.ts'], skills: [], role: 'investigate', background: true } });
 		expect(routed![0]!.arguments.question).toContain('"offset":4,"limit":1');
 		expect(state()).not.toHaveProperty('workerLaunches');
 		const tool = fake.tools.get('ralph_delegate') as { execute(...args: unknown[]): Promise<unknown> };
@@ -1201,6 +1201,8 @@ describe('delegation lifecycle', () => {
 		await expect(run({ ...params, task: '1' })).rejects.toThrow('Omit task');
 		await expect(run({ ...params, additional: [{ ...params, files: undefined }] })).rejects.toThrow('additional[0]: Provide files');
 		await expect(run({ ...params, additional: [{ ...params, writes: params.files }] })).rejects.toThrow('additional[0]: Omit writes');
+		await expect(run({ ...params, skills: ['unknown'] })).rejects.toThrow('run: Use only exact parent-visible skill names');
+		await expect(run({ ...params, additional: [{ ...params, skills: ['unknown'] }] })).rejects.toThrow('additional[0]: Use only exact parent-visible skill names');
 		await expect(run({ role: 'implement', question: 'Fix' })).rejects.toThrow('Provide files, writes');
 		await expect(run({ ...params, action: 'accept', handle: 'fake' })).rejects.toThrow('Unknown worker action');
 		await expect(run({ ...params, action: 'decide', decisions: [] })).rejects.toThrow('Use only action decide and decisions');

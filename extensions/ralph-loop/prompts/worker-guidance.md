@@ -4,6 +4,7 @@ example_input: |
   { "phase": "execution", "parallel": true, "implementation": false, "directEdits": true }
 ---
 Keep small lookups local. Before a broad survey, use checkpoint evidence and targeted search to locate exact files. For a new, separable research-only question, prefer ralph_delegate (role {{#if (eq phase "re-evaluation")}}review{{else}}investigate{{/if}}) before reading those files yourself. Give relevant symbols or ranges and ask for path:symbol evidence and gaps. Verify results yourself with focused reads and tests, not a second survey.
+Choose skills per worker: use skills:[] for routine reads, list exact parent-visible skill names for specialized work, or omit skills to inherit all when broader guidance helps. Each sibling chooses independently.
 Ralph can route four or more direct reads in one response to a background worker. If you get a job ID instead of file contents, continue independent work or end your turn and wait for the report. Do not duplicate the investigation.
 {{#if (eq phase "re-evaluation")}}
 During fresh goal re-evaluation use review only.

@@ -858,8 +858,11 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		git('-c', 'user.name=Tester', '-c', 'user.email=test@example.com', 'commit', '-qm', 'base');
 		await writeFile(join(projectDir, '.git', 'info', 'exclude'), '.pi/\n');
 		await rm(join(agentDir, 'ralph', 'e2e-session.ralph'));
+		await mkdir(join(agentDir, 'skills'), { recursive: true });
+		for (const file of ['a', 'b']) await writeFile(join(agentDir, 'skills', file + '.md'),
+			`---\nname: ${file}\ndescription: Guidance for package ${file}\n---\nInstructions`);
 		const proposal = (file: string) => ({
-			role: 'implement', question: 'Bump ' + file, files: [file], writes: [file], independent: 'Different package', resources: []
+			role: 'implement', skills: [file], question: 'Bump ' + file, files: [file], writes: [file], independent: 'Different package', resources: []
 		});
 		const worker: ScriptedResponder = body => {
 			const text = JSON.stringify(body.messages);
@@ -885,6 +888,11 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await sess.prompt('Delegate both changes.');
 		const requests = endpoint.requests.map(requestText);
 		expect(requests[7]).toContain('2 paused');
+		for (const text of [...requests.slice(1, 3), ...requests.slice(8, 12)]) {
+			const first = text.includes('Bump a');
+			expect(text).toContain(first ? 'Guidance for package a' : 'Guidance for package b');
+			expect(text).not.toContain(first ? 'Guidance for package b' : 'Guidance for package a');
+		}
 		for (const text of requests.slice(8, 12)) {
 			expect(text).toContain(text.includes('Bump a') ? 'verify A' : 'verify B');
 			expect(text).not.toContain('Successfully replaced');
@@ -950,14 +958,18 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect(git('status', '--porcelain')).toBe('');
 	});
 
-	test('a worker inherits model-visible skills and loads the manifest through the active reader', async () => {
+	test('worker skills reject hidden names, allow none and inherit on the next launch through the active reader', async () => {
 		const manifest = join(agentDir, 'skills', 'example', 'SKILL.md');
 		await mkdir(join(agentDir, 'skills', 'example'), { recursive: true });
 		await writeFile(manifest, '---\nname: example\ndescription: Check an example\n---\nSKILL_BODY');
 		await writeFile(join(agentDir, 'skills', 'hidden.md'), '---\nname: hidden\ndescription: Manual only\ndisable-model-invocation: true\n---\nSECRET');
 		await writeFile(join(projectDir, 'app.ts'), 'source');
+		const assignment = { role: 'investigate', files: ['app.ts'], question: 'Find the example.' };
 		const script = [
-			toolCallResponder('ralph_delegate', { role: 'investigate', files: ['app.ts'], question: 'Find the example.' }, 'worker'),
+			toolCallResponder('ralph_delegate', { ...assignment, skills: ['example', 'hidden'] }, 'hidden'),
+			toolCallResponder('ralph_delegate', { ...assignment, skills: [] }, 'none'),
+			textResponder(JSON.stringify({ answer: 'No skills', evidence: [], gaps: [], blocked: false })),
+			toolCallResponder('ralph_delegate', assignment, 'worker'),
 			toolCallResponder('read', { path: manifest }, 'read_skill'),
 			toolCallResponder('read', { path: join(projectDir, 'app.ts') }, 'read_assigned_absolute'),
 			textResponder(JSON.stringify({ answer: 'OK', evidence: [], gaps: [], blocked: false })),
@@ -971,14 +983,16 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		});
 		await sess.prompt('Use a worker.');
 		await sess.waitForIdle();
-		expect(endpoint.requests).toHaveLength(5);
-		expect(requestText(endpoint.requests[1]!)).toContain('Check an example');
-		expect(requestText(endpoint.requests[1]!)).not.toContain('Manual only');
-		expect(requestText(endpoint.requests[1]!)).not.toContain('SKILL_BODY');
+		const requests = endpoint.requests.map(requestText);
+		expect(requests).toHaveLength(8);
+		expect(requests[1]).toContain('Use only exact parent-visible skill names');
+		expect(requests[2]).not.toMatch(/Check an example|Manual only|SKILL_BODY/);
+		expect(requests[4]).toContain('Check an example');
+		expect(requests[4]).not.toMatch(/Manual only|SKILL_BODY/);
 		expect(calls).toEqual([['worker', manifest], ['worker', join(projectDir, 'app.ts')]]);
-		expect(requestText(endpoint.requests[2]!)).toContain('SKILL_BODY');
-		expect(requestText(endpoint.requests[3]!)).toContain('source');
-		expect(requestText(endpoint.requests[4]!)).not.toContain('SKILL_BODY');
+		expect(requests[5]).toContain('SKILL_BODY');
+		expect(requests[6]).toContain('source');
+		expect(requests[7]).not.toContain('SKILL_BODY');
 	});
 
 	for (const editor of ['builtin', 'better-edit', 'codemode']) test('worker preserves staged and unstaged edits in the shared checkout; only parent verifies and completes: ' + editor, async () => {

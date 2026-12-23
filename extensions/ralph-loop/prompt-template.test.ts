@@ -104,6 +104,8 @@ describe('prompt-template', () => {
 			expect(prompt.includes('Prefer eligible parallel implementation')).toBe(phase !== 're-evaluation');
 			expect(prompt.includes('While the goal has no tasks, use investigate only')).toBe(phase === 'planning');
 			expect(prompt).toContain('one ralph_delegate call using additional');
+			expect(prompt).toContain('skills:[] for routine reads');
+			expect(prompt).toContain('omit skills to inherit all');
 		}
 	});
 
