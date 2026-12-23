@@ -5887,7 +5887,7 @@ export default function (pi: ExtensionAPI) {
 			},
 			{
 				id: 'contextModels', label: 'Model overrides', currentValue: '',
-				description: 'The current model override appears first. Clear a percentage to remove it in this scope, or choose Add to search.'
+				description: 'The current model override is bold. Clear a percentage to remove it in this scope, or choose Add to search.'
 			},
 			...modelRows()
 		];
@@ -5970,7 +5970,8 @@ export default function (pi: ExtensionAPI) {
 				openModels: (close, rows) => contextModels(
 					ctx.modelRegistry.getAvailable().map(m => `${m.provider}/${m.id}`).filter(safeModel).sort(), configured(),
 					model => detail(thresholdPrefix + model), thresholdEditor,
-					(model, value) => change(thresholdPrefix + model, value), close, modelConfigKey(ctx), rows)
+					(model, value) => change(thresholdPrefix + model, value), close,
+					{ current: modelConfigKey(ctx), bold: row => theme.bold(row), height: rows })
 			});
 	};
 

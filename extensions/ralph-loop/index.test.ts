@@ -10179,7 +10179,7 @@ describe('ralph-loop extension (global config store)', () => {
 		expect(rows()).toMatch(/Investigate thinking\s+inherit/);
 	});
 
-	test('Context exposes the current override at entry and first in a long list, including inherited duplicates', async () => {
+	test('Context shows the active override without reordering the list, including inherited duplicates', async () => {
 		execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: dir });
 		const model = { provider: 'openai-codex', id: 'gpt-6.3-astra', contextWindow: 128000 };
 		const current = `${model.provider}/${model.id}`;
@@ -10219,14 +10219,18 @@ describe('ralph-loop extension (global config store)', () => {
 		for (const width of [90, 42]) {
 			expect(text(width)).toContain('Model overrides (7)');
 			expect(text(width)).toContain('↑↓');
-			expect(text(width)).toContain(`→ 70% current ${current}`);
+			expect(text(width)).toContain('→ + Add model override');
 			expect(text(width)).toContain('another/model-5');
-			expect(text(width)).toContain('Saved: 70% · In use: 70% (Directory)');
+			expect(text(width).indexOf(`70% ${current}`)).toBeGreaterThan(text(width).indexOf('another/model-5'));
 		}
+		const toCurrent = Array(7).fill(down);
+		input(...toCurrent);
+		expect(text()).toContain(`→ 70% ${current}`);
+		expect(text()).toContain('Saved: 70% · In use: 70% (Directory)');
 		input('\r', '\x15', '\r'); // clearing Directory reveals the same Global override
 		expect(text()).toContain('Active: 70% · Global model override');
 		input('\x1b[A', '\x1b[A', '\x1b[A', '\x1b[A', '\x1b[A', '\r'); // Save to Global
-		input(down, down, down, down, down, '\r', '\r', '\x15', '\r');
+		input(down, down, down, down, down, '\r', ...toCurrent, '\r', '\x15', '\r');
 		expect(text()).toContain('Active: 80% · Directory fallback');
 		expect(text()).toMatch(/Model overrides\s+6 configured/);
 		await fake.fire('session_shutdown', ui.ctx);
@@ -10259,7 +10263,7 @@ describe('ralph-loop extension (global config store)', () => {
 			if (next === other) check('other', 50, 'Default');
 			else check('openai', 67, 'Directory');
 		}
-		input('\r', '\r', '\x15', '\r'); // clear the preselected Directory override
+		input('\r', down, '\r', '\x15', '\r'); // clear the Directory override
 		expect(text()).toMatch(/Model overrides\s+0 configured/);
 		check('openai', 50, 'Default');
 		await fake.fire('session_shutdown', ui.ctx);

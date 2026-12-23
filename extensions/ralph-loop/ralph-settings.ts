@@ -8,11 +8,11 @@ import type { RalphViewTheme } from './view-kit.ts';
 export function contextModels(available: string[], configured: string[],
 	detail: (model: string) => { saved: string; inUse: string }, editor: NonNullable<SettingItem['submenu']>,
 	save: (model: string, value: string) => void, close: () => void,
-	current = '', height: () => number = () => 14) {
+	options?: { current: string; bold: (row: string) => string; height: () => number }) {
 	const search = new Input();
 	let adding = false, index = 0;
 	let edit: ReturnType<typeof editor> | undefined;
-	const overrides = configured.includes(current) ? [current, '', ...configured.filter(m => m !== current)] : ['', ...configured];
+	const overrides = ['', ...configured];
 	const rows = () => adding ? available.filter(m => !configured.includes(m) && m.toLowerCase().includes(search.getValue().toLowerCase())) : overrides;
 	return {
 		invalidate() { edit?.invalidate(); search.invalidate(); },
@@ -24,7 +24,7 @@ export function contextModels(available: string[], configured: string[],
 			if (edit) return [...heading, ...edit.render(width)];
 			const title = adding ? ['Search available models', ...search.render(width)]
 				: [`Model overrides (${configured.length}) · ↑↓ move · Enter`];
-			const room = height() - title.length;
+			const room = (options?.height() ?? 14) - title.length;
 			// Reserve the same two detail lines even on Add so the list doesn't jump.
 			const capacity = Math.max(1, room - (room >= 5 ? 2 : 0));
 			const size = models.length > capacity ? Math.max(1, capacity - 1) : capacity;
@@ -35,15 +35,16 @@ export function contextModels(available: string[], configured: string[],
 				const cursor = start + i === index ? '→ ' : '  ';
 				if (!m) return cursor + '+ Add model override';
 				const [value, scope] = detail(m).inUse.split(' ');
-				const row = `${cursor}${value} ${m === current ? 'current ' : ''}${m}`;
-				return scope && visibleWidth(`${row} ${scope}`) <= width ? `${row} ${scope}` : row;
+				const row = `${cursor}${value} ${m}`;
+				const line = scope && visibleWidth(`${row} ${scope}`) <= width ? `${row} ${scope}` : row;
+				return m === options?.current ? options.bold(line) : line;
 			});
 			return [...title, ...(scroll ? [`${scroll} · ↑↓ scroll`] : []), ...lines, ...heading];
 		},
 		handleInput(data: string) {
 			if (edit) return edit.handleInput?.(data);
 			const models = rows();
-			if (matchesKey(data, Key.escape)) { if (!adding) return close(); adding = false; index = overrides.indexOf(''); }
+			if (matchesKey(data, Key.escape)) { if (!adding) return close(); adding = false; index = 0; }
 			else if (matchesKey(data, Key.up)) index = Math.max(0, index - 1);
 			else if (matchesKey(data, Key.down)) index = Math.max(0, Math.min(models.length - 1, index + 1));
 			else if (matchesKey(data, Key.enter)) {
