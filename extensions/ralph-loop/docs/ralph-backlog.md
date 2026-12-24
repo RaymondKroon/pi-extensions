@@ -202,8 +202,10 @@ return. Inside a task list, **H** still toggles completed tasks in that list.
 
 **Switching from auto:** No manual stop is needed. The confirmation shows
 task counts and previews open tasks by list. Except for the archive on a
-follow-up, the entire backlog stays active. Every open task becomes part of
-the plan. The Auto mode setting stays unchanged.
+follow-up, all lists stay in the backlog. Every open task becomes part of
+the plan. Completions already in the backlog before the first goal are still
+visible, but do not count toward its plan unless reopened. If no tasks are
+open, the first goal starts in planning. The Auto mode setting stays unchanged.
 
 Saving a draft or returning to chat from review **pauses auto work**.
 Messages refine the draft without resuming the backlog, even after reload.

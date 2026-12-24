@@ -1396,6 +1396,21 @@ describe('file persistence (open/save)', () => {
 		afterEach();
 	});
 
+	test('a first goal excludes prior completions until reopened, including across copies', () => {
+		const first = Backlog.parse('# ralph v2\nM list "Plan"\nT 9 Plan "History"\nD 9\nT 4 Plan "Carryover"\n');
+		first.startFirstGoal('New goal');
+		const copy = Backlog.empty();
+		copy.mergeFrom(Backlog.parse(first.render()), { goal: true });
+		expect(copy.counts()).toEqual({ open: 1, total: 2, completed: 1 });
+		expect(copy.goalPlanCounts('Plan')).toEqual({ open: 1, total: 1, completed: 0 });
+		copy.setDone('2', true);
+		expect(copy.goalPlanCounts()).toEqual({ open: 0, total: 1, completed: 1 });
+		copy.setDone('1', false);
+		expect(copy.goalPlanCounts()).toEqual({ open: 1, total: 2, completed: 1 });
+		copy.setDone('1', true);
+		expect(copy.goalPlanCounts()).toEqual({ open: 0, total: 2, completed: 2 });
+	});
+
 	test('a v3 backlog archives approval and completed work on follow-up, not open work', () => {
 		beforeEach();
 		const path = join(dir, 'session.db');

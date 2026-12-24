@@ -784,11 +784,23 @@ export class Backlog {
 	}
 
 	counts(category?: string): BacklogCounts {
-		const row = (
-			category === undefined
-				? this.db.prepare('SELECT COUNT(*) AS total, SUM(done) AS completed FROM tasks')
-				: this.db.prepare('SELECT COUNT(*) AS total, SUM(done) AS completed FROM tasks WHERE category = ?')
-		).get(...(category === undefined ? [] : [category])) as { total: number; completed: number | null };
+		return this.countTasks(category, false);
+	}
+
+	/** Exclude completed work that predates the confirmed goal. */
+	goalPlanCounts(category?: string): BacklogCounts {
+		return this.countTasks(category, true);
+	}
+
+	private countTasks(category: string | undefined, goalPlan: boolean): BacklogCounts {
+		const filters: string[] = [];
+		if (category !== undefined) filters.push('category = ?');
+		if (goalPlan) filters.push(`NOT EXISTS (
+			SELECT 1 FROM meta WHERE key = 'pre-goal-task' AND value = CAST(tasks.id AS TEXT)
+		)`);
+		const where = filters.length ? ` WHERE ${filters.join(' AND ')}` : '';
+		const row = this.db.prepare(`SELECT COUNT(*) AS total, SUM(done) AS completed FROM tasks${where}`)
+			.get(...(category === undefined ? [] : [category])) as { total: number; completed: number | null };
 		const completed = row.completed ?? 0;
 		return { open: row.total - completed, total: row.total, completed };
 	}
@@ -933,6 +945,15 @@ export class Backlog {
 		return this.goal()!;
 	}
 
+	/** Start the first confirmed goal with open work, leaving prior completions in the backlog. */
+	startFirstGoal(body: string): void {
+		if (this.goal()) throw new Error('This backlog already has a goal.');
+		this.setGoal(body);
+		for (const task of this.listTasks()) {
+			if (task.done) this.addMeta('pre-goal-task', String(task.id));
+		}
+	}
+
 	/** Replace an approved goal only after review. One save publishes both the
 	 * archive and the new plan. Open work keeps its IDs, checkpoints and logs. */
 	startFollowUp(body: string): void {
@@ -963,6 +984,7 @@ export class Backlog {
 	/** Delete the goal (with its evidence and checkpoint). */
 	deleteGoal(): void {
 		this.db.prepare('DELETE FROM goal WHERE id = 1').run();
+		this.db.exec("DELETE FROM meta WHERE key = 'pre-goal-task'");
 	}
 
 	private requireGoal(): Goal {
@@ -1142,7 +1164,12 @@ export class Backlog {
 		this.db
 			.prepare('UPDATE tasks SET done = ?, completed_at = ?, checkpoint = ?, checkpoint_iteration = ? WHERE id = ?')
 			.run(done ? 1 : 0, completedAt, done ? null : task.checkpoint, done ? null : task.checkpointIteration, id);
+		if (!done) this.forgetPreGoalTask(id);
 		return { ...task, done, completedAt, checkpoint: done ? null : task.checkpoint, checkpointIteration: done ? null : task.checkpointIteration };
+	}
+
+	private forgetPreGoalTask(id: number): void {
+		this.db.prepare("DELETE FROM meta WHERE key = 'pre-goal-task' AND value = ?").run(String(id));
 	}
 
 	/** Mark the task with the given position number done or open again. */
@@ -1231,6 +1258,7 @@ export class Backlog {
 		// Completion log entries belong to the task: delete them with it.
 		this.db.prepare('DELETE FROM completion_entries WHERE task_id = ?').run(id);
 		this.db.prepare('DELETE FROM tasks WHERE id = ?').run(id);
+		this.forgetPreGoalTask(id);
 	}
 
 	/** Delete the task with the given position number. See deleteTaskById. */
@@ -1326,6 +1354,12 @@ export class Backlog {
 			const goal = other.goal();
 			if (goal) {
 				this.setGoalRecord(goal);
+				this.db.exec("DELETE FROM meta WHERE key = 'pre-goal-task'");
+				for (const meta of other.listMeta()) {
+					if (meta.key !== 'pre-goal-task') continue;
+					const id = idBySource.get(Number(meta.value));
+					if (id !== undefined) this.addMeta(meta.key, String(id));
+				}
 				mergedGoal = true;
 			}
 		}

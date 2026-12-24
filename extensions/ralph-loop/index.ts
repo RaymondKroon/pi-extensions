@@ -999,8 +999,8 @@ function workerProfilesFor(ctx: ExtensionContext, store: ScopedConfigStore, bran
  * completed + 1, so the counter tracks work order even when tasks are
  * completed out of order or reference entries are interleaved.
  */
-function countTodoTasks(backlog: Backlog, category?: string): { current: number; total: number; done: boolean } {
-	const { open, total } = backlog.counts(category);
+function countTodoTasks(backlog: Backlog, category: string | undefined, goal: boolean) {
+	const { open, total } = goal ? backlog.goalPlanCounts(category) : backlog.counts(category);
 	return { current: open > 0 ? total - open + 1 : total, total, done: open === 0 && total > 0 };
 }
 
@@ -1104,7 +1104,7 @@ type GoalPhase = 'planning' | 'execution' | 're-evaluation';
  */
 function goalPhaseOf(backlog: Backlog, category?: string): GoalPhase | undefined {
 	if (!backlog.goal()) return undefined;
-	const counts = backlog.counts(category);
+	const counts = backlog.goalPlanCounts(category);
 	if (counts.total === 0) return 'planning';
 	if (counts.open === 0) return 're-evaluation';
 	return 'execution';
@@ -1231,9 +1231,8 @@ function snapshotBaselineFrom(backlog: Backlog, category?: string): BaselineSnap
 		openIds: backlog.listTasks(category).filter((task) => !task.done).map((task) => task.id),
 		doneIds: backlog.listTasks().filter((task) => task.done).map((task) => task.id)
 	};
-	const goal = backlog.goal();
-	if (goal)
-		snapshot.phase = counts.total === 0 ? 'planning' : counts.open === 0 ? 're-evaluation' : 'execution';
+	const phase = goalPhaseOf(backlog, category);
+	if (phase) snapshot.phase = phase;
 	return snapshot;
 }
 
@@ -2339,7 +2338,7 @@ export default function (pi: ExtensionAPI) {
 	// Cached from the TODO file at each refresh point (start, settle, cycle) so
 	// the status widget can show the current task number without reading the file
 	// on every streamed message update.
-	let taskCount: { current: number; total: number; done: boolean } | undefined;
+	let taskCount: ReturnType<typeof countTodoTasks> | undefined;
 	// Cached from the TODO file at each refresh point (start, settle, cycle) so
 	// the status widget can show the current goal state without reading the file
 	// on every streamed message update.
@@ -2454,8 +2453,8 @@ export default function (pi: ExtensionAPI) {
 	let finishUpAbort = false;
 
 	/** Refresh the cached task counter and goal state from a backlog. */
-	const refreshCounts = (backlog: Backlog, category?: string) => {
-		taskCount = countTodoTasks(backlog, category);
+	const refreshCounts = (backlog: Backlog, category?: string, goal = state?.mode === 'goal') => {
+		taskCount = countTodoTasks(backlog, category, goal);
 		goalState = goalStatus(backlog);
 		return taskCount;
 	};
@@ -3472,7 +3471,8 @@ export default function (pi: ExtensionAPI) {
 		const context = previous
 			? `Archives the approved goal, its evidence and ${counts.completed} completed task${counts.completed === 1 ? '' : 's'} in Goal history. ` +
 				(counts.open ? `Carries over ${counts.open} open task${counts.open === 1 ? '' : 's'}. ` : 'Starts a fresh plan. ')
-			: counts.total ? `Keeps all lists (${counts.open} open / ${counts.total} tasks). ` : '';
+			: counts.total ? `Keeps all lists (${counts.open} open / ${counts.total} tasks). ` +
+				(counts.completed ? 'Prior completions stay in the backlog but do not count toward this goal’s plan. ' : '') : '';
 		const summary = `${context}Completion still requires your approval.`;
 		const tasks = switching || previous ? backlog.listTasks().filter(task => !task.done).map(task =>
 			`• ${task.category ? `[${task.category}] ` : ''}${task.title}`) : [];
@@ -4082,7 +4082,7 @@ export default function (pi: ExtensionAPI) {
 		// A restarted loop continues the session's existing category.
 		if (!backlog.categories().includes(category)) backlog.createList(category);
 		backlog.save(todoPath);
-		const counts = refreshCounts(backlog);
+		const counts = refreshCounts(backlog, undefined, false);
 			const next: RalphState = {
 				enabled: true,
 				todoPath,
@@ -4206,7 +4206,7 @@ export default function (pi: ExtensionAPI) {
 							return;
 						}
 						if (backlog.goal()) backlog.startFollowUp(proposal.body);
-						else backlog.setGoal(proposal.body);
+						else backlog.startFirstGoal(proposal.body);
 					}
 					const goalRecord = backlog.goal();
 					if (!goalRecord) {
@@ -4247,7 +4247,7 @@ export default function (pi: ExtensionAPI) {
 				// Persist the (possibly new or list-extended) backlog.
 				backlog.save(todoPath);
 			}
-			const counts = refreshCounts(backlog, category);
+			const counts = refreshCounts(backlog, category, goal);
 			if ((goalDraft || proposal) && blocksGoalDraft(goalState)) setGoalDraft(ctx);
 			const next: RalphState = {
 				enabled: true,

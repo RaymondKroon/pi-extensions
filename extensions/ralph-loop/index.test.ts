@@ -5650,6 +5650,33 @@ GE "All routes render."
 		expect(statusLine(ui.widgets)).toContain('Ralph: auto');
 	});
 
+	test.each([false, true])('first confirmed goal plans with only historical completions (auto stopped: %s)', async (stopAuto) => {
+		const { fake, ui, propose, command } = await autoProposalSession();
+		const backlog = readBacklog();
+		backlog.setDone('2', true);
+		backlog.setDone('3', true);
+		backlog.save(autoFile());
+		if (stopAuto) await command('stop');
+
+		expect((await propose()).terminate).toBe(true);
+		await fake.fire('agent_settled', ui.ctx);
+		expect(fake.userMessages.at(-1)?.text).toContain('Decompose the goal into small, ordered tasks');
+		expect(lastState(fake)).toMatchObject({ baseline: { phase: 'planning' } });
+		expect(statusLine(ui.widgets)).toContain('task: 0/0');
+		expect(readBacklog().listTasks()).toEqual(backlog.listTasks());
+
+		const todo = fake.tools.get('ralph_todo') as { execute: (...args: unknown[]) => Promise<unknown> };
+		const run = (params: Record<string, unknown>) => todo.execute('t', params, undefined, undefined, ui.ctx);
+		await run({ action: 'add', category: 'Web', title: 'Implement the new goal' });
+		await fake.fire('agent_settled', ui.ctx);
+		expect(lastState(fake)).toMatchObject({ baseline: { phase: 'execution' } });
+		await run({ action: 'complete', task: '4', note: 'Completed the new plan' });
+		await fake.fire('agent_settled', ui.ctx);
+		await fake.fire('agent_settled', ui.ctx);
+		await flush();
+		expect(fake.userMessages.at(-1)?.text).toContain('This is a re-evaluation iteration');
+	});
+
 	test('drafting pauses auto across input, budget crossings and reload until confirmed', async () => {
 		const { fake, ui } = await autoProposalSession();
 		const run = (params: Record<string, unknown>) => goalTool(fake).execute('g', params, undefined, undefined, ui.ctx);

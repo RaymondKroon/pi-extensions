@@ -64,7 +64,7 @@ export function snapshot(state: ParentState | undefined, role: Assignment['role'
 		key = `task:${task.id}`;
 		label = `#${backlog.taskNumbers(scope).get(task.id)}`;
 	} else {
-		const counts = backlog.counts(scope);
+		const counts = backlog.goalPlanCounts(scope);
 		const phase = role === 'investigate' && !counts.total ? 'planning'
 			: role === 'review' && counts.total && !counts.open ? 're-evaluation' : undefined;
 		if (!goal || !phase || phase !== baseline.phase || state.activeTaskId !== undefined) throw Error('Select an open task with ralph_todo next first');
