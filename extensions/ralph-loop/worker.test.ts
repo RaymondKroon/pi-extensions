@@ -81,18 +81,48 @@ test('a large read within the selected model budget does not force a checkpoint'
 test('checkpoint keeps the transcript but resumes with only the assignment, summary and steering', async () => {
 	const seen: Context[] = [];
 	const session = new WorkerSession();
-	const checkpoint = { type: 'text', text: JSON.stringify({ progress: 'checked main', next: 'review', concern: true }) };
+	const checkpoint = { type: 'text', text: '```json\n' + JSON.stringify({ progress: 'checked main', next: 'review', concern: true }) + '\n```' };
 	const result = await runWorker(provider([[readCall()], [checkpoint], [report]], seen, 0, [36000]), { ...selection, threshold: 0.5 },
 		assignment, async () => 'private raw page', budget(signal), () => {}, undefined, { session }, undefined,
 		{ settings: workerSettings(), approve: async () => ({ action: 'continue', steer: 'focus on entrypoint' }) });
 	expect(result.status).toBe('reported');
 	expect(seen).toHaveLength(3);
 	expect(getCurrentTools(seen[1]!.messages)).toHaveLength(0);
+	expect(seen[1]!.messages.at(-1)).toMatchObject({ role: 'system', sections: { 'ralph-worker-checkpoint': expect.stringContaining('Context checkpoint') } });
 	expect(getCurrentTools(seen[2]!.messages).map(t => t.name)).toEqual(['read']);
+	expect(JSON.stringify(seen[2])).not.toContain('If useful work remains and you can continue');
 	expect(JSON.stringify(seen[2])).toContain('checked main');
 	expect(JSON.stringify(seen[2])).toContain('focus on entrypoint');
 	expect(JSON.stringify(seen[2])).not.toContain('private raw page');
 	expect(session.inspect('evidence').join(' ')).toContain('private raw page');
+});
+
+test.each([false, true])('delivers a valid final report returned during checkpointing (blocked: %s)', async blocked => {
+	const seen: Context[] = [];
+	const notes: string[] = [];
+	const findings = { answer: 'Checked the inventory', evidence: ['inventory.tsv:4'], gaps: ['Earlier migration not verified'], blocked };
+	const response = { type: 'text', text: JSON.stringify({ ...findings, unexpected: 'DO NOT DELIVER' }) };
+	const result = await runWorker(provider([[readCall()], [response]], seen, 0, [36000]), { ...selection, threshold: 0.5 },
+		assignment, async () => 'private raw tool output', budget(signal), () => {}, undefined, { note: text => notes.push(text) }, undefined,
+		{ settings: workerSettings(), approve: async () => { throw Error('Unexpected checkpoint approval'); } });
+	const { answer, evidence, gaps } = findings;
+	expect(result).toMatchObject({ status: blocked ? 'blocked' : 'reported', report: JSON.stringify({ answer, evidence, gaps }), requests: 2, calls: 1 });
+	expect(seen).toHaveLength(2);
+	expect(notes).toContain('Returned a final report during checkpoint');
+});
+
+test('an invalid checkpoint keeps the last validated handoff without leaking the invalid reply', async () => {
+	const checkpoint = { type: 'text', text: JSON.stringify({ progress: 'Verified the first reference', next: 'Check the second', concern: false }) };
+	const invalid = { type: 'text', text: JSON.stringify({ answer: 'DO NOT DELIVER', evidence: 'not an array', gaps: [], blocked: false }) };
+	const seen: Context[] = [];
+	const result = await runWorker(provider([[readCall()], [checkpoint], [readCall()], [invalid]], seen, 0, [36000, 50, 36000]),
+		{ ...selection, threshold: 0.5 }, assignment, async () => 'result', budget(signal), () => {}, undefined, undefined, undefined,
+		{ settings: workerSettings({ approval: 'Automatic' }), approve: async () => { throw Error('Unexpected checkpoint approval'); } });
+	expect(result).toMatchObject({ status: 'failed', requests: 4 });
+	expect(result.report).toContain('Invalid worker checkpoint: expected progress, next and concern, or a valid final report.');
+	expect(result.report).toContain('Last checkpoint: {"iteration":1,"progress":"Verified the first reference"');
+	expect(result.report).not.toContain('DO NOT DELIVER');
+	expect(seen).toHaveLength(4);
 });
 
 test('automatic checkpoints stop with partial findings on stalls or the iteration ceiling', async () => {

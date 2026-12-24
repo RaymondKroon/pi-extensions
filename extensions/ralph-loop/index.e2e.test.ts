@@ -798,7 +798,8 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await sess.prompt('Show me the checkpoint from a review worker');
 		const requests = endpoint.requests.map(requestText);
 		expect(requests[2]).toContain('only investigate and review');
-		expect(requests[4]).toContain('Context checkpoint');
+		const checkpointMessages = endpoint.requests[4]?.body.messages?.filter(m => m.role === 'system' || m.role === 'developer');
+		expect(JSON.stringify(checkpointMessages)).toContain('Context checkpoint');
 		expect(requests[5]).toContain('1 paused');
 		expect(requests[5]).toContain('Prefer continue');
 		expect(requests[5]).toContain('concern is not a stop signal');
@@ -810,6 +811,24 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		expect(Backlog.open(path).goal()).toEqual(claimed);
 		await sess.prompt('/ralph approve');
 		expect(Backlog.open(path).goal()?.status).toBe('done');
+	});
+
+	test('a final report returned at checkpoint reaches the parent without another worker turn', async () => {
+		await writeFile(join(projectDir, 'app.ts'), 'export const limit = 5;');
+		endpoint = startMockEndpoint([
+			toolCallResponder('ralph_delegate', { role: 'review', question: 'Verify the limit.', files: ['app.ts'] }, 'review'),
+			body => toolCallResponder('read', { path: 'app.ts' }, 'read')(body)
+				.map(line => line.replace('"prompt_tokens":100', '"prompt_tokens":15000').replace('"total_tokens":110', '"total_tokens":15010')),
+			textResponder(JSON.stringify({ answer: 'The limit is 5', evidence: ['app.ts:1'], gaps: ['Earlier change not verified'], blocked: true })),
+			textResponder('Parent received the partial findings.')
+		]);
+		const sess = await workerSession();
+		await sess.prompt('Review the limit.');
+		expect(endpoint.requests).toHaveLength(4);
+		expect(requestText(endpoint.requests[2]!)).toContain('Context checkpoint');
+		const parent = requestText(endpoint.requests[3]!);
+		expect(parent).toMatch(/blocked.*The limit is 5.*app.ts:1.*Earlier change not verified/);
+		expect(parent).not.toMatch(/Invalid worker checkpoint|decide every handle/);
 	});
 
 	test('standalone chat workers edit in parallel, checkpoint and resume without a backlog', async () => {
