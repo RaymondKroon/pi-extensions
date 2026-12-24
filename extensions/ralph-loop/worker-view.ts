@@ -1,7 +1,8 @@
-import { Input, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from '@earendil-works/pi-tui';
+import { Input, Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi, type TUI } from '@earendil-works/pi-tui';
 import type { DelegationSettings } from './delegation-settings.ts';
 import type { RalphViewTheme } from './view-kit.ts';
 import { workerTerminalText } from './worker-transcripts.ts';
+import { createWorkerTranscript } from './worker-transcript-view.ts';
 import type { WorkerMonitor, WorkerRow } from './worker-monitor.ts';
 
 export function workerHeader(rows: WorkerRow[], settings: DelegationSettings) {
@@ -13,17 +14,18 @@ const taskLabel = (row: WorkerRow) => row.task.startsWith('#') ? `task ${row.tas
 const duration = (row: WorkerRow) => `${(row.elapsedMs / 1000).toFixed(1)}s`;
 const rank = (row: WorkerRow) => row.status === 'running' ? 0 : row.status === 'waiting' ? 1 : 2;
 
-export function workerView(monitor: WorkerMonitor, settings: () => DelegationSettings, theme: RalphViewTheme,
+export function workerView(monitor: WorkerMonitor, tui: TUI, settings: () => DelegationSettings, theme: RalphViewTheme,
 	height: () => number, redraw: () => void, close: () => void, openId?: number,
 	followUp?: (id: number, question: string) => number) {
 	let selected = openId;
 	let confirming: number | undefined;
 	let details = openId !== undefined;
-	let showTools = false;
+	let showTools = details;
 	let draft: { id: number; input: Input; followUp: boolean } | undefined;
 	let notice = '';
 	// An unset offset follows the newest event. Scrolling up pauses following.
 	let offset: number | undefined, top = 0, bottom = 0, page = 1;
+	const transcript = createWorkerTranscript(tui, theme);
 	const timer = setInterval(redraw, 400);
 	const dispose = () => clearInterval(timer);
 	const dim = (s: string) => theme.fg('dim', s);
@@ -32,7 +34,7 @@ export function workerView(monitor: WorkerMonitor, settings: () => DelegationSet
 	const selectedIndex = (rows: WorkerRow[]) => Math.max(0, rows.findIndex(row => row.id === selected));
 	return {
 		dispose,
-		invalidate() {},
+		invalidate() { transcript.invalidate(); },
 		// Nested Pi permission prompts take focus in the editor slot. Don't
 		// paint over them; Pi restores overlay focus when the dialog closes.
 		focused: true,
@@ -48,8 +50,8 @@ export function workerView(monitor: WorkerMonitor, settings: () => DelegationSet
 			const h = heightLimit - (framed ? 2 : 0);
 			const wrap = (s: string) => wrapTextWithAnsi(s, Math.max(2, w));
 			const keys = !row ? ['Esc close'] : details
-				? [showTools ? 't hide data' : 't tool data', '↑↓ scroll', offset === undefined ? 'End follow' : 'End resume follow', ...(rows.length > 1 ? ['←→ switch'] : []), 'Esc back', 'q close']
-				: ['Enter session', '↑↓ select', 'Esc close'];
+				? [showTools ? 't compact' : 't full session', '↑↓ scroll', 'Home start', offset === undefined ? 'End follow' : 'End resume follow', ...(rows.length > 1 ? ['←→ switch'] : []), 'Esc back', 'q close']
+				: ['Enter open session', '↑↓ select', 'Esc close'];
 			if (!details && monitor.older) keys.push(`o older (${monitor.older})`);
 			if (row && monitor.canCancel(row.id)) keys.unshift('c cancel');
 			if (row && monitor.canSteer(row.id)) keys.unshift('s steer');
@@ -96,15 +98,25 @@ export function workerView(monitor: WorkerMonitor, settings: () => DelegationSet
 				lines.push(theme.bold(`#${row.id} ${row.role} · ${row.status} · ${duration(row)} · ${taskLabel(row)}`));
 				if (room - lines.length > 3) lines.push(dim(row.model), row.usage);
 				const body = [accent('Assignment'), ...wrap(row.question), ...wrap(row.scope).map(dim), ''];
-				const messages = details ? monitor.inspect(row.id, showTools) : [];
-				const heading = details ? `Pi session · ${row.sessionId.slice(-8)}${showTools ? ' · tool data' : ''}` : 'Activity';
+				const session = details && showTools ? monitor.session(row.id) : undefined;
+				const heading = details ? `Pi session · ${row.sessionId.slice(-8)} · ${showTools ? 'full transcript' : 'compact'}` : 'Activity';
 				body.push(accent(heading));
 				if (details && showTools) {
 					const file = monitor.file(row);
 					body.push(...wrap(file ? 'Saved · ' + workerTerminalText(file) : 'In memory only').map(dim));
 				}
-				if (!messages.length && row.omitted) body.push(dim(`${row.omitted} earlier events omitted`));
-				for (const event of messages.length ? messages : row.history) body.push(...wrap(event));
+				let nativeLines: readonly string[] = [];
+				if (session) {
+					try { nativeLines = transcript.render(session, w); }
+					catch { nativeLines = ['Cannot display this worker session.']; }
+				}
+				if (nativeLines.length) {
+					for (const line of nativeLines) body.push(line);
+				} else {
+					const messages = details && !showTools ? monitor.inspect(row.id) : [];
+					if (!messages.length && row.omitted) body.push(dim(`${row.omitted} earlier events omitted`));
+					for (const event of messages.length ? messages : row.history) body.push(...wrap(event));
+				}
 				if (row.report) body.push('', accent(row.issue ? 'Outcome' : 'Report'), ...wrap(row.report));
 				else body.push(...wrap(row.activity || row.status).map(accent));
 				page = Math.max(1, room - lines.length);
@@ -134,7 +146,7 @@ export function workerView(monitor: WorkerMonitor, settings: () => DelegationSet
 					const text = draft.input.getValue();
 					if (text.trim() && text.length <= 2000) {
 						if (draft.followUp && followUp) {
-							try { selected = followUp(draft.id, text); showTools = false; }
+							try { selected = followUp(draft.id, text); }
 							catch (error) { notice = 'Not sent · ' + workerTerminalText(error instanceof Error ? error.message : 'Unavailable'); }
 						} else if (!monitor.steer(draft.id, text)) notice = `Not sent · #${draft.id} unavailable`;
 						draft = undefined;
@@ -163,7 +175,6 @@ export function workerView(monitor: WorkerMonitor, settings: () => DelegationSet
 					showTools = !showTools;
 					offset = undefined;
 				} else if (matchesKey(data, Key.left) || matchesKey(data, Key.right)) {
-					showTools = false;
 					const step = matchesKey(data, Key.left) ? -1 : 1;
 					selected = rows[(index + step + rows.length) % rows.length]?.id;
 					offset = undefined;
@@ -177,7 +188,7 @@ export function workerView(monitor: WorkerMonitor, settings: () => DelegationSet
 				monitor.loadOlder();
 				selected = ordered()[rows.length]?.id ?? selected;
 			} else if (delta) selected = rows[index + delta]?.id ?? rows[index]?.id;
-			else if (rows.length && matchesKey(data, Key.enter)) { details = true; offset = undefined; }
+			else if (rows.length && matchesKey(data, Key.enter)) { details = showTools = true; offset = undefined; }
 			redraw();
 		}
 	};

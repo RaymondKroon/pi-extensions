@@ -1519,10 +1519,13 @@ function resumeWithExtraInfoPrompt(extraInfo: string): string {
 	return renderPrompt('resume-extra-info', { extraInfo });
 }
 
-/** Planning can become execution before the initial run settles. */
+/** Planning or review can select work before the iteration's baseline changes. */
 function tasklessGoal(state: RalphState, taskTotal: number): boolean {
+	// The handoff verifier prefers the selected task over the goal, even in
+	// a turn that began in re-evaluation. Prompt for the same checkpoint.
+	if (state.activeTaskId !== undefined) return false;
 	const phase = baselineGoalPhase(state);
-	return phase === 're-evaluation' || (phase === 'planning' && !taskTotal && !state.activeTaskId);
+	return phase === 're-evaluation' || (phase === 'planning' && !taskTotal);
 }
 
 function recordingPromptFor(state: RalphState, taskTotal: number): string {
@@ -6207,7 +6210,7 @@ export default function (pi: ExtensionAPI) {
 		monitor.loadRecent();
 		const rows = monitor.rows();
 		const openId = quick ? (rows.find(row => row.status === 'running') ?? rows[0])?.id : undefined;
-		await ctx.ui.custom<void>((tui, theme, _kb, done) => workerView(monitor, () => workers,
+		await ctx.ui.custom<void>((tui, theme, _kb, done) => workerView(monitor, tui, () => workers,
 			theme, () => tui.terminal?.rows ?? 40, () => tui.requestRender(), done, openId,
 			(id, question) => workerTool.followUp(ctx, id, question)),
 			{ overlay: true, overlayOptions: { width: '100%', maxHeight: '100%' } });

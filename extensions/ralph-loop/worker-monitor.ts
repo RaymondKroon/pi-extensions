@@ -1,6 +1,6 @@
 import { SessionManager } from '@earendil-works/pi-coding-agent';
 import type { WorkerArchive } from './worker-archive.ts';
-import { WorkerSession } from './worker-session.ts';
+import { WorkerSession, workerOutputLimit } from './worker-session.ts';
 import type { Slot } from './delegation.ts';
 import type { Assignment, Selection, WorkerResult, WorkerUsage } from './worker-runner.ts';
 import type { WorkerTranscript } from './worker-transcripts.ts';
@@ -25,6 +25,7 @@ function workerIssue(result: WorkerResult) {
 	if (report.startsWith('Worker payload')) return 'Payload limit · narrow scope';
 	if (report.startsWith('Worker setup')) return 'Setup failed';
 	if (report.startsWith('Invalid worker')) return 'Invalid response';
+	if (report === workerOutputLimit) return 'Output limit';
 	return 'Request failed';
 }
 
@@ -90,7 +91,13 @@ export class WorkerMonitor {
 		for (const { manager, row } of this.archive?.read(32) ?? []) {
 			if (this.sessions.has(row.id)) continue;
 			this.saved.add(row.id);
-			this.sessions.set(row.id, new WorkerSession(manager));
+			const session = new WorkerSession(manager);
+			// Older archives recorded only the generic outcome, but kept Pi's stop reason.
+			if (row.status === 'failed' && row.report === 'Worker request failed' && session.lastStopReason === 'length') {
+				row.issue = 'Output limit';
+				row.report = workerOutputLimit;
+			}
+			this.sessions.set(row.id, session);
 			this.entries.push(row);
 		}
 		this.pageSize = Math.max(this.pageSize, this.entries.length);
@@ -206,13 +213,15 @@ export class WorkerMonitor {
 		const session = this.sessions.get(id);
 		if (!row || !session || row.status !== 'reported') throw Error('Select a reported worker');
 		const model = session.manager.getBranch().find(e => e.type === 'model_change');
-		return { row, model, transcript: session.inspect(true).join('\n') };
+		return { row, model, transcript: session.inspect('evidence').join('\n') };
 	}
 
 	file(row: WorkerRow) { return this.saved.has(row.id) ? this.archive?.path(row) : undefined; }
 
-	inspect(id: number, tools: boolean) {
-		try { return this.sessions.get(id)?.inspect(tools) ?? []; }
+	session(id: number) { return this.sessions.get(id); }
+
+	inspect(id: number) {
+		try { return this.sessions.get(id)?.inspect('compact') ?? []; }
 		catch { return ['Cannot display this worker session.']; }
 	}
 

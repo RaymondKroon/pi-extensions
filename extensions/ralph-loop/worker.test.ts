@@ -13,12 +13,12 @@ const assignment: Assignment = { role: 'investigate', files: ['app.ts'], questio
 const selection = { model: { provider: 'test', id: 'model', api: 'openai-completions', reasoning: true, input: ['text'], contextWindow: 80_000, maxTokens: 4000, cost: { input: 1 } }, thinking: 'low', name: 'test/model' } as Selection;
 const readCall = (name = 'read', path = 'app.ts') => ({ type: 'toolCall', id: 'a', name, arguments: { path } });
 const report = { type: 'text', text: JSON.stringify({ answer: 'Found main', evidence: ['app.ts:1'], gaps: [], blocked: false }) };
-function provider(replies: unknown[][], seen: Context[] = [], cost = 0.01, totals: number[] = []) {
+function provider(replies: unknown[][], seen: Context[] = [], cost = 0.01, totals: number[] = [], finalReason: 'stop' | 'length' = 'stop') {
 	return { streamSimple: (_: unknown, ctx: Context) => {
 		seen.push(structuredClone(ctx));
 		const content = replies.shift()!;
 		const stream = createAssistantMessageEventStream();
-		const reason = content.some(c => (c as {type: string}).type === 'toolCall') ? 'toolUse' : 'stop';
+		const reason = content.some(c => (c as {type: string}).type === 'toolCall') ? 'toolUse' : finalReason;
 		stream.push({ type: 'done', reason, message: { role: 'assistant', stopReason: reason,
 			content, usage: { totalTokens: totals[seen.length - 1] ?? 30, cost: { total: cost } } } as never });
 		return stream;
@@ -61,6 +61,12 @@ test('a withdrawn handle is ignored only in the round that issued it', async () 
 	expect(await second).toEqual(current);
 });
 
+test('reports the output limit even when the final model turn has no visible text', async () => {
+	const result = await runWorker(provider([[readCall()], []], [], 0, [], 'length'),
+		selection, assignment, async () => 'read result', budget(signal), () => {});
+	expect(result).toMatchObject({ status: 'failed', requests: 2, report: 'Model response hit its output limit before producing a report.' });
+});
+
 test('a large read within the selected model budget does not force a checkpoint', async () => {
 	const seen: Context[] = [];
 	const large = { ...selection, model: { ...selection.model, contextWindow: 262_144 }, threshold: 0.8 };
@@ -86,7 +92,7 @@ test('checkpoint keeps the transcript but resumes with only the assignment, summ
 	expect(JSON.stringify(seen[2])).toContain('checked main');
 	expect(JSON.stringify(seen[2])).toContain('focus on entrypoint');
 	expect(JSON.stringify(seen[2])).not.toContain('private raw page');
-	expect(session.inspect(true).join(' ')).toContain('private raw page');
+	expect(session.inspect('evidence').join(' ')).toContain('private raw page');
 });
 
 test('automatic checkpoints stop with partial findings on stalls or the iteration ceiling', async () => {
@@ -177,8 +183,8 @@ test('Pi sessions supply distinct in-memory branches and steering reaches only t
 		expect(messages.slice(0, -1)).toEqual(seen[i]!.at(-1)!.messages);
 		expect(messages.filter(m => m.role === 'user')).toHaveLength(i ? 1 : 2);
 		expect(JSON.stringify(messages)).not.toContain('private-' + (1 - i));
-		expect(session.inspect(false).join('\n')).not.toMatch(/HIDDEN|private-/);
-		expect(session.inspect(true).join('\n')).not.toContain('HIDDEN');
+		expect(session.inspect('compact').join('\n')).not.toMatch(/HIDDEN|private-/);
+		expect(session.inspect('evidence').join('\n')).not.toContain('HIDDEN');
 		expect(session.steer('relaunch')).toBeFalse();
 	}
 	expect(seen[0]![1]!.messages.at(-1)).toMatchObject({ role: 'user', content: 'Look at exports' });
@@ -202,7 +208,7 @@ test('queued steering can extend an active turn but cannot grant tools or revive
 		expect(result.calls).toBe(0);
 		expect(session.steer('again')).toBeFalse();
 		expect(seen).toHaveLength(cancel ? 1 : 2);
-		if (cancel) expect(session.inspect(false).join('')).toContain('Steer not sent');
+		if (cancel) expect(session.inspect('compact').join('')).toContain('Steer not sent');
 		else expect(getCurrentTools(seen[1]!.messages).map(t => t.name)).toEqual(['read']);
 	}
 });

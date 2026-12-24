@@ -1,9 +1,10 @@
-import { expect, test } from 'bun:test';
+import { beforeAll, expect, test } from 'bun:test';
+import { initTheme } from '@earendil-works/pi-coding-agent';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { visibleWidth } from '@earendil-works/pi-tui';
+import { visibleWidth, type TUI } from '@earendil-works/pi-tui';
 import { workerSettings } from './delegation-settings.ts';
 import { WorkerPool } from './delegation.ts';
 import { WorkerMonitor } from './worker-monitor.ts';
@@ -13,6 +14,8 @@ import { WorkerTranscriptPanes } from './worker-transcripts.ts';
 import { workerResultComponent } from './worker-tool.ts';
 import type { Selection } from './worker-runner.ts';
 
+beforeAll(() => initTheme());
+const tui = { requestRender() {} } as TUI;
 const settings = () => workerSettings({ enabled: true });
 const selection = { model: { provider: 'test', id: 'model' }, name: 'test/model', thinking: 'low' } as Selection;
 const assignment = { role: 'review' as const, files: ['app.ts'], question: 'Review \x1b[2J\n界', constraints: 'private' };
@@ -34,7 +37,7 @@ test('dashboard bounds history, sanitizes labels, fits narrow widths and keeps p
 	expect(monitor.rows()).toHaveLength(32);
 	expect(new Set(monitor.rows().map(row => row.sessionId)).size).toBe(32);
 	expect(monitor.rows()[0]?.usage).toContain('? tokens');
-	const view = workerView(monitor, settings, { fg: (_, s) => s, bold: s => s }, () => 12, () => {}, () => {});
+	const view = workerView(monitor, tui, settings, { fg: (_, s) => s, bold: s => s }, () => 12, () => {}, () => {});
 	try {
 		for (const key of ['', '\r', '\x1b[B', '\x1b']) {
 			view.handleInput(key);
@@ -51,7 +54,7 @@ test('the last read survives rapid requests; the dashboard shows bounded activit
 	const monitor = new WorkerMonitor();
 	const slot = new WorkerPool().reserve(settings(), 'test', {}, () => {});
 	const tracking = monitor.start('#8', assignment, selection, slot);
-	const view = workerView(monitor, settings, { fg: (_, s) => s, bold: s => s }, () => 24, () => {}, () => {});
+	const view = workerView(monitor, tui, settings, { fg: (_, s) => s, bold: s => s }, () => 24, () => {}, () => {});
 	try {
 		for (let i = 1; i <= 17; i++) tracking.progress({ ...usage, requests: i, calls: i }, `Reading app.ts:${i}`);
 		tracking.progress({ ...usage, requests: 18, calls: 17 }, 'Waiting for model');
@@ -85,7 +88,7 @@ test('active first, instant preview, live text, switching and steering stay pinn
 	const pool = new WorkerPool();
 	const slots = [1, 2, 3].map(i => pool.reserve({ ...settings(), parallel: true }, '' + i, {}, () => {}));
 	const jobs = slots.map((slot, i) => monitor.start('#8', { ...assignment, question: 'Question ' + i }, selection, slot));
-	const view = workerView(monitor, settings, { fg: (_, s) => s, bold: s => s }, () => 22, () => {}, () => {});
+	const view = workerView(monitor, tui, settings, { fg: (_, s) => s, bold: s => s }, () => 22, () => {}, () => {});
 	const screen = () => view.render(42).join('\n');
 	try {
 		const sent: unknown[][] = jobs.map(() => []);

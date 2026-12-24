@@ -1010,7 +1010,7 @@ describe('delegation lifecycle', () => {
 		const render = () => view.render(120).join('\n');
 		try {
 			expect(render()).toContain('2/3 running');
-			expect(render()).toContain('Enter session');
+			expect(render()).toContain('Enter open session');
 			view.handleInput('\x1b');
 			await fake.shortcuts.get('alt+w')!.handler(ui.ctx);
 			expect(render()).toContain('s steer');
@@ -10447,6 +10447,36 @@ describe('ralph-loop extension (ralph_cycle tool)', () => {
 		expect(state.cycleCheckpointing).toBe(true);
 		expect(state.cycleNote).toBe('stuck: repeating the same failing fix');
 		expect(statusLine(fakeCtx.widgets)).toContain('finishing');
+	});
+
+	test('a cycle from goal review checkpoints a task selected before the phase change', async () => {
+		const fake = createFakePi();
+		extension(fake.pi as never);
+		const fakeCtx = createFakeCtx(dir);
+		await writeFile(autoFile(), '# ralph v2\nM list "Plan"\nG "Review the work" open\nT 1 Plan "Prior work"\nD 1\n');
+		await fake.fire('session_start', fakeCtx.ctx, { reason: 'startup' });
+		await fake.commands.get('ralph')!.handler('start --goal', fakeCtx.ctx);
+		const todo = fake.tools.get('ralph_todo') as { execute: (...args: unknown[]) => Promise<unknown> };
+		const run = (params: Record<string, unknown>) => todo.execute('t', params, undefined, undefined, fakeCtx.ctx);
+		await run({ action: 'add', category: 'Plan', title: 'Repair the inventory' });
+		await run({ action: 'next' });
+		expect(lastState(fake)).toMatchObject({ baseline: { phase: 're-evaluation' }, activeTaskId: 2 });
+
+		await cycleTool(fake).execute('t', { note: 'Need context for the repair' }, undefined, undefined, fakeCtx.ctx);
+		const recording = fake.userMessages.at(-1)!.text;
+		expect(recording).toContain('use ralph_todo (action "checkpoint"');
+		expect(recording).not.toContain('Use ralph_goal checkpoint');
+
+		// A paused recording turn must resume with the same checkpoint target.
+		const command = (args: string) => fake.commands.get('ralph')!.handler(args, fakeCtx.ctx);
+		await command('pause');
+		await command('resume');
+		expect(fake.userMessages.at(-1)!.text).toContain('use ralph_todo (action "checkpoint"');
+		await run({ action: 'checkpoint', task: '2', note: 'Fix malformed rows before verifying the inventory.' });
+		await fake.fire('agent_settled', fakeCtx.ctx);
+		await flush();
+		expect(lastState(fake)).toMatchObject({ paused: false, iteration: 2, baseline: { phase: 'execution' } });
+		expect(fake.userMessages.at(-1)!.text).toContain('Fix malformed rows before verifying the inventory.');
 	});
 
 	test('requires a note', async () => {

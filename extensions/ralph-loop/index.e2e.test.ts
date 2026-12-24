@@ -1350,12 +1350,17 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await sess.waitForIdle();
 		await sess.prompt('/ralph workers');
 		expect(screens[0]).toContain('Reading app.ts');
-		expect(screens[1]).toContain('→ read app.ts');
+		expect(screens[1]).toMatch(/│ +read +│/);
+		expect(screens[1]).toContain('"path": "app.ts"');
 		expect(screens[2]).toContain('Steer queued');
-		expect(screens[4]).toContain('You › WORKER_ONLY');
-		expect(screens[4]).not.toMatch(/s steer|FILE_ONLY/);
-		expect(screens[5]).toContain('FILE_ONLY');
+		expect(screens[4]).toContain('WORKER_ONLY');
+		expect(screens[4]).not.toContain('s steer');
+		expect(screens[4]).toContain('FILE_ONLY');
+		expect(screens[5]).not.toContain('FILE_ONLY');
 		const requests = endpoint.requests.map(requestText);
+		// Pi applies the configured model limit to the parent and both worker turns.
+		expect(endpoint.requests.slice(0, 4).map(({ body }) => body.max_completion_tokens ?? body.max_tokens))
+			.toEqual([4000, 4000, 4000, 4000]);
 		expect(requests[3]).toContain('WORKER_ONLY');
 		expect(requests[3]).toContain('FILE_ONLY');
 		expect(requests[4]).toContain('Main found');
@@ -1383,7 +1388,9 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 					{ fg: (_: string, s: string) => s, bold: (s: string) => s }, undefined, () => {});
 				view.render(120);
 				view.handleInput('\r');
-				view.handleInput('t');
+				view.handleInput('\x1b[H');
+				expect(view.render(120).join('').replace(/[│\s]/g, '')).toContain(file!);
+				view.handleInput('\x1b[F');
 				screens.push(view.render(120).join('\n'));
 				for (const key of ['f', 'Do not send', '\r']) view.handleInput(key);
 				screens.push(view.render(120).join('\n'));
@@ -1394,9 +1401,8 @@ describe('ralph-loop end-to-end (mocked LLM endpoint)', () => {
 		await reopened.prompt('/ralph workers');
 		expect(screens).toHaveLength(8);
 		expect(screens[7]).toContain('Enable delegation');
-		expect(screens[6]!.replace(/[│\s]/g, '')).toContain(file!);
 		expect(screens[6]).toContain('#1 investigate · reported');
-		expect(screens[6]).toContain('You › WORKER_ONLY');
+		expect(screens[6]).toContain('WORKER_ONLY');
 		expect(screens[6]).toContain('FILE_ONLY');
 		expect(screens[6]).not.toMatch(/s steer|c cancel/);
 		expect(endpoint.requests).toHaveLength(count);

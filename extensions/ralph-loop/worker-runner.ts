@@ -6,7 +6,7 @@ import {
 import type { Deadline } from './delegation.ts';
 import type { resolveWorkerModel, Role, DelegationSettings } from './delegation-settings.ts';
 import type { WorkerTranscript } from './worker-transcripts.ts';
-import { WorkerSession } from './worker-session.ts';
+import { WorkerSession, workerOutputLimit } from './worker-session.ts';
 import { workerContextError } from './worker-context.ts';
 
 export type Assignment = { role: Role; question: string; constraints: string; files: string[]; writes?: string[] };
@@ -96,7 +96,9 @@ export async function runWorker(
 		...usage, status, report, model: name, elapsedMs: deadline.elapsedMs()
 	});
 	const session = observer?.session ?? new WorkerSession();
-	const replyTokens = Math.min(model.maxTokens, 2048);
+	// Reserve headroom in the worker's context guard, not a request output cap.
+	// Pi resolves and fits maxTokens from the active model and provider settings.
+	const replyReserve = Math.min(model.maxTokens, 2048);
 	let agent: AgentSession | undefined;
 	const abort = () => { void agent?.abort(); };
 	const steering: string[] = [];
@@ -195,7 +197,7 @@ export async function runWorker(
 			const threshold = selection.threshold ?? 0.9;
 			const reserve = Math.min(3000, Math.floor(window * 0.08));
 			if (policy && context.messages.some(m => m.role === 'toolResult') &&
-				workerContextError(context, window, replyTokens, threshold, reserve)) {
+				workerContextError(context, window, replyReserve, threshold, reserve)) {
 				checkpointing = true;
 				const instruction: Message = { role: 'user', timestamp: Date.now(), content:
 					'Context checkpoint. Instead of the final report, return only JSON {"progress":"cumulative findings, evidence and edits","next":"remaining steps","concern":false}. Set concern true for uncertainty or blockers. Under 3000 characters. No tools.' };
@@ -208,12 +210,12 @@ export async function runWorker(
 				for (let i = messages.length - 1; i >= 0; i--) {
 					const m = messages[i]!;
 					if (m.role !== 'toolResult') continue;
-					if (!workerContextError(context, window, replyTokens, 1)) break;
+					if (!workerContextError(context, window, replyReserve, 1)) break;
 					const excerpt = m.content.map(p => p.type === 'text' ? p.text : '').join('');
 					if (excerpt.length > 256) messages[i] = { ...m, content: [{ type: 'text', text: excerpt.slice(0, 160) + ' [budget truncated; re-read as needed]' }] };
 				}
 			}
-			const contextError = workerContextError(context, window, replyTokens, checkpointing ? 1 : threshold);
+			const contextError = workerContextError(context, window, replyReserve, checkpointing ? 1 : threshold);
 			if (contextError) {
 				failure = `${contextError}. Continue directly.`;
 				throw Error(failure);
@@ -233,7 +235,7 @@ export async function runWorker(
 			observer?.transcript?.(`Model request ${usage.requests}`);
 			return registry.streamSimple(requestModel, context, {
 				...options, signal: options?.signal ? AbortSignal.any([signal, options.signal]) : signal,
-				maxTokens: replyTokens, maxRetries: 0
+				maxRetries: 0
 			});
 		};
 		deadline.check();
@@ -253,7 +255,9 @@ export async function runWorker(
 			deadline.check();
 			session.recording?.append();
 			const reply = agent.messages.at(-1);
-			if (reply?.role !== 'assistant' || reply.stopReason !== 'stop') return result('failed', failure);
+			if (reply?.role !== 'assistant' || reply.stopReason !== 'stop') {
+				return result('failed', reply?.role === 'assistant' && reply.stopReason === 'length' ? workerOutputLimit : failure);
+			}
 			if (checkpointing && policy) {
 				failure = 'Invalid worker checkpoint';
 				const raw = reply.content.map(p => p.type === 'text' ? p.text : '').join('').trim();

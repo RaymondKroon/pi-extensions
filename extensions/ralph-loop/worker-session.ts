@@ -3,18 +3,23 @@ import type { Message, UserMessage } from '@earendil-works/pi-ai';
 import type { WorkerArchive } from './worker-archive.ts';
 import { workerTerminalText } from './worker-transcripts.ts';
 
+export const workerOutputLimit = 'Model response hit its output limit before producing a report.';
+type InspectionMode = 'compact' | 'evidence';
+
 // The dashboard keeps the Pi branch after its AgentSession is disposed.
 export class WorkerSession {
 	private send?: (message: UserMessage) => void;
 	private queued?: UserMessage;
 	private partial = '';
 	private missed = false;
+	private inspection?: { mode: InspectionMode; leaf: string | null; partial: string; missed: boolean; lines: string[] };
 	recording?: ReturnType<WorkerArchive['start']>;
 
 	constructor(readonly manager = SessionManager.inMemory()) {}
 
 	get canSteer() { return !!this.send && !this.pending; }
 	get pending() { return !!this.queued; }
+	get liveText() { return { partial: this.partial, missed: this.missed }; }
 
 	steer(text: string) {
 		if (!this.canSteer || text.length > 2000) return false;
@@ -47,9 +52,18 @@ export class WorkerSession {
 		this.partial = '';
 	}
 
+	get lastStopReason() {
+		const entry = this.manager.getBranch().findLast(e => e.type === 'message' && e.message.role === 'assistant');
+		return entry?.type === 'message' && entry.message.role === 'assistant' ? entry.message.stopReason : undefined;
+	}
+
 	// Local, explicit session inspection only. Whitelist visible fields rather
 	// than serializing Pi messages (thinking, signatures, provider errors…).
-	inspect(showTools: boolean) {
+	inspect(mode: InspectionMode) {
+		const leaf = this.manager.getLeafId();
+		const cached = this.inspection;
+		if (cached?.mode === mode && cached.leaf === leaf && cached.partial === this.partial && cached.missed === this.missed) return cached.lines;
+		const showTools = mode === 'evidence';
 		const lines: string[] = [];
 		const branch = this.manager.getBranch();
 		const lastMessage = branch.findLast(e => e.type === 'message');
@@ -76,11 +90,13 @@ export class WorkerSession {
 				}
 			} else if (m.role === 'toolResult' && !m.isError) {
 				const text = m.content.map(c => c.type === 'text' ? c.text : '').join('\n');
-				lines.push(`← ${m.toolName} · ${text.length} characters` + (showTools ? `\n${text}` : ''));
+				lines.push(`← ${m.toolName} · ${text.length} characters` + (showTools && text ? `\n${text}` : ''));
 			}
 		}
 		if (this.partial) lines.push('Worker › ' + this.partial);
 		if (this.missed) lines.push('Steer not sent · worker stopped before the next request');
-		return lines.map(workerTerminalText);
+		const safe = lines.map(workerTerminalText);
+		this.inspection = { mode, leaf, partial: this.partial, missed: this.missed, lines: safe };
+		return safe;
 	}
 }
