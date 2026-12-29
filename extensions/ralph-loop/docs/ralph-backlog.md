@@ -23,8 +23,8 @@ list** (one global numbering, each task shows its list).
 ## Actions
 
 ### next
-Compact view of the selected open task, or the first open task when none is selected. Prefer it over `list` when you only need
-the next task. Reference entries (titles starting
+Compact view of the selected open task, or the first open task when none is selected. With `task`, explicitly select that open
+task and make it active instead of resuming the current task. Prefer it over `list` when you only need the next task. Reference entries (titles starting
 with `Findings: `) are not work items and are skipped; when only reference
 entries remain open, the result says so and lists them. (The larger objective
 is not a `Goal: ` task — `next` never skips a `Goal: ` title.) The Findings
@@ -82,7 +82,7 @@ Keep the relevant details in the note too. Ralph compares normalized
 experiment/result pairs for stall detection; these are not verified checks.
 
 ### add
-Adds a task (`title`, optional `body` as markdown bullets) to a list given by
+Adds one task (`title`, optional `body` as markdown bullets) to a list given by
 `category`. Missing lists are created, and an omitted `category` defaults to
 the loop's session category (auto-created at loop start). `add` starts the
 auto loop first when auto mode is "on" and no loop is active yet; each entry
@@ -92,8 +92,9 @@ paths, and the exact next step.
 ### add-many
 Adds several tasks at once via the `tasks` array (`title`, optional `body`,
 optional per-task `category` that overrides the batch `category`) to the list
-given by `category` (required). All-or-nothing: if any entry is invalid,
-nothing is added.
+given by `category` (required). Use this for a complete plan or a batch of
+distinct work items rather than collapsing them into one task. All-or-nothing:
+if any entry is invalid, nothing is added.
 
 ### new-list
 Creates a new list with `name`. Creating a list is explicit and separate from

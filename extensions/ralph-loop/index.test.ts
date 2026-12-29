@@ -1767,6 +1767,40 @@ describe('ralph-loop extension', () => {
 		expect(status).toContain('compaction');
 	});
 
+	test('numbered next selects an open task without replacing the plan and keeps the status count separate', async () => {
+		const { fake, ui, call, state } = await freshLoop();
+
+		const selected = await call({ action: 'next', task: '2' });
+		expect(selected).toContain('Next task: 2 Task two');
+		expect(state()).toMatchObject({ activeTaskId: 2, activeTaskTitle: 'Task two' });
+		expect(readBacklog().listTasks().filter(task => !task.done)).toHaveLength(3);
+
+		const status = statusLine(ui.widgets);
+		expect(status).toContain('task: 1/3 (iteration 1)');
+		expect(status).toContain('active: #2 Task two');
+
+		// Default next resumes the explicitly selected task rather than restarting
+		// at the first open task or discarding the other tasks.
+		expect(await call({ action: 'next' })).toContain('Next task: 2 Task two');
+		expect(readBacklog().listTasks().filter(task => !task.done)).toHaveLength(3);
+	});
+
+	test('numbered next cannot switch tasks while a handoff is pending', async () => {
+		const { fake, ui, call, state } = await freshLoop();
+		await call({ action: 'next', task: '2' });
+		const cycle = fake.tools.get('ralph_cycle') as {
+			execute: (...args: unknown[]) => Promise<unknown>;
+		};
+		await cycle.execute('id', { note: 'Save the current work' }, undefined, undefined, ui.ctx);
+		expect(state()).toMatchObject({ cycleQueued: true, activeTaskId: 2 });
+
+		expect(await call({ action: 'next', task: '3' })).toContain('Handoff pending');
+		expect(state()).toMatchObject({ activeTaskId: 2, activeTaskTitle: 'Task two' });
+		expect(readBacklog().listTasks().filter(task => !task.done)).toHaveLength(3);
+		// Resuming the already-selected task remains safe during the handoff.
+		expect(await call({ action: 'next' })).toContain('Next task: 2 Task two');
+	});
+
 	test('the status bar shows the cycle policy', async () => {
 		// Active task loop: the resolved policy (built-in task).
 		{
@@ -2242,7 +2276,8 @@ describe('ralph-loop extension', () => {
 		expect(statusLine(fakeCtx.widgets)).toContain('iteration 1/10');
 		expect(fake.userMessages.at(-1)?.text).toContain('action "add"');
 		// Stale todos are fixed in place: no duplicates accumulate.
-		expect(fake.userMessages.at(-1)?.text).toContain('only for genuinely new work');
+		expect(fake.userMessages.at(-1)?.text).toContain('action "add-many"');
+		expect(fake.userMessages.at(-1)?.text).toContain('Never delete or replace existing open tasks');
 
 		// The checkpoint turn settles; the fresh iteration starts from the TODO.
 		await fake.fire('agent_settled', fakeCtx.ctx);
@@ -5164,7 +5199,8 @@ D 2
 		expect(prompt).toContain('Port the state.');
 		expect(prompt).toContain('The goal is open and the backlog has no tasks yet.');
 		expect(prompt).toContain('Decompose the goal into small, ordered tasks');
-		expect(prompt).toContain('Record the plan as a new list');
+		expect(prompt).toContain('Create a new list with ralph_todo action "new-list"');
+		expect(prompt).toContain('record every task with action "add-many"');
 		expect(prompt).toContain('start the first task immediately in this context');
 		expect(prompt).toContain('action "next"');
 		expect(prompt).toContain('complete the task with a concise note');

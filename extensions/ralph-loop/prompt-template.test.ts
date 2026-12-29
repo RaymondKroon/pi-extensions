@@ -136,7 +136,8 @@ describe('prompt-template', () => {
 				expect(text.includes('Do Not Disturb is on')).toBe(dndMode);
 				expect(text.includes('stop working when the commit is made')).toBe(execution && task);
 				expect(text.includes('continue with the next open task')).toBe(execution && !task);
-				expect(text).not.toMatch(/project skill|project extension|clean review of the repository|action "next"/);
+				expect(text).not.toMatch(/project skill|project extension|clean review of the repository/);
+				expect(text.includes('To work on a specific task, call ralph_todo with action "next" and its task number.')).toBe(execution);
 			}
 		}
 	});

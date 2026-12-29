@@ -1572,11 +1572,14 @@ function finishUpPrompt(
 	// in their scoped category (or the work's own category when unscoped).
 	const categoryClause =
 		state.category !== undefined ? ` in category "${state.category}"` : isAuto ? '' : ', and the category of the work';
+	const batchCategoryClause =
+		state.category !== undefined ? `, category "${state.category}"` : isAuto ? ', session category' : ', category of the work';
 	const cycleNoteClause = state.cycleNote ? ` because: ${state.cycleNote}` : '';
 	const opening = renderPrompt('finish-up-opening', { reason, cycleNoteClause });
 	return `${automatedPrefix()}${renderPrompt('finish-up', {
 		opening,
 		categoryClause,
+		batchCategoryClause,
 		isAuto,
 		manual: state.commitPolicy === 'manual',
 		checkpointHandoff
@@ -2342,6 +2345,8 @@ export default function (pi: ExtensionAPI) {
 	// the status widget can show the current task number without reading the file
 	// on every streamed message update.
 	let taskCount: ReturnType<typeof countTodoTasks> | undefined;
+	// The selected task is distinct from the completion-based progress count.
+	let activeTaskLabel: string | undefined;
 	// Cached from the TODO file at each refresh point (start, settle, cycle) so
 	// the status widget can show the current goal state without reading the file
 	// on every streamed message update.
@@ -2456,9 +2461,12 @@ export default function (pi: ExtensionAPI) {
 	let finishUpAbort = false;
 
 	/** Refresh the cached task counter and goal state from a backlog. */
-	const refreshCounts = (backlog: Backlog, category?: string, goal = state?.mode === 'goal') => {
+	const refreshCounts = (backlog: Backlog, category?: string, goal = state?.mode === 'goal', todoPath = state?.todoPath) => {
 		taskCount = countTodoTasks(backlog, category, goal);
 		goalState = goalStatus(backlog);
+		const active = state?.enabled && state.todoPath === todoPath ? activeTask(state, backlog) : undefined;
+		const number = active ? backlog.taskNumbers(category).get(active.id) : undefined;
+		activeTaskLabel = active ? `#${number ?? active.id} ${active.title}` : undefined;
 		return taskCount;
 	};
 	/** The status counter's scope: the auto loop works through every list, the other loops are scoped to their category. */
@@ -2633,7 +2641,7 @@ export default function (pi: ExtensionAPI) {
 		const workerCount = `${workerTool.active()}${workers.enabled ? `/${workers.parallel ? workers.maxAgents : 1}` : ''}`;
 		const status = !state?.enabled
 			? `${label}: ${idleState}${modifierSuffix}${contSuffix}${cycleSuffix}`
-			: `${label}: ${mode}${modifierSuffix}${contSuffix}${cycleSuffix} · iteration ${state.iteration}/${state.maxIterations}${state.category ? ` · category: ${state.category}` : ''}${taskCount ? ` · task: ${taskCount.current}/${taskCount.total}${taskCount.done ? ' (done)' : ''} (iteration ${state.taskIteration})` : ''}${state.mode === 'goal' && goalState ? ` · goal: ${goalState}` : ''}${progressStatus(state)}`;
+			: `${label}: ${mode}${modifierSuffix}${contSuffix}${cycleSuffix} · iteration ${state.iteration}/${state.maxIterations}${state.category ? ` · category: ${state.category}` : ''}${taskCount ? ` · task: ${taskCount.current}/${taskCount.total}${taskCount.done ? ' (done)' : ''} (iteration ${state.taskIteration})` : ''}${activeTaskLabel ? ` · active: ${activeTaskLabel}` : ''}${state.mode === 'goal' && goalState ? ` · goal: ${goalState}` : ''}${progressStatus(state)}`;
 
 		ctx.ui.setWidget('ralph-decision', state?.enabled && state.blocked ? decisionWidgetLines(state.mode === 'goal' && goalState === 'claimed') : undefined);
 		// Persistent reminder with the explicit options while paused; the status
@@ -2679,7 +2687,7 @@ export default function (pi: ExtensionAPI) {
 			throw new Error(`could not write ${todoPath}: ${error instanceof Error ? error.message : String(error)}`);
 		}
 		workerTool.revalidatePaused();
-		refreshCounts(backlog, category);
+		refreshCounts(backlog, category, state?.mode === 'goal', todoPath);
 		if (goalDraft && blocksGoalDraft(goalState) && todoPath === autoTodoPath(ctx)) setGoalDraft(ctx);
 		updateStatus(ctx);
 	};
@@ -2696,6 +2704,7 @@ export default function (pi: ExtensionAPI) {
 		if (!state) return;
 		taskCount = undefined;
 		goalState = undefined;
+		activeTaskLabel = undefined;
 		freshIterationPending = false;
 		loopEscapePending = false;
 		deferredFreshIteration = undefined;
@@ -2960,7 +2969,7 @@ export default function (pi: ExtensionAPI) {
 		name: 'ralph_todo',
 		label: 'Ralph backlog',
 		description:
-`Create, read, and update the Ralph backlog (ralph-format TODO file). Targets the active loop's backlog, else the session's ralph file (<session-id>.db in the global agent directory); a missing file is created with action "init" (empty) or "import" (from a Markdown TODO), and lists in the session backlog are created when missing. Tasks addressed by position number as shown by list/next. Actions: next (resume the active task, else first open task), list (open tasks + counts), search (needs query; use instead of grepping the file), complete (include outcome and verification in note; kind: "reopen" reopens a task), checkpoint (loop only; save progress without ending work), add (list created when missing), add-many, new-list, update (title/body of an existing task; category moves it to another list), log, move, delete, import, init. add/update/complete start the auto loop first when auto mode is "on" and no loop is active yet. Never read or modify the backlog file by any other means (no file tools, no grep/cat/sed). Read ${REFERENCE_DOC} for per-action parameters and edge cases.`,
+`Create, read, and update the Ralph backlog (ralph-format TODO file). Targets the active loop's backlog, else the session's ralph file (<session-id>.db in the global agent directory); a missing file is created with action "init" (empty) or "import" (from a Markdown TODO), and lists in the session backlog are created when missing. Tasks addressed by position number as shown by list/next. Actions: next (resume the active task, first open task, or a supplied task number), list (open tasks + counts), search (needs query; use instead of grepping the file), complete (include outcome and verification in note; kind: "reopen" reopens a task), checkpoint (loop only; save progress without ending work), add (one task; list created when missing), add-many (batch), new-list, update (title/body of an existing task; category moves it to another list), log, move, delete, import, init. add/update/complete start the auto loop first when auto mode is "on" and no loop is active yet. Never read or modify the backlog file by any other means (no file tools, no grep/cat/sed). Read ${REFERENCE_DOC} for per-action parameters and edge cases.`,
 		parameters: Type.Object({
 			action: Type.Union([
 				Type.Literal('next'),
@@ -2979,7 +2988,7 @@ export default function (pi: ExtensionAPI) {
 				Type.Literal('init')
 			]),
 			task: Type.Optional(
-				Type.String({ description: 'Task number as shown by list/next (e.g. "3"); with list: that task\'s detail.' })
+				Type.String({ description: 'Task number as shown by list/next (e.g. "3"); with list: that task\'s detail; with next: explicitly select that open task.' })
 			),
 			finding: Finding,
 			note: Type.Optional(Type.String({ description: 'Checkpoint note, log entry, or completion summary (with complete).' })),
@@ -3104,13 +3113,21 @@ export default function (pi: ExtensionAPI) {
 				switch (params.action) {
 					case 'next': {
 						const selected = state?.enabled && state.todoPath === todoPath ? activeTask(state, backlog) : undefined;
-						if (state?.enabled && state.cycleQueued && !selected) {
+						const requested = params.task === undefined ? undefined : backlog.findTaskByNumber(params.task, scope);
+						if (params.task !== undefined && !requested) {
+							const known = [...backlog.taskNumbers(scope).values()].join(', ');
+							throw new Error(`no task ${params.task} (tasks: ${known || 'none'})`);
+						}
+						if (requested?.done) throw new Error('Cannot select a completed task with next.');
+						if (state?.enabled && state.cycleQueued && (!selected || requested)) {
 							output = 'Handoff pending. Record progress and stop; do not start a new task.';
 							break;
 						}
-						const task = selected ?? backlog.listTasks(scope).find(t => !t.done && !(isSession && isReferenceTaskTitle(t.title)));
-						if (task && state?.enabled && state.todoPath === todoPath && !selected) {
+						const task = requested ?? selected ?? backlog.listTasks(scope).find(t => !t.done && !(isSession && isReferenceTaskTitle(t.title)));
+						if (task && state?.enabled && state.todoPath === todoPath && (!selected || selected.id !== task.id || selected.title !== task.title)) {
 							persistState({ ...state, activeTaskId: task.id, activeTaskTitle: task.title });
+							refreshCounts(backlog, scope);
+							updateStatus(ctx);
 						}
 						output = task ? formatNextTask(backlog, task, scope) : nextTaskPreview(backlog, isSession, scope);
 						break;
@@ -3293,7 +3310,7 @@ export default function (pi: ExtensionAPI) {
 						if (!params.name) throw new Error('new-list requires a name.');
 						backlog.createList(params.name);
 						mutated = true;
-						output = `Created list "${params.name.trim()}". It is empty; add tasks to it with action "add" and category "${params.name.trim()}".`;
+						output = `Created list "${params.name.trim()}". It is empty; add one task with action "add" or a batch with action "add-many" and category "${params.name.trim()}".`;
 						break;
 					}
 				case 'update': {
@@ -3387,6 +3404,10 @@ export default function (pi: ExtensionAPI) {
 							});
 						}
 					}
+				}
+				if (state?.enabled && state.todoPath === todoPath) {
+					refreshCounts(backlog, scope);
+					updateStatus(ctx);
 				}
 				return {
 					content: [{ type: 'text', text: output }],

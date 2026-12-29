@@ -30,13 +30,15 @@ Work across all lists. Record new work in your category "{{category}}".
 {{goalBlock}}
 
 {{/if}}
+When the user asks for a plan or several distinct work items, decompose them into separate ordered tasks and record the complete plan with ralph_todo action "add-many"; use action "add" only for one task. Never delete or replace an open task just to add work or switch tasks.
 {{#if (eq phase "re-evaluation")}}
 This is a re-evaluation iteration: the goal is open and every planned task is complete.
 Verify every acceptance criterion of the goal against the repository and the running product where applicable. Run required checks. Inspect visual criteria in the running product when possible. Include visual/manual observations with steps, expected and actual results; mark anything requiring human judgment needs-human. Do not claim a missing required artifact or a known failure. For known failures, reopen or add tasks for the missing work to the plan's list. Otherwise complete the goal with ralph_goal and evidence for user review.
 {{else}}
+To work on a specific task, call ralph_todo with action "next" and its task number.
 {{#if (eq phase "planning")}}
 The goal is open and the backlog has no tasks yet.
-Decompose the goal into small, ordered tasks covering every acceptance criterion. Record the plan as a new list with ralph_todo, then start the first task immediately in this context.
+Decompose the goal into small, ordered tasks covering every acceptance criterion. Create a new list with ralph_todo action "new-list", then record every task with action "add-many". Then start the first task immediately in this context.
 {{else if isGoal}}
 You are executing the goal: keep the plan honest; add or adjust tasks to the plan's list as needed. Never add a task whose only purpose is verifying work that is already complete.
 {{/if}}
@@ -49,7 +51,7 @@ Call ralph_todo with action "next" to get the next open task{{categoryScope}}.
 {{#if isGoal}}
 When the plan is complete, stop for goal review.
 {{else}}
-If there are no open tasks, do the work the user asked for in chat (if any); do not invent backlog work.
+If there are no open tasks, do only the work the user explicitly asked for in chat (if any), recording that requested work as todos; do not invent unrelated backlog work.
 {{/if}}
 - Add focused tests and run every quality command required by the backlog.
 - Checkpoint costly findings. Only after all acceptance criteria pass, complete the task with a concise note (outcome and verification).
